@@ -1322,6 +1322,7 @@
       $('status').title = text;
       document.body.classList.toggle('locked', !state.connected);  // nothing but sign-in until connected
       if (!state.connected) $('settings').hidden = false;
+      if (typeof state.me !== 'undefined') renderSession();  // the header's Sign in follows the connection
     }
 
     function connect(given) {
@@ -4250,11 +4251,19 @@
 
     function apiRoot() { return ($('api-base').value.trim() || state.base || defaultBase()).replace(/\/+$/, ''); }
 
+    var signinRetry = null;
     function loadSigninOptions() {
-      return fetch(apiRoot() + '/api/signin', { cache: 'no-store' })
-        .then(function (r) { return r.ok ? r.json() : null; }, function () { return null; })
+      clearTimeout(signinRetry);
+      // a restarted API has a new address: take the newest published one first (unless typed by hand)
+      return latestApiBase().then(function (fresh) {
+        var typed = $('api-base').value.trim();
+        if (fresh && (!typed || /\.trycloudflare\.com/.test(typed) || typed === API_BASE)) $('api-base').value = fresh;
+      }, function () {}).then(function () {
+        return fetch(apiRoot() + '/api/signin', { cache: 'no-store' });
+      }).then(function (r) { return r.ok ? r.json() : null; }, function () { return null; })
         .then(function (o) {
           signinOpts = o;
+          if (!o) signinRetry = setTimeout(loadSigninOptions, 10000);  // try again until it answers
           if (o && o.microsoft) loadMsal().catch(function () { renderSignin(); renderMicrosoft(); });
           renderSignin();
           renderMicrosoft();
@@ -4266,7 +4275,10 @@
       var box = clear($('signin-box'));
       var o = signinOpts;
       if (!o) {
-        box.appendChild(banner('err', 'The eyetable API can\u2019t be reached to sign in. It may be restarting; reload this page in a minute.'));
+        var again = el('button', { type: 'button', class: 'link', text: 'Try again' });
+        again.addEventListener('click', function () { clear(box).appendChild(el('span', { class: 'hint', text: 'Trying\u2026' })); loadSigninOptions(); });
+        box.appendChild(el('div', { class: 'banner err' }, ['The eyetable API can\u2019t be reached to sign in yet; it may be restarting. ' +
+          'This tries again every 10 seconds. ', again]));
         return;
       }
       if (!o.enabled) {  // no users yet: an administrator gets in with the token and adds them
@@ -4330,6 +4342,7 @@
       var me = state.me, info = sessionInfo();
       var role = (me && me.role) || (info && info.role) || null;
       document.body.classList.toggle('role-reader', state.connected && role === 'reader');
+      if (!state.connected || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
       if (!state.connected || !me) return;
       if (me.email) {
         var via = me.provider === 'microsoft' ? 'Microsoft' : 'Google';
@@ -4349,6 +4362,21 @@
         out.addEventListener('click', signOutSession);
         top.appendChild(out);
       }
+    }
+
+    // "Sign in": opens the sign-in card (Google and Microsoft), from the header. A sign-in there
+    // replaces an API token connection with the person's own.
+    function signInLink() {
+      var a = el('button', { type: 'button', class: 'btn small primary', text: 'Sign in',
+        title: 'Sign in to eyetable with your Google or Microsoft account' });
+      a.addEventListener('click', function () {
+        $('settings').hidden = false;
+        if (!signinOpts) loadSigninOptions(); else renderSignin();
+        $('settings').scrollIntoView({ block: 'start', behavior: 'smooth' });
+        var first = $('signin-box').querySelector('button');
+        if (first) first.focus();
+      });
+      return a;
     }
 
     // Who this is (GET /api/session): their address, how they signed in, their role.
