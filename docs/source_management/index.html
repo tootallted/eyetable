@@ -1870,10 +1870,11 @@
       var s = e._src, t = e._t;
       var picked = state.pickedTable[s.name] || s.tables[0].table;
       var selected = s.name === state.selected && picked === t.table;
+      // Just the table: it already sits under its connection, and the source's internal name
+      // (often its first table's) would wrongly suggest it belongs to that table.
       var name = [el('strong', null, breakable(t.name))];
-      if (t.name !== s.name) name.push(el('div', { class: 'muted', style: 'font-size:12px; font-weight:400', text: 'loaded by source ' + s.name }));
       var tr = el('tr', { class: 'clickable' + (member ? ' member' : '') + (selected ? ' selected' : ''), tabindex: '0',
-        title: t.schema + '.' + t.name + (t.name !== s.name ? ', one of the tables of source ' + s.name : '') }, [
+        title: t.schema + '.' + t.name }, [
         hideCell(s, t),
         el('td', { class: 'wrap', 'data-label': 'Table' }, name),
         flagsCell(t),
