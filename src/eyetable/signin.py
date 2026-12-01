@@ -39,6 +39,7 @@ PREFIX = "ets1."
 GOOGLE_TOKENINFO = "https://oauth2.googleapis.com/tokeninfo"
 # The OAuth client of the page's "Sign in with Google" (public, like the page's own copy).
 DEFAULT_GOOGLE_CLIENT_ID = "946481321542-o8rgrirru07iie5hlg892chjoj5329p7.apps.googleusercontent.com"
+PERSONAL_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"  # the tenant ID of personal Microsoft accounts
 MICROSOFT_LOGIN = "https://login.microsoftonline.com"
 
 
@@ -154,12 +155,25 @@ class SignIn:
             raise SignInError("that Microsoft sign-in has expired; sign in again") from None
         except jwt.InvalidTokenError as exc:
             raise SignInError(f"Microsoft sign-in not accepted ({exc})") from None
-        tenant = self.ms_tenant_id.lower()
-        if tenant not in ("organizations", "common") and claims["tid"].lower() != tenant:
+        # Which accounts count: one organization (EYETABLE_MS_TENANT_ID is its tenant ID), or, with
+        # "common", any Microsoft account: any organization's, or a personal one (outlook.com, ...);
+        # "organizations" any organization's; "consumers" personal ones only. The users table then
+        # decides who gets in, so no one has to be a guest in eyetable's own tenant.
+        tenant, tid = self.ms_tenant_id.lower(), claims["tid"].lower()
+        personal = tid == PERSONAL_TENANT
+        if tenant == "organizations" and personal:
+            raise SignInError("personal Microsoft accounts can't sign in here; use a work or school account")
+        if tenant == "consumers" and not personal:
+            raise SignInError("only personal Microsoft accounts can sign in here")
+        if tenant not in ("organizations", "common", "consumers") and tid != tenant:
             raise SignInError("that Microsoft account is from a different organization")
         if claims["iss"] != f"{MICROSOFT_LOGIN}/{claims['tid']}/v2.0":
             raise SignInError("that Microsoft sign-in wasn't issued by Entra ID")
-        email = claims.get("preferred_username") or claims.get("email") or claims.get("upn")
+        # The sign-in name: an organization's can only use a domain it has proven it owns, and a personal
+        # account's is the address Microsoft verified. The optional email claim is neither, so with other
+        # organizations allowed it isn't trusted.
+        single = tenant not in ("organizations", "common", "consumers")
+        email = claims.get("preferred_username") or (claims.get("email") or claims.get("upn") if single else None)
         if not email or "@" not in email:
             raise SignInError("that Microsoft account has no email-style sign-in name")
         return Person(email.lower(), "microsoft", claims.get("name"))

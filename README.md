@@ -1399,6 +1399,22 @@ your role and your customers.
 
 How the sign-in itself works:
 
+* **Which accounts can sign in.** No one has to be a guest in your organization.
+  A sign-in only proves the account is real, at Google or Microsoft, and the
+  users table decides who gets in.
+  * **Microsoft:** `EYETABLE_MS_TENANT_ID=common` accepts any Microsoft
+    account, from any organization or a personal one. `organizations` takes any
+    organization's accounts, `consumers` only personal ones, and a tenant ID
+    only that one organization. The account is its sign-in name
+    (`preferred_username`). It isn't the optional `email` claim, which another
+    organization could set to any address. In Azure, the app registration's
+    **Supported account types** must match: *Accounts in any organizational
+    directory and personal Microsoft accounts* for `common`.
+  * **Google:** any Google account works once the OAuth consent screen's user
+    type is **External** (Google Cloud Console › Google Auth Platform ›
+    Audience) and the app is published. Signing in asks only for the email
+    address.
+
 * **Sign in with Google** and **Sign in with Microsoft** show once there's at
   least one user. Microsoft also needs `EYETABLE_MS_CLIENT_ID` and
   `EYETABLE_MS_TENANT_ID`.

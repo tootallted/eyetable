@@ -84,6 +84,32 @@ def test_bad_microsoft_tokens_are_refused(claims, message):
         signin().sign_in("microsoft", id_token(**claims))
 
 
+OTHER_ORG = "ffffffff-0000-0000-0000-000000000000"
+PERSONAL = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+
+def from_tenant(tid, **claims):
+    return id_token(tid=tid, iss=f"https://login.microsoftonline.com/{tid}/v2.0", **claims)
+
+
+def test_with_common_any_microsoft_account_signs_in_without_being_a_guest():
+    s = signin(ms_tenant_id="common")
+    assert s.sign_in("microsoft", from_tenant(OTHER_ORG))["email"] == "ted@example.com"  # another organization
+    assert s.sign_in("microsoft", from_tenant(PERSONAL, preferred_username="ann@example.com"))["email"] == "ann@example.com"
+    with pytest.raises(SignInError, match="isn't a user of eyetable"):  # the users list still decides
+        s.sign_in("microsoft", from_tenant(OTHER_ORG, preferred_username="eve@elsewhere.com"))
+    with pytest.raises(SignInError, match="no email-style sign-in name"):  # an unverified email claim isn't trusted
+        s.sign_in("microsoft", from_tenant(OTHER_ORG, preferred_username=None, email="ted@example.com"))
+
+
+def test_organizations_and_consumers_narrow_it():
+    with pytest.raises(SignInError, match="personal Microsoft accounts can't"):
+        signin(ms_tenant_id="organizations").sign_in("microsoft", from_tenant(PERSONAL))
+    assert signin(ms_tenant_id="organizations").sign_in("microsoft", from_tenant(OTHER_ORG))["email"] == "ted@example.com"
+    with pytest.raises(SignInError, match="only personal"):
+        signin(ms_tenant_id="consumers").sign_in("microsoft", from_tenant(OTHER_ORG))
+
+
 def test_a_token_signed_by_another_key_is_refused():
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     forged = jwt.encode(jwt.decode(id_token(), options={"verify_signature": False}), other, algorithm="RS256")
