@@ -135,3 +135,50 @@ def test_the_page_routes_a_source(mssql, store):
     assert on_sql_server(db, "SELECT id FROM loads.parts__data") == [(1,)]
     r = client.put("/api/sources/parts/destination", headers=AUTH, json={"destination": "eyetable"})
     assert r.json()["source"]["destination"] == "eyetable" and "destination" not in store.get_source("parts").config
+
+
+def test_the_query_window_on_another_destination(store, tmp_path):
+    from eyetable.query import QueryError
+    from eyetable import destquery
+
+    engine = Engine(store, environ={"EYETABLE_SECRET_KEY": KEY})
+    engine.ingest_upload("parts", "p.csv", b"id,name\n1,bolt\n", create=True)
+    other = tmp_path / "other.db"
+    Destinations(store, KEY).add("elsewhere", f"sqlite:///{other.as_posix()}")
+    route(store, "parts", "elsewhere")
+    engine.ingest_upload("parts", "p.csv", b"id,name\n1,bolt\n2,nut\n", mode="replace")
+
+    listed = destquery.schema(store, "elsewhere")
+    assert {t["table"] for t in listed["tables"]} == {"parts__data", "parts__data_current"}
+    assert listed["sources"] == [{"name": "parts", "type": "", "table": "parts__data"}]
+    r = destquery.run(store, "elsewhere", "SELECT name FROM parts ORDER BY id")  # the source's own name
+    assert r.columns == ["name"] and r.rows == [["bolt"], ["nut"]]
+    for bad in ("DELETE FROM parts__data", "SELECT 1; DELETE FROM parts__data", "SELECT * INTO x FROM parts__data"):
+        with pytest.raises(QueryError, match="only one read-only query"):
+            destquery.run(store, "elsewhere", bad)
+    assert destquery.run(store, "elsewhere", "SELECT COUNT(*) FROM parts__data").rows == [[2]]
+
+    client = TestClient(create_app(engine, TOKEN))
+    r = client.post("/api/query", headers=AUTH, json={"sql": "SELECT id FROM parts ORDER BY id", "destination": "elsewhere"})
+    assert r.status_code == 200, r.text
+    assert r.json()["rows"] == [[1], [2]]
+    assert client.get("/api/schema?destination=elsewhere", headers=AUTH).json()["dialect"] == "sqlite"
+    assert client.get("/api/schema", headers=AUTH).json()["destination"] == "eyetable"
+    assert client.post("/api/query", headers=AUTH, json={"sql": "SELECT 1", "destination": "nope"}).status_code == 400
+
+
+def test_querying_sql_server(mssql, store):
+    from eyetable.query import QueryError
+    from eyetable import destquery
+
+    engine, db = mssql
+    engine.ingest_upload("parts", "p.csv", "id,name\n1,bolt\n2,café\n".encode(), create=True)
+    route(store, "parts", "sqlhere")
+    engine.ingest_upload("parts", "p.csv", "id,name\n1,bolt\n2,café\n".encode(), mode="replace")
+    tables = {t["table"]: t["kind"] for t in destquery.schema(store, "sqlhere")["tables"]}
+    assert tables == {"loads.parts__data": "table", "loads.parts__data_current": "view"}
+    r = destquery.run(store, "sqlhere", "SELECT TOP 1 name FROM parts ORDER BY id DESC")
+    assert r.rows == [["café"]]
+    with pytest.raises(QueryError, match="only one read-only query"):
+        destquery.run(store, "sqlhere", "EXEC sp_who")
+    assert on_sql_server(db, "SELECT COUNT(*) FROM loads.parts__data") == [(2,)]

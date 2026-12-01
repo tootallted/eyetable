@@ -1242,6 +1242,30 @@ ORDER BY started_at DESC
 LIMIT 50;
 ```
 
+#### Querying another destination
+
+The **Destination** dropdown in the query window's bar picks the database you
+query. **eyetable**, eyetable's own database, is the default. Pick another to
+query the tables of sources routed there, such as `local_sql`:
+
+* **The table list** shows that database's tables and views, with their
+  columns, under its schema (`dbo.parts__data`, `dbo.parts__data_current`).
+  Source names work there too: `SELECT * FROM parts`.
+* **▶ uses that database's own syntax:** `SELECT TOP 100 *` on SQL Server.
+* **Queries stay read-only.** A destination is reached with the login eyetable
+  loads data with, which can write. So a query there must be one `SELECT`,
+  `WITH`, `VALUES` or `TABLE` statement that changes nothing. `INSERT`,
+  `UPDATE`, `DELETE`, `EXEC`, `SELECT … INTO`, DDL and second statements are
+  refused. It runs in a transaction that is always rolled back, with the same
+  timeout and row limit.
+* **Saving views and procedures** works only on eyetable's own database, so the
+  save bar hides for other destinations.
+
+The choice is remembered on your browser.
+
+API: `GET /api/schema?destination=<id>` and `POST /api/query` with
+`"destination": "<id>"`.
+
 #### Saving queries as views and procedures
 
 Below the editor, a bar saves a query in one step: type a name and press

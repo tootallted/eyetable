@@ -252,6 +252,7 @@ def sign_ins(body: Any) -> Any:
 class QueryIn(BaseModel):
     sql: str = Field(max_length=100_000)
     limit: int = Field(default=1000, ge=1, le=MAX_LIMIT)
+    destination: str | None = Field(default=None, max_length=40)  # which database to query (destinations.py)
 
 
 class SaveObjectIn(BaseModel):
@@ -822,8 +823,16 @@ def create_app(
         return {s.name: main_table(s) for s in store.list_sources() if s.type in SINGLE_TABLE_TYPES}
 
     @app.get("/api/schema", dependencies=auth)
-    def schema() -> dict[str, Any]:
-        """What the query window can query: each source by name, and every table."""
+    def schema(destination: str | None = None) -> dict[str, Any]:
+        """What the query window can query: each source by name, and every table (of eyetable's own
+        database, or of another destination)."""
+        if destination and destination != "eyetable":
+            from eyetable import destquery
+
+            try:
+                return jsonable_encoder(destquery.schema(store, destination))
+            except QueryError as exc:
+                raise HTTPException(400, str(exc)) from None
         sources = []
         for src in store.list_sources():
             entry: dict[str, Any] = {"name": src.name, "type": src.type}
@@ -832,13 +841,18 @@ def create_app(
             if src.type == "dbtable":
                 entry["tables"] = targets.tables(src)
             sources.append(entry)
-        return {"sources": sources, "tables": queries.tables()}
+        return {"destination": "eyetable", "dialect": store.db.dialect.name, "sources": sources, "tables": queries.tables()}
 
     @app.post("/api/query", dependencies=auth)
     def query(body: QueryIn) -> dict[str, Any]:
         """Run one read-only query; file sources are queryable by their own names."""
         try:
-            result = queries.run(body.sql, body.limit, file_aliases())
+            if body.destination and body.destination != "eyetable":  # another destination's database
+                from eyetable import destquery
+
+                result = destquery.run(store, body.destination, body.sql, body.limit, queries.timeout_ms / 1000)
+            else:
+                result = queries.run(body.sql, body.limit, file_aliases())
         except QueryError as exc:
             raise HTTPException(400, str(exc)) from None
         return jsonable_encoder({

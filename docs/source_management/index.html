@@ -539,6 +539,7 @@
   .dock-bar .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 200px; }
   .dock-bar .controls { display: flex; align-items: center; gap: 8px; margin-left: auto; }
   #q-limit { width: auto; padding: 3px 6px; font-size: 13px; }
+  #q-dest { width: auto; max-width: 220px; padding: 3px 6px; font-size: 13px; font-family: var(--mono); }
   kbd { font-family: var(--mono); font-size: 11px; padding: 0 4px; border-radius: 4px; border: 1px solid currentColor; opacity: .75; }
   .dock-body { display: grid; grid-template-columns: var(--side-w, 250px) minmax(0, 1fr); min-height: 0; }
   .dock.collapsed .dock-body { display: none; }
@@ -1133,6 +1134,8 @@
     </button>
     <span class="hint">Read-only SQL over your data. Every source is a table: <code>SELECT * FROM <span id="q-example">my_source</span></code></span>
     <span class="controls">
+      <label class="check" for="q-dest">Destination</label>
+      <select id="q-dest" aria-label="The database to query"><option value="eyetable">eyetable</option></select>
       <label class="check" for="q-limit">Rows</label>
       <select id="q-limit" aria-label="Maximum rows to return">
         <option value="100">100</option>
@@ -3613,7 +3616,10 @@
     var isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
     $('q-kbd').textContent = isMac ? '⌘↩' : 'Ctrl+Enter';
 
-    function quoteIdent(name) { return /^[a-z_][a-z0-9_]*$/.test(name) ? name : '"' + name.replace(/"/g, '""') + '"'; }
+    function quoteIdent(name) {
+      if (/^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$/.test(name)) return name;  // plain, or a plain schema.table
+      return '"' + name.replace(/"/g, '""') + '"';
+    }
 
     function setDock(height, collapsed) {
       var max = Math.max(200, Math.round(window.innerHeight * 0.85));
@@ -3650,18 +3656,58 @@
       }
     }
 
+    // The query window's destination: eyetable's own database (the default), or another one a
+    // source loads into (Destinations card). Remembered on this browser.
+    var KEY_QDEST = 'eyetable.queryDest';
+    query.dest = read('localStorage', KEY_QDEST) || 'eyetable';
+
+    function onOwnDb() { return query.dest === 'eyetable'; }
+
+    // the first rows of a table, in this database's own words
+    function firstRows(name) {
+      return query.schema && query.schema.dialect === 'mssql'
+        ? 'SELECT TOP 100 *\nFROM ' + name + ';' : 'SELECT *\nFROM ' + name + '\nLIMIT 100;';
+    }
+
+    function renderQueryDest() {
+      var sel = $('q-dest');
+      var list = destState.list.length ? destState.list : [{ id: 'eyetable', builtin: true }];
+      if (!list.some(function (d) { return d.id === query.dest; })) query.dest = 'eyetable';  // removed since
+      clear(sel);
+      list.forEach(function (d) {
+        sel.appendChild(el('option', { value: d.id, text: d.id + (d.builtin ? '' : ' (' + d.kind + ')') }));
+      });
+      sel.value = query.dest;
+      sel.title = 'Queries run on ' + (onOwnDb() ? 'eyetable\u2019s own database' : query.dest + '\u2019s database (read-only)');
+    }
+
+    $('q-dest').addEventListener('change', function () {
+      query.dest = $('q-dest').value;
+      write('localStorage', KEY_QDEST, query.dest === 'eyetable' ? '' : query.dest);
+      query.result = null;
+      clear($('q-results'));
+      renderQueryDest();
+      loadSchema();
+      updateSaveBar();
+    });
+
     function loadSchema() {
-      loadObjects();
-      return api('/api/schema').then(function (schema) {
+      if (onOwnDb()) loadObjects();
+      var dest = query.dest;
+      clear($('q-tables')).appendChild(el('div', { class: 'none', text: 'Reading ' + dest + '\u2019s tables\u2026' }));
+      return api('/api/schema' + (onOwnDb() ? '' : '?destination=' + encodeURIComponent(dest))).then(function (schema) {
+        if (dest !== query.dest) return;  // switched again meanwhile
         query.schema = schema;
         renderTables();
         var first = schema.sources.filter(function (s) { return s.table; })[0];
         if (first) $('q-example').textContent = first.name;
         if (first && !$('q-sql').value.trim()) {
-          $('q-sql').value = 'SELECT *\nFROM ' + first.name + '\nLIMIT 100;';
+          $('q-sql').value = firstRows(first.name);
         }
         if (!query.result && !query.running) clear($('q-status')).appendChild(document.createTextNode('Write a query and press Run.'));
       }, function (err) {
+        if (dest !== query.dest) return;
+        query.schema = null;
         clear($('q-tables')).appendChild(el('div', { class: 'none', text: err.message }));
       });
     }
@@ -3685,7 +3731,7 @@
       nameBtn.addEventListener('click', function () { insertText(quoteIdent(name)); });
       var peek = el('button', { type: 'button', class: 'peek', text: '▶', title: 'Show the first 100 rows of ' + name, 'aria-label': 'Preview ' + name });
       peek.addEventListener('click', function () {
-        $('q-sql').value = 'SELECT *\nFROM ' + quoteIdent(name) + '\nLIMIT 100;';
+        $('q-sql').value = firstRows(quoteIdent(name));
         saveSql();
         runQuery();
       });
@@ -3776,7 +3822,7 @@
         var v = viewOf[ref];
         if (v) nav.appendChild(tableEntry(v.table, null, v.columns, owner));
       }
-      renderObjects(nav);
+      if (onOwnDb()) renderObjects(nav);
       if (!files.length && !others.length) {
         nav.appendChild(el('div', { class: 'none', text: 'Nothing to query yet. Load a file above.' }));
         return;
@@ -3812,7 +3858,7 @@
       api('/api/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sql: sql, limit: Number($('q-limit').value) })
+        body: JSON.stringify({ sql: sql, limit: Number($('q-limit').value), destination: query.dest })
       }).then(function (r) {
         query.result = r;
         query.lastSql = sql;  // what Save turns into a view: the query behind these results
@@ -3905,7 +3951,7 @@
 
     function updateSaveBar() {
       var bar = $('q-save'), o = query.objects || { ready: false, list: [] };
-      bar.hidden = !state.connected || (!o.ready && !o.problem);
+      bar.hidden = !state.connected || (!o.ready && !o.problem) || !onOwnDb();  // views are saved in eyetable's own database
       if (bar.hidden) return;
       if (!o.ready) {
         $('q-save-make').hidden = true;
@@ -4544,6 +4590,7 @@
     function loadDestList() {
       return api('/api/destinations').then(function (list) {
         destState.list = list;
+        renderQueryDest();
         renderDestList();
         renderSources();  // the Destination column's titles name each one's database
       }, function (err) { clear($('dest-list')).appendChild(el('div', { class: 'empty', text: err.message })); });
