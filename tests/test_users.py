@@ -116,3 +116,39 @@ def test_sign_in_is_on_once_there_are_users(store):
     assert signin.options()["enabled"] is False
     signin.directory.save_user("boss@example.com", "admin")
     assert signin.options()["enabled"] is True
+
+
+def test_a_user_can_be_disabled_and_enabled_again(client):
+    c, as_, directory = client
+    admin, operator = as_("boss@example.com"), as_("op@example.com")
+    assert c.get("/api/sources", headers=operator).status_code == 200
+    r = c.put("/api/admin/users/op@example.com/disabled", headers=admin, json={"disabled": True})
+    assert r.status_code == 200 and r.json()["disabled"] is True and r.json()["role"] == "operator"  # role kept
+    assert c.get("/api/sources", headers=operator).status_code == 401  # their session stops at once
+    assert directory.role_of("op@example.com") is None  # and sign-in finds no role for them: refused
+    assert c.put("/api/admin/users/op@example.com/disabled", headers=admin, json={"disabled": False}).json()["disabled"] is False
+    assert c.get("/api/sources", headers=operator).status_code == 200  # back, with the same session
+    # the only admin can't be disabled, and no one can disable themselves
+    assert c.put("/api/admin/users/boss@example.com/disabled", headers=admin, json={"disabled": True}).status_code == 409
+    directory.save_user("boss2@example.com", "admin")
+    r = c.put("/api/admin/users/boss@example.com/disabled", headers=admin, json={"disabled": True})
+    assert r.status_code == 409 and "yourself" in r.json()["detail"]
+    r = c.put("/api/admin/users/boss@example.com/disabled", headers={"Authorization": f"Bearer {TOKEN}"}, json={"disabled": True})
+    assert r.status_code == 200  # another admin (here the token) can
+    assert c.put("/api/admin/users/nobody@example.com/disabled", headers=as_("boss2@example.com"), json={"disabled": True}).status_code == 404
+
+
+def test_older_users_tables_get_the_column(tmp_path):
+    import sqlalchemy as sa
+    from eyetable.store import CoreStore
+
+    url = f"sqlite:///{(tmp_path / 'old.db').as_posix()}"
+    with sa.create_engine(url).begin() as conn:
+        conn.execute(sa.text("CREATE TABLE users (email VARCHAR(254) PRIMARY KEY, role VARCHAR(16) NOT NULL, name TEXT, "
+                             "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, last_sign_in_at DATETIME, "
+                             "last_provider VARCHAR(16))"))
+        conn.execute(sa.text("INSERT INTO users VALUES ('a@example.com', 'admin', NULL, '2026-11-30', '2026-11-30', NULL, NULL)"))
+    store = CoreStore(url)
+    store.init()
+    assert store.get_user_role("a@example.com") == "admin"  # an existing user stays enabled
+    assert Directory(store).users()[0]["disabled"] is False

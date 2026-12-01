@@ -382,7 +382,7 @@ def users_list() -> None:
     """Every user, their role and when they last signed in."""
     for u in _directory().users():
         seen = u["last_sign_in_at"].strftime("%Y-%m-%d %H:%M") + f" ({u['last_provider']})" if u["last_sign_in_at"] else "never signed in"
-        console.print(f"{u['email']:40} {u['role']:9} {seen}")
+        console.print(f"{u['email']:40} {u['role']:9} {seen}" + ("  DISABLED" if u["disabled"] else ""))
 
 
 @users_app.command("remove")

@@ -46,6 +46,10 @@
   .banner.ok { background: var(--ok-soft); color: var(--ok); } .banner.err { background: var(--err-soft); color: var(--err); }
   .muted { color: var(--muted); }
   .actions { display: flex; gap: 6px; justify-content: flex-end; }
+  tr.off td { color: var(--muted); }
+  tr.off td .mono { text-decoration: line-through; }
+  .off-tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; text-decoration: none;
+             background: var(--err-soft); color: var(--err); font-family: system-ui, sans-serif; }
   @media (max-width: 700px) { input[type=email] { min-width: 0; width: 100%; } }
 </style>
 </head>
@@ -170,16 +174,28 @@
           body: JSON.stringify({ role: role.value, customers: role.value === 'admin' ? [] : picked }) })
           .then(function () { say('ok', 'Saved ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); save.disabled = false; });
       });
+      // one click to disable for now (role and customers kept), one to enable again
+      var toggle = el('button', { class: 'btn', type: 'button', text: u.disabled ? 'Enable' : 'Disable',
+        title: u.disabled ? 'Let ' + u.email + ' sign in again' : 'Stop ' + u.email + ' signing in for now (their role and customers are kept)' });
+      toggle.addEventListener('click', function () {
+        toggle.disabled = true;
+        api('/api/admin/users/' + encodeURIComponent(u.email) + '/disabled', { method: 'PUT', headers: JSON_HEADERS,
+          body: JSON.stringify({ disabled: !u.disabled }) })
+          .then(function () { say('ok', (u.disabled ? 'Enabled ' : 'Disabled ') + u.email + (u.disabled ? '; they can sign in again.' : '; they can’t sign in until you enable them.')); return load(); },
+                function (err) { say('err', err.message); toggle.disabled = false; });
+      });
       var remove = el('button', { class: 'btn danger', type: 'button', text: 'Remove' });
       remove.addEventListener('click', function () {
         if (!confirm('Remove ' + u.email + '? They can no longer sign in.')) return;
         api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'DELETE' })
           .then(function () { say('ok', 'Removed ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); });
       });
-      return el('tr', null, [
-        el('td', { class: 'mono', text: u.email }), el('td', null, [role]), custCell,
+      var emailCell = el('td', null, [el('span', { class: 'mono', text: u.email })]);
+      if (u.disabled) emailCell.appendChild(el('span', { class: 'off-tag', text: 'Disabled' }));
+      return el('tr', { class: u.disabled ? 'off' : '' }, [
+        emailCell, el('td', null, [role]), custCell,
         el('td', { text: when(u.last_sign_in_at) + (u.last_provider ? ' (' + u.last_provider + ')' : '') }),
-        el('td', null, [el('div', { class: 'actions' }, [save, remove])])
+        el('td', null, [el('div', { class: 'actions' }, [save, toggle, remove])])
       ]);
     });
     var u = $('users');

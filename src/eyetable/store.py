@@ -335,6 +335,7 @@ class CoreStore:
             sa.Column("updated_at", UTCDateTime(), nullable=False),
             sa.Column("last_sign_in_at", UTCDateTime()),
             sa.Column("last_provider", sa.String(16)),
+            sa.Column("disabled", sa.Boolean),  # true: may not sign in for now (empty means enabled)
         )
         self.customers = sa.Table(
             "customers",
@@ -444,7 +445,7 @@ class CoreStore:
     def _add_new_columns(self) -> None:
         """Columns added after a table was first made (create_all leaves existing tables as they are)."""
         inspector = sa.inspect(self.db)
-        for table in (self.groups, self.group_runs):
+        for table in (self.groups, self.group_runs, self.users):
             have = {c["name"] for c in inspector.get_columns(table.name, schema=self.meta_schema)}
             missing = [c for c in table.columns if c.name not in have]
             if missing:
@@ -773,8 +774,14 @@ class CoreStore:
             return conn.execute(sa.select(sa.func.count()).select_from(self.users)).scalar_one()
 
     def get_user_role(self, email: str) -> str | None:
+        """The user's role; None for someone who isn't a user, or is disabled for now."""
         with self.db.connect() as conn:
-            return conn.execute(sa.select(self.users.c.role).where(self.users.c.email == email)).scalar()
+            row = conn.execute(sa.select(self.users.c.role, self.users.c.disabled).where(self.users.c.email == email)).first()
+        return row.role if row and not row.disabled else None
+
+    def set_user_disabled(self, email: str, disabled: bool) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(disabled=disabled, updated_at=_now()))
 
     def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None) -> None:
         """Add or change a user; `customer_ids` replaces their customers (None: none listed)."""

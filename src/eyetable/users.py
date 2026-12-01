@@ -76,7 +76,7 @@ class Directory:
         for u in self.store.list_users():
             listed = self.store.user_customer_ids(u["email"])
             all_ = u["role"] == "admin"
-            out.append({**u, "all_customers": all_,
+            out.append({**u, "disabled": bool(u.get("disabled")), "all_customers": all_,
                         "customers": [c["id"] for c in everyone] if all_ else listed})
         return out
 
@@ -99,6 +99,20 @@ class Directory:
         if unknown:
             raise UsersError(f"no customer with id {', '.join(map(str, unknown))}", 404)
         self.store.save_user(email, role, None if role == "admin" else ids, name)
+        return self.user(email)
+
+    def set_disabled(self, email: str, disabled: bool, by: str | None = None) -> dict:
+        """Stop someone signing in for now (their sessions stop working at once), or let them again.
+        Their role and customers are kept."""
+        email = email.strip().lower()
+        user = self.user(email)
+        if user is None:
+            raise UsersError(f"{email} isn't a user", 404)
+        if disabled and by and by.lower() == email:
+            raise UsersError("you can't disable yourself", 409)
+        if disabled and user["role"] == "admin" and self._admins() == [email]:
+            raise UsersError(f"{email} is the only admin; make someone else an admin first", 409)
+        self.store.set_user_disabled(email, disabled)
         return self.user(email)
 
     def remove_user(self, email: str) -> dict:
@@ -131,4 +145,5 @@ class Directory:
         return customer
 
     def _admins(self) -> list[str]:
-        return [u["email"] for u in self.store.list_users() if u["role"] == "admin"]
+        """The admins who can sign in (a disabled admin doesn't count)."""
+        return [u["email"] for u in self.store.list_users() if u["role"] == "admin" and not u.get("disabled")]

@@ -276,6 +276,10 @@ class UserIn(BaseModel):
     name: str | None = Field(default=None, max_length=200)
 
 
+class DisableIn(BaseModel):
+    disabled: bool
+
+
 class CustomerIn(BaseModel):
     name: str = Field(max_length=80)
 
@@ -467,6 +471,11 @@ def create_app(
     def admin_save_user(email: str, body: UserIn) -> dict[str, Any]:
         """Add a user, or change one's role and customers (an admin belongs to every customer)."""
         return users_call(lambda: directory.save_user(email, body.role, body.customers, body.name))
+
+    @app.put("/api/admin/users/{email}/disabled", dependencies=auth)
+    def admin_disable_user(email: str, body: DisableIn, request: Request) -> dict[str, Any]:
+        """Disable someone for now (they can't sign in, and their sessions stop working), or enable them again."""
+        return users_call(lambda: directory.set_disabled(email, body.disabled, by=user_of(request)))
 
     @app.delete("/api/admin/users/{email}", dependencies=auth)
     def admin_remove_user(email: str) -> dict[str, Any]:

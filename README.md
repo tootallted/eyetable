@@ -1388,6 +1388,17 @@ customers yet.
 
 The only admin can't be removed or made a non-admin.
 
+**Disabling a user for now.** Each user's row has **Disable**, one click. While
+disabled, they can't sign in, and any session they have open stops working on
+its next request. Their role and customers are kept, and the row shows
+**Disabled**. **Enable**, another click, lets them back in as they were.
+
+* **Who can't be disabled:** you can't disable yourself, and the only enabled
+  admin can't be disabled.
+* **Elsewhere:** `eyetable users list` marks disabled users. The API is
+  `PUT /api/admin/users/<email>/disabled` with `{"disabled": true}` or
+  `{"disabled": false}`.
+
 **From the command line:** `eyetable users add you@example.com --role admin`
 adds the first admin. `eyetable users list` and `eyetable users remove` do the
 rest.
