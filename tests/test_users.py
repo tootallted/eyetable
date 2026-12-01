@@ -152,3 +152,5 @@ def test_older_users_tables_get_the_column(tmp_path):
     store.init()
     assert store.get_user_role("a@example.com") == "admin"  # an existing user stays enabled
     assert Directory(store).users()[0]["disabled"] is False
+    assert Directory(store).users()[0]["password"] == "none"  # and gets the password columns, empty
+    assert store.get_password("a@example.com")["password_hash"] is None

@@ -96,6 +96,10 @@
   .signin { display: grid; gap: 8px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
   .signin .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .btn.microsoft svg, .btn.google svg { flex: none; }
+  .pw-form { display: grid; gap: 10px; }
+  .pw-form .or { font-size: 12.5px; color: var(--muted); }
+  .pw-form .pw-new[hidden] { display: none; }
+  .pw-form .row { align-items: start; }
   #top-msg:empty { display: none; }
 
   main { padding: 24px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
@@ -631,7 +635,7 @@
   <section class="card settings" id="settings" aria-labelledby="settings-title">
     <h2 id="settings-title">Sign in to eyetable</h2>
     <div class="card-body">
-      <p class="hint">Sign in with your Google or Microsoft account. Only people an admin has added can use eyetable.</p>
+      <p class="hint">Sign in with your Google or Microsoft account, or your email address and password. Only people an admin has added can use eyetable.</p>
       <div class="signin" id="signin-box"><span class="hint">Finding the sign-in options…</span></div>
       <label class="check"><input type="checkbox" id="remember"> Stay signed in on this browser</label>
       <span class="hint" id="settings-msg" role="status"></span>
@@ -4371,10 +4375,17 @@
         $('token-box').open = true;
         return;
       }
+      if (resetLink && o.password) {  // from a "Forgot password?" email: choose a new one
+        $('settings').hidden = false;
+        box.appendChild(resetForm());
+        box.appendChild(el('div', { id: 'signin-msg', role: 'status' }));
+        return;
+      }
       var row = el('div', { class: 'actions' });
       if (o.google) row.appendChild(googleButton('Sign in with Google', function (t) { startSession('google', t); }, 'signin-msg'));
       if (o.microsoft) row.appendChild(microsoftButton('Sign in with Microsoft', null, 'signin-msg', true));
-      box.appendChild(row);
+      if (row.firstChild) box.appendChild(row);
+      if (o.password) box.appendChild(passwordForm(!!row.firstChild));
       box.appendChild(el('div', { id: 'signin-msg', role: 'status' }));
     }
 
@@ -4388,18 +4399,159 @@
             return body;
           });
         })
-        .then(function (s) {
-          clear($('signin-msg'));
-          var who = JSON.stringify({ email: s.email, provider: s.provider, expires: s.expires, role: s.role });
-          var remember = $('remember').checked;
-          write('sessionStorage', KEY_SESSION, who);
-          write('localStorage', KEY_SESSION, remember ? who : '');
-          $('api-token').value = '';
-          connect(s.session);
-          renderSession();
-        }, function (err) {
+        .then(finishSession, function (err) {
           clear($('signin-msg')).appendChild(banner('err', 'Not signed in: ' + err.message));
         });
+    }
+
+    // A session from the server (Google, Microsoft or a password): use it in place of the token.
+    function finishSession(s) {
+      clear($('signin-msg'));
+      var who = JSON.stringify({ email: s.email, provider: s.provider, expires: s.expires, role: s.role });
+      var remember = $('remember').checked;
+      write('sessionStorage', KEY_SESSION, who);
+      write('localStorage', KEY_SESSION, remember ? who : '');
+      $('api-token').value = '';
+      connect(s.session);
+      renderSession();
+    }
+
+    // -- Signing in with an email address and password (passwords.py) ------------------
+    // The same person as with Google or Microsoft: one profile per email address, any of the
+    // three. A temporary password (emailed when an admin adds you or resets yours) is swapped
+    // for your own the first time; "Forgot password?" emails a one-time link back to this page.
+    var resetLink = (function () {
+      var m = /(?:^#|&)reset=([^&]+)&email=([^&]+)/.exec(location.hash);
+      if (!m) return null;
+      // the token leaves the address bar (and history) at once; it is kept only here
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+      try { return { token: decodeURIComponent(m[1]), email: decodeURIComponent(m[2]) }; } catch (e) { return null; }
+    })();
+
+    function postJson(path, body) {
+      return fetch(apiRoot() + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(function (res) {
+          return res.json().catch(function () { return null; }).then(function (b) {
+            if (res.ok) return b;
+            var err = new Error((b && b.detail) || res.status + ' ' + res.statusText);
+            err.status = res.status;
+            throw err;
+          });
+        });
+    }
+
+    function signinMsg(kind, text) {
+      var box = clear($('signin-msg'));
+      if (text) box.appendChild(kind === 'hint' ? el('span', { class: 'hint', text: text }) : banner(kind, text));
+    }
+
+    // Your own password, typed twice. Answers why not, or '' when it will do.
+    function newPasswordFields() {
+      var first = el('input', { type: 'password', autocomplete: 'new-password', minlength: '10', maxlength: '200' });
+      var again = el('input', { type: 'password', autocomplete: 'new-password', maxlength: '200' });
+      var fields = el('div', { class: 'row' }, [
+        el('label', { class: 'field' }, ['New password', first, el('span', { class: 'note', text: 'At least 10 characters' })]),
+        el('label', { class: 'field' }, ['New password again', again])]);
+      return {
+        node: fields, first: first,
+        value: function () { return first.value; },
+        problem: function () {  // [why not, the field to fix], or null when it will do
+          if (first.value.length < 10) return ['A password needs at least 10 characters.', first];
+          if (first.value !== again.value) return ['The two new passwords aren\u2019t the same.', again];
+          return null;
+        }
+      };
+    }
+
+    var pwFormNode = null;  // kept across re-renders, so what you typed stays
+    function passwordForm(afterButtons) {
+      if (pwFormNode) return pwFormNode;
+      var info = sessionInfo();
+      var email = el('input', { type: 'email', id: 'pw-email', autocomplete: 'username', spellcheck: 'false',
+        placeholder: 'you@example.com', value: (info && info.email) || '' });
+      var pass = el('input', { type: 'password', id: 'pw-password', autocomplete: 'current-password', maxlength: '200' });
+      var fresh = newPasswordFields();
+      var freshBox = el('div', { class: 'pw-new', hidden: '' }, [
+        el('div', { class: 'hint', text: 'That was a temporary password: choose your own to finish signing in.' }), fresh.node]);
+      var go = el('button', { type: 'submit', class: 'btn primary', id: 'pw-go', text: 'Sign in' });
+      var forgot = el('button', { type: 'button', class: 'link', id: 'pw-forgot', text: 'Forgot password?' });
+      var form = el('form', { class: 'pw-form', id: 'pw-form', novalidate: '' }, [
+        afterButtons ? el('div', { class: 'or', text: 'or with your email address and password' }) : null,
+        el('div', { class: 'row' }, [
+          el('label', { class: 'field' }, ['Email address', email]),
+          el('label', { class: 'field' }, ['Password', pass])]),
+        freshBox,
+        el('div', { class: 'actions' }, [go, forgot])]);
+
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!email.value.trim() || !pass.value) { signinMsg('err', 'Type your email address and password.'); (email.value.trim() ? pass : email).focus(); return; }
+        var body = { provider: 'password', email: email.value.trim(), password: pass.value };
+        if (!freshBox.hidden) {
+          var why = fresh.problem();
+          if (why) { signinMsg('err', why[0]); why[1].focus(); why[1].select(); return; }
+          body.new_password = fresh.value();
+        }
+        go.disabled = true;
+        signinMsg('hint', 'Checking your password\u2026');
+        postJson('/api/session', body).then(function (s) {
+          pass.value = '';
+          freshBox.hidden = true;
+          go.textContent = 'Sign in';
+          finishSession(s);
+        }, function (err) {
+          if (err.status === 409) {  // a temporary password: now choose your own
+            freshBox.hidden = false;
+            go.textContent = 'Set password and sign in';
+            signinMsg('', '');
+            fresh.first.focus();
+            return;
+          }
+          signinMsg('err', 'Not signed in: ' + err.message);
+        }).then(function () { go.disabled = false; });
+      });
+
+      forgot.addEventListener('click', function () {
+        if (!email.value.trim()) { signinMsg('err', 'Type your email address first, then press Forgot password.'); email.focus(); return; }
+        forgot.disabled = true;
+        signinMsg('hint', 'Sending\u2026');
+        postJson('/api/password/forgot', { email: email.value.trim(), page_url: location.origin + location.pathname }).then(function (r) {
+          signinMsg('ok', r.message + ' The link works once, for an hour.');
+        }, function (err) {
+          signinMsg('err', 'The email couldn\u2019t be sent: ' + err.message);
+        }).then(function () { forgot.disabled = false; });
+      });
+      pwFormNode = form;
+      return form;
+    }
+
+    // From a "Forgot password?" email (#reset=TOKEN&email=...): choose a new password, then you're in.
+    function resetForm() {
+      var fresh = newPasswordFields();
+      var go = el('button', { type: 'submit', class: 'btn primary', text: 'Set password and sign in' });
+      var cancel = el('button', { type: 'button', class: 'link', text: 'Sign in another way' });
+      var form = el('form', { class: 'pw-form', id: 'pw-reset', novalidate: '' }, [
+        el('div', null, [el('strong', { text: 'Choose a new password' }), ' for ' + resetLink.email]),
+        fresh.node,
+        el('div', { class: 'actions' }, [go, cancel])]);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var why = fresh.problem();
+        if (why) { signinMsg('err', why[0]); why[1].focus(); why[1].select(); return; }
+        go.disabled = true;
+        signinMsg('hint', 'Setting your password\u2026');
+        postJson('/api/password/reset', { token: resetLink.token, new_password: fresh.value() }).then(function (s) {
+          resetLink = null;
+          renderSignin();
+          finishSession(s);
+        }, function (err) {
+          signinMsg('err', err.message);
+          go.disabled = false;
+        });
+      });
+      cancel.addEventListener('click', function () { resetLink = null; renderSignin(); });
+      setTimeout(function () { fresh.first.focus(); }, 0);
+      return form;
     }
 
     function forgetSession() {
@@ -4430,9 +4582,9 @@
       if (!state.connected || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
       if (!state.connected || !me) return;
       if (me.email) {
-        var via = me.provider === 'microsoft' ? 'Microsoft' : 'Google';
+        var via = me.provider === 'microsoft' ? 'Microsoft' : me.provider === 'password' ? 'password' : 'Google';
         top.appendChild(el('span', { class: 'who', text: me.email,
-          title: 'Signed in to eyetable with ' + via + (info && info.expires ? ' until ' + fmtTime(new Date(info.expires * 1000).toISOString()) : '') }));
+          title: 'Signed in to eyetable with ' + (via === 'password' ? 'a password' : via) + (info && info.expires ? ' until ' + fmtTime(new Date(info.expires * 1000).toISOString()) : '') }));
         top.appendChild(el('span', { class: 'via', text: 'with ' + via }));
       } else {
         top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
@@ -4449,11 +4601,11 @@
       }
     }
 
-    // "Sign in": opens the sign-in card (Google and Microsoft), from the header. A sign-in there
+    // "Sign in": opens the sign-in card (Google, Microsoft, password), from the header. A sign-in there
     // replaces an API token connection with the person's own.
     function signInLink() {
       var a = el('button', { type: 'button', class: 'btn small primary', text: 'Sign in',
-        title: 'Sign in to eyetable with your Google or Microsoft account' });
+        title: 'Sign in to eyetable with your Google or Microsoft account, or a password' });
       a.addEventListener('click', function () {
         $('settings').hidden = false;
         if (!signinOpts) loadSigninOptions(); else renderSignin();

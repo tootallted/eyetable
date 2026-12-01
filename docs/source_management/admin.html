@@ -10,12 +10,14 @@
   :root {
     --bg: #f6f7f9; --surface: #fff; --surface-2: #f1f3f6; --text: #1d2330; --muted: #5d6676; --border: #dde1e8;
     --accent: #255f85; --accent-soft: #e3eef6; --ok: #146c43; --ok-soft: #e3f4ea; --err: #b42318; --err-soft: #fdecea;
+    --warn: #8a5a00; --warn-soft: #fff4db;
     --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
       --bg: #12151b; --surface: #1a1f27; --surface-2: #222833; --text: #e6e9ef; --muted: #9aa3b2; --border: #2c333f;
       --accent: #7aa2ff; --accent-soft: #1e2a44; --ok: #5fd19a; --ok-soft: #173326; --err: #ff8a80; --err-soft: #3a1d1b;
+      --warn: #f2c36b; --warn-soft: #3a2e14;
     }
   }
   * { box-sizing: border-box; }
@@ -44,6 +46,9 @@
   .all { color: var(--muted); font-style: italic; }
   .banner { padding: 8px 12px; border-radius: 8px; font-size: 13px; }
   .banner.ok { background: var(--ok-soft); color: var(--ok); } .banner.err { background: var(--err-soft); color: var(--err); }
+  .banner.warn { background: var(--warn-soft); color: var(--warn); }
+  .banner code { font-family: var(--mono); font-size: 13px; padding: 1px 6px; border-radius: 4px; background: var(--surface); color: var(--text); user-select: all; }
+  .pw { white-space: nowrap; }
   .muted { color: var(--muted); }
   .actions { display: flex; gap: 6px; justify-content: flex-end; }
   tr.off td { color: var(--muted); }
@@ -64,9 +69,10 @@
 
   <section class="card" id="users-card" hidden>
     <h2>Users</h2>
-    <p class="hint">Who may sign in (with Google or Microsoft, using this address) and what they may do:
+    <p class="hint">Who may sign in (with Google, Microsoft or a password, using this address) and what they may do:
       <b>Admin</b>: everything, including this page. <b>Operator</b>: load data and change sources.
-      <b>Reader</b>: look and query only. An admin belongs to every customer.</p>
+      <b>Reader</b>: look and query only. An admin belongs to every customer.
+      A new user is emailed a temporary password, which they replace with their own the first time they sign in.</p>
     <form class="row" id="add-user">
       <input type="email" id="new-email" placeholder="name@example.com" required aria-label="Email address">
       <select id="new-role" aria-label="Role"><option value="reader">Reader</option><option value="operator">Operator</option><option value="admin">Admin</option></select>
@@ -119,6 +125,18 @@
     });
   }
   var JSON_HEADERS = { 'Content-Type': 'application/json' };
+  var PAGE_URL = new URL('./', location.href).href.split('#')[0].split('?')[0];
+
+  // What happened to a temporary password: emailed, or (no email) shown here to pass on.
+  function sayTemporary(lead, email, r) {
+    if (r.emailed) { say('ok', lead + ' A temporary password was emailed to ' + email + '.'); return; }
+    var m = $('msg');
+    m.textContent = '';
+    m.appendChild(el('div', { class: 'banner warn' }, [
+      lead + ' The email couldn\u2019t be sent (' + r.why + '). Give ' + email + ' this temporary password yourself: ',
+      el('code', { text: r.temporary_password }),
+      ' They choose their own when they sign in; it works for 7 days.']));
+  }
 
   function load() {
     if (!token) { say('err', 'Sign in on the source management page first, then open Admin from there.'); return; }
@@ -148,7 +166,7 @@
   }
 
   function render() {
-    var head = el('tr', null, ['Email', 'Role', 'Customers', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
+    var head = el('tr', null, ['Email', 'Role', 'Customers', 'Password', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
     var rows = data.users.map(function (u) {
       var role = el('select', { 'aria-label': 'Role of ' + u.email }, data.roles.map(function (r) {
         return el('option', { value: r, text: r.charAt(0).toUpperCase() + r.slice(1) });
@@ -184,6 +202,21 @@
           .then(function () { say('ok', (u.disabled ? 'Enabled ' : 'Disabled ') + u.email + (u.disabled ? '; they can sign in again.' : '; they can’t sign in until you enable them.')); return load(); },
                 function (err) { say('err', err.message); toggle.disabled = false; });
       });
+      // a new temporary password, emailed; their own stops working (Google and Microsoft still do)
+      var reset = el('button', { class: 'btn', type: 'button', text: 'Reset password',
+        title: 'Email ' + u.email + ' a new temporary password; they choose their own when they sign in' });
+      reset.addEventListener('click', function () {
+        if (!confirm('Reset the password of ' + u.email + '? Their current password stops working, and they are emailed a temporary one. ' +
+                     'Signing in with Google or Microsoft isn\u2019t affected.')) return;
+        reset.disabled = true;
+        api('/api/admin/users/' + encodeURIComponent(u.email) + '/reset-password', { method: 'POST', headers: JSON_HEADERS,
+          body: JSON.stringify({ page_url: PAGE_URL }) })
+          .then(function (r) { sayTemporary('Reset the password of ' + u.email + '.', u.email, r); return load(); },
+                function (err) { say('err', err.message); reset.disabled = false; });
+      });
+      var pw = u.password === 'set' ? ['Set', 'They chose their own password']
+        : u.password === 'temporary' ? ['Temporary', 'A temporary password: they choose their own when they first sign in with it']
+        : ['None', 'No password: they sign in with Google or Microsoft (Reset password gives them one)'];
       var remove = el('button', { class: 'btn danger', type: 'button', text: 'Remove' });
       remove.addEventListener('click', function () {
         if (!confirm('Remove ' + u.email + '? They can no longer sign in.')) return;
@@ -194,8 +227,9 @@
       if (u.disabled) emailCell.appendChild(el('span', { class: 'off-tag', text: 'Disabled' }));
       return el('tr', { class: u.disabled ? 'off' : '' }, [
         emailCell, el('td', null, [role]), custCell,
+        el('td', { class: 'pw' + (u.password === 'none' ? ' muted' : ''), text: pw[0], title: pw[1] }),
         el('td', { text: when(u.last_sign_in_at) + (u.last_provider ? ' (' + u.last_provider + ')' : '') }),
-        el('td', null, [el('div', { class: 'actions' }, [save, toggle, remove])])
+        el('td', null, [el('div', { class: 'actions' }, [save, reset, toggle, remove])])
       ]);
     });
     var u = $('users');
@@ -231,8 +265,13 @@
     e.preventDefault();
     var email = $('new-email').value.trim().toLowerCase();
     api('/api/admin/users/' + encodeURIComponent(email), { method: 'PUT', headers: JSON_HEADERS,
-      body: JSON.stringify({ role: $('new-role').value, customers: [] }) })
-      .then(function () { $('new-email').value = ''; say('ok', 'Added ' + email + '. Tick their customers below, then Save.'); return load(); },
+      body: JSON.stringify({ role: $('new-role').value, customers: [], page_url: PAGE_URL }) })
+      .then(function (u) {
+        $('new-email').value = '';
+        var lead = 'Added ' + email + '. Tick their customers below, then Save.';
+        if (u.invitation) sayTemporary(lead, email, u.invitation); else say('ok', lead);
+        return load();
+      },
             function (err) { say('err', err.message); });
   });
   $('add-customer').addEventListener('submit', function (e) {

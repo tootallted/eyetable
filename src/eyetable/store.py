@@ -336,6 +336,18 @@ class CoreStore:
             sa.Column("last_sign_in_at", UTCDateTime()),
             sa.Column("last_provider", sa.String(16)),
             sa.Column("disabled", sa.Boolean),  # true: may not sign in for now (empty means enabled)
+            sa.Column("password_hash", sa.Text),  # scrypt (passwords.py); none: Google / Microsoft only
+            sa.Column("must_change_password", sa.Boolean),  # a temporary password: choose your own first
+            sa.Column("password_set_at", UTCDateTime()),
+        )
+        # One-time password reset links (passwords.py): only each token's SHA-256 is kept.
+        self.password_resets = sa.Table(
+            "password_resets",
+            self.metadata,
+            sa.Column("token_hash", sa.String(64), primary_key=True),
+            sa.Column("email", sa.String(254), nullable=False),
+            sa.Column("expires_at", UTCDateTime(), nullable=False),
+            sa.Column("used_at", UTCDateTime()),
         )
         self.customers = sa.Table(
             "customers",
@@ -778,6 +790,39 @@ class CoreStore:
         with self.db.connect() as conn:
             row = conn.execute(sa.select(self.users.c.role, self.users.c.disabled).where(self.users.c.email == email)).first()
         return row.role if row and not row.disabled else None
+
+    def get_password(self, email: str) -> dict[str, Any] | None:
+        """The user's password hash, whether it's temporary, when it was set, and whether they're
+        disabled; None for someone who isn't a user."""
+        with self.db.connect() as conn:
+            row = conn.execute(sa.select(self.users.c.password_hash, self.users.c.must_change_password,
+                                         self.users.c.password_set_at, self.users.c.disabled, self.users.c.name)
+                               .where(self.users.c.email == email)).mappings().first()
+        return dict(row) if row else None
+
+    def set_password(self, email: str, password_hash: str | None, must_change: bool) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(
+                password_hash=password_hash, must_change_password=must_change, password_set_at=_now(), updated_at=_now()))
+            # a new password ends the reset links sent before it
+            conn.execute(sa.delete(self.password_resets).where(self.password_resets.c.email == email))
+
+    def add_password_reset(self, token_hash: str, email: str, expires_at: dt.datetime) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.password_resets).where(self.password_resets.c.expires_at < _now()))
+            conn.execute(sa.insert(self.password_resets).values(token_hash=token_hash, email=email, expires_at=expires_at))
+
+    def use_password_reset(self, token_hash: str) -> str | None:
+        """The email a reset token is for, marking it used; None if it's unknown, used or expired."""
+        with self.db.begin() as conn:
+            row = conn.execute(sa.select(self.password_resets).where(
+                self.password_resets.c.token_hash == token_hash)).mappings().first()
+            if not row or row["used_at"] is not None or row["expires_at"] < _now():
+                return None
+            done = conn.execute(sa.update(self.password_resets).where(
+                self.password_resets.c.token_hash == token_hash, self.password_resets.c.used_at.is_(None))
+                .values(used_at=_now())).rowcount
+            return row["email"] if done == 1 else None
 
     def set_user_disabled(self, email: str, disabled: bool) -> None:
         with self.db.begin() as conn:

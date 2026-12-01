@@ -76,7 +76,10 @@ class Directory:
         for u in self.store.list_users():
             listed = self.store.user_customer_ids(u["email"])
             all_ = u["role"] == "admin"
-            out.append({**u, "disabled": bool(u.get("disabled")), "all_customers": all_,
+            from eyetable.passwords import describe
+
+            public = {k: v for k, v in u.items() if k not in ("password_hash", "must_change_password")}  # never the hash
+            out.append({**public, "password": describe(u), "disabled": bool(u.get("disabled")), "all_customers": all_,
                         "customers": [c["id"] for c in everyone] if all_ else listed})
         return out
 

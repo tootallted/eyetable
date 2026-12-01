@@ -68,6 +68,10 @@ def parse_allowed(text: str | None) -> list[str]:
     return [x.strip().lower() for x in (text or "").replace(";", ",").split(",") if x.strip()]
 
 
+# checked against when the address isn't a user, so a wrong address takes as long as a wrong password
+_DUMMY_HASH = "scrypt$16384$8$1$" + "00" * 16 + "$" + "00" * 32
+
+
 class SignIn:
     def __init__(self, api_token: str, allowed: list[str] | str | None = None,
                  google_client_id: str | None = DEFAULT_GOOGLE_CLIENT_ID,
@@ -93,6 +97,7 @@ class SignIn:
             "google": {"client_id": self.google_client_id} if self.google_client_id else None,
             "microsoft": {"client_id": self.ms_client_id, "tenant_id": self.ms_tenant_id}
             if self.ms_client_id and self.ms_tenant_id else None,
+            "password": bool(self.directory),  # an email address and password (passwords.py)
             "session_hours": self.session_seconds / 3600,
         }
 
@@ -194,6 +199,36 @@ class SignIn:
             raise SignInError(f"{person.email} isn't a user of eyetable; ask an admin to add you", 403)
         if self.directory:
             self.directory.store.touch_sign_in(person.email, person.provider, person.name)
+        return {**self.session_for(person), "role": role}
+
+    def sign_in_password(self, email: str, password: str, new_password: str | None = None) -> dict[str, Any]:
+        """Sign in with an email address and password (passwords.py). A temporary password needs
+        `new_password` too: the first answer without one is a 409 asking for it."""
+        from eyetable import passwords as pw
+
+        if not self.directory:
+            raise SignInError("signing in with a password isn't available on this server", 400)
+        email = (email or "").strip().lower()
+        row = self.directory.store.get_password(email) if email else None
+        role = self.role_of(email) if row else None
+        stored = row["password_hash"] if row else None
+        ok = pw.check_password(password or "", stored or _DUMMY_HASH)  # the same work whether or not they're a user
+        if not (row and stored and role and ok):
+            raise SignInError("wrong email address or password", 401)
+        if row["must_change_password"]:
+            if pw.expired(row["password_set_at"], True):
+                raise SignInError("that temporary password has expired; use Forgot password, or ask an admin to reset it", 401)
+            if not new_password:
+                raise SignInError("choose your own password to finish signing in", 409)
+            if new_password == password:
+                raise SignInError("choose a new password, not the temporary one", 400)
+            try:
+                pw.check_rules(new_password, email)
+            except pw.PasswordError as exc:
+                raise SignInError(str(exc), 400) from None
+            self.directory.store.set_password(email, pw.hash_password(new_password), False)
+        person = Person(email, "password", row.get("name"))
+        self.directory.store.touch_sign_in(email, "password", None)
         return {**self.session_for(person), "role": role}
 
     # -- sessions -----------------------------------------------------------------

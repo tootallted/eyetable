@@ -46,6 +46,7 @@ from eyetable.groups import KEEP, GroupRunner
 from eyetable import msfiles
 from eyetable.signin import SignIn, SignInError
 from eyetable import users as users_mod
+from eyetable import passwords
 from eyetable.ratelimit import SlidingWindow, client_ip
 from eyetable.schedule import ScheduleError, describe, next_runs, normalize
 from eyetable.statements import count as statement_count
@@ -237,8 +238,25 @@ class SheetIn(BaseModel):
 
 
 class SessionIn(BaseModel):
-    provider: str = Field(pattern="^(google|microsoft)$")
-    token: str = Field(min_length=10, max_length=16384)  # Google: an access token; Microsoft: an ID token
+    provider: str = Field(pattern="^(google|microsoft|password)$")
+    token: str | None = Field(default=None, min_length=10, max_length=16384)  # Google: an access token; Microsoft: an ID token
+    email: str | None = Field(default=None, max_length=254)  # password: the address, the password,
+    password: str | None = Field(default=None, max_length=200)  # and, for a temporary one, the new password
+    new_password: str | None = Field(default=None, max_length=200)
+
+
+class ForgotIn(BaseModel):
+    email: str = Field(max_length=254)
+    page_url: str | None = Field(default=None, max_length=500)
+
+
+class ResetIn(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    new_password: str = Field(max_length=200)
+
+
+class PageIn(BaseModel):
+    page_url: str | None = Field(default=None, max_length=500)
 
 
 def sign_ins(body: Any) -> Any:
@@ -275,6 +293,7 @@ class UserIn(BaseModel):
     role: str = Field(max_length=16)
     customers: list[int] = Field(default_factory=list, max_length=500)
     name: str | None = Field(default=None, max_length=200)
+    page_url: str | None = Field(default=None, max_length=500)  # the sign-in page, for a new user's email
 
 
 class DisableIn(BaseModel):
@@ -434,11 +453,79 @@ def create_app(
         """Sign in with a Google access token or a Microsoft ID token; someone on the allow list gets a
         session token to use in place of the API token."""
         try:
+            if body.provider == "password":
+                return signin.sign_in_password(body.email or "", body.password or "", body.new_password)
+            if not body.token:
+                raise SignInError("no sign-in token was sent", 400)
             return signin.sign_in(body.provider, body.token)
         except SignInError as exc:
             if exc.status in (401, 403):
                 auth_failures.hit(client_ip(request))
             raise HTTPException(exc.status, str(exc)) from None
+
+    # -- passwords (passwords.py): forgot, reset, and the emails --------------------------
+
+    def page_url_of(request: Request, given: str | None) -> str:
+        own = f"{request.url.scheme}://{request.url.netloc}"
+        return passwords.safe_page_url(given, cors_origins if cors_origins is not None else DEFAULT_CORS_ORIGINS, own)
+
+    def send_mail(to: str, message: tuple[str, str, str]) -> None:
+        mailer = getattr(groups, "mailer", None)
+        if mailer is None:
+            raise HTTPException(503, "email isn't set up on the eyetable server (EYETABLE_SMTP_ in .env)")
+        try:
+            mailer.send([to], *message)
+        except Exception as exc:
+            from eyetable.notify import describe_error
+
+            raise HTTPException(502, "the email couldn't be sent: " + describe_error(exc)) from None
+
+    recent_resets: dict[str, float] = {}
+
+    @app.post("/api/password/forgot")
+    def forgot_password(body: ForgotIn, request: Request) -> dict[str, Any]:
+        """Email a one-time link to choose a new password. The answer is the same whether or not the
+        address is a user's."""
+        import time as _time
+
+        email = body.email.strip().lower()
+        reply = {"sent": True, "message": f"If {email} is an eyetable user, a link to choose a new password is on its way."}
+        if _time.monotonic() - recent_resets.get(email, -1e9) < 60:  # at most one a minute per address
+            return reply
+        recent_resets[email] = _time.monotonic()
+        if store.get_user_role(email) is None:  # not a user, or disabled: nothing is sent
+            return reply
+        token_, hashed = passwords.new_reset_token()
+        store.add_password_reset(hashed, email, dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=passwords.RESET_MINUTES))
+        send_mail(email, passwords.reset_email(page_url_of(request, body.page_url), token_, email))
+        return reply
+
+    @app.post("/api/password/reset")
+    def reset_password(body: ResetIn, request: Request) -> dict[str, Any]:
+        """Choose a new password with a reset link's token, and sign in."""
+        email = store.use_password_reset(passwords.token_hash(body.token))
+        if email is None:
+            auth_failures.hit(client_ip(request))
+            raise HTTPException(400, "this link has expired or was already used; ask for a new one with Forgot password")
+        try:
+            passwords.check_rules(body.new_password, email)
+        except passwords.PasswordError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if store.get_user_role(email) is None:
+            raise HTTPException(403, f"{email} can't sign in at the moment; ask an admin")
+        store.set_password(email, passwords.hash_password(body.new_password), False)
+        return signin.sign_in_password(email, body.new_password)
+
+    def give_temporary_password(email: str, request: Request, page_url: str | None, reset: bool) -> dict[str, Any]:
+        """A new temporary password for the user, emailed to them; if email can't be sent, the admin
+        is given it to pass on."""
+        temp = passwords.temporary_password()
+        store.set_password(email, passwords.hash_password(temp), True)
+        try:
+            send_mail(email, passwords.welcome_email(email, temp, page_url_of(request, page_url), reset=reset))
+            return {"emailed": True}
+        except HTTPException as exc:
+            return {"emailed": False, "why": exc.detail, "temporary_password": temp}
 
     @app.get("/api/session")
     def who_am_i(request: Request,
@@ -469,9 +556,23 @@ def create_app(
                                    "roles": list(users_mod.ROLES)})
 
     @app.put("/api/admin/users/{email}", dependencies=auth)
-    def admin_save_user(email: str, body: UserIn) -> dict[str, Any]:
-        """Add a user, or change one's role and customers (an admin belongs to every customer)."""
-        return users_call(lambda: directory.save_user(email, body.role, body.customers, body.name))
+    def admin_save_user(email: str, body: UserIn, request: Request) -> dict[str, Any]:
+        """Add a user, or change one's role and customers (an admin belongs to every customer). A new
+        user is emailed a temporary password (they can also sign in with Google or Microsoft)."""
+        new = directory.user(email) is None
+        user = users_call(lambda: directory.save_user(email, body.role, body.customers, body.name))
+        if new:
+            invitation = give_temporary_password(user["email"], request, body.page_url, reset=False)
+            user = {**users_call(lambda: directory.user(user["email"])), "invitation": invitation}
+        return user
+
+    @app.post("/api/admin/users/{email}/reset-password", dependencies=auth)
+    def admin_reset_password(email: str, body: PageIn, request: Request) -> dict[str, Any]:
+        """Give the user a new temporary password, emailed to them; they choose their own when they sign in."""
+        user = directory.user(email)
+        if user is None:
+            raise HTTPException(404, f"{email} isn't a user")
+        return {"email": user["email"], **give_temporary_password(user["email"], request, body.page_url, reset=True)}
 
     @app.put("/api/admin/users/{email}/disabled", dependencies=auth)
     def admin_disable_user(email: str, body: DisableIn, request: Request) -> dict[str, Any]:

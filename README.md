@@ -1380,10 +1380,11 @@ http://127.0.0.1:8765/hook?key=<EYETABLE_HOOK_KEY>&source=nightly_export&target_
 ### Signing in, users, roles and customers
 
 The page opens on **Sign in to eyetable**. Nothing else shows until you sign in
-with a Google account or a Microsoft (Entra ID) work account. Once you're in,
-the header shows:
+with a Google account, a Microsoft account, or your email address and a
+password. Once you're in, the header shows:
 
-* the address you signed in with, and **with Google** or **with Microsoft**
+* the address you signed in with, and **with Google**, **with Microsoft** or
+  **with password**
 * your role
 * **Admin**, for admins, which opens the admin page
 * **Sign out**
@@ -1428,6 +1429,36 @@ its next request. Their role and customers are kept, and the row shows
 * **Elsewhere:** `eyetable users list` marks disabled users. The API is
   `PUT /api/admin/users/<email>/disabled` with `{"disabled": true}` or
   `{"disabled": false}`.
+
+**Passwords.** A user has one profile per email address. They can sign in with
+a password, Google or Microsoft, whichever they like, and get the same role and
+customers each time. Passwords are kept only as salted scrypt hashes
+(`passwords.py`), and emails go out through the SMTP settings in `.env` (see
+group emails).
+
+* **A new user** added on the admin page is emailed a temporary password. The
+  first time they sign in with it, the page asks them to choose their own (at
+  least 10 characters). A temporary password works for 7 days.
+* **Reset password** on a user's row emails them a new temporary password. Their
+  old password stops working; Google and Microsoft sign-in aren't affected.
+* **No email set up?** The admin page shows the temporary password instead, for
+  the admin to pass on.
+* **Forgot password?** on the sign-in card emails a link back to the page. It
+  works once, for an hour, and the page asks for a new password, then signs them
+  in. The answer is the same whether or not the address is a user, and at most
+  one email goes to an address a minute.
+* **The Password column** on the admin page says **None** (Google or Microsoft
+  only), **Temporary** or **Set**. The hash never leaves the server.
+* **Refused:** a disabled user, a wrong password and an unknown address all get
+  the same "wrong email address or password". Repeated failures from one address
+  are blocked for a while, as for the API token.
+
+API: `POST /api/session` with `{"provider": "password", "email", "password"}`
+(plus `"new_password"` after a 409 for a temporary one),
+`POST /api/password/forgot` (`{"email", "page_url"}`),
+`POST /api/password/reset` (`{"token", "new_password"}`), and
+`POST /api/admin/users/<email>/reset-password`. The emails' links only ever
+point at an allowed page origin or the API itself.
 
 **From the command line:** `eyetable users add you@example.com --role admin`
 adds the first admin. `eyetable users list` and `eyetable users remove` do the
