@@ -81,23 +81,32 @@ class SignIn:
         self._client = client
         self._jwks: Any = None
         self._lock = threading.Lock()
+        self.directory: Any = None  # users.Directory: the users table (set by create_app)
 
     # -- what the page may offer -------------------------------------------------
 
     def options(self) -> dict[str, Any]:
         """What the page needs to offer sign-in (none of it secret)."""
         return {
-            "enabled": bool(self.allowed),
+            "enabled": bool(self.allowed) or bool(self.directory and self.directory.any_users()),
             "google": {"client_id": self.google_client_id} if self.google_client_id else None,
             "microsoft": {"client_id": self.ms_client_id, "tenant_id": self.ms_tenant_id}
             if self.ms_client_id and self.ms_tenant_id else None,
             "session_hours": self.session_seconds / 3600,
         }
 
-    def is_allowed(self, email: str) -> bool:
+    def role_of(self, email: str) -> str | None:
+        """The person's role (users.py), or None if they may not sign in. The users table decides;
+        an address on the older EYETABLE_ALLOWED_USERS list that isn't in it counts as an operator."""
         email = email.strip().lower()
+        role = self.directory.role_of(email) if self.directory else None
+        if role:
+            return role
         domain = "@" + email.rsplit("@", 1)[-1] if "@" in email else None
-        return any(a == email or (a.startswith("@") and a == domain) for a in self.allowed)
+        return "operator" if any(a == email or (a.startswith("@") and a == domain) for a in self.allowed) else None
+
+    def is_allowed(self, email: str) -> bool:
+        return self.role_of(email) is not None
 
     # -- checking what the page sent ------------------------------------------------
 
@@ -157,18 +166,21 @@ class SignIn:
 
     def sign_in(self, provider: str, token: str) -> dict[str, Any]:
         """Check a sign-in and, for someone on the allow list, start a session."""
-        if not self.allowed:
-            raise SignInError("signing in with an account isn't switched on: no one is on the allow list "
-                              "(EYETABLE_ALLOWED_USERS); use the API token", 403)
+        if not self.options()["enabled"]:
+            raise SignInError("signing in with an account isn't switched on yet: no users have been added; "
+                              "an admin adds them on the admin page (sign in there with the API token)", 403)
         if provider == "google":
             person = self.verify_google(token)
         elif provider == "microsoft":
             person = self.verify_microsoft(token)
         else:
             raise SignInError("provider is google or microsoft", 400)
-        if not self.is_allowed(person.email):
-            raise SignInError(f"{person.email} isn't allowed to use eyetable; ask to be added to EYETABLE_ALLOWED_USERS", 403)
-        return self.session_for(person)
+        role = self.role_of(person.email)
+        if role is None:
+            raise SignInError(f"{person.email} isn't a user of eyetable; ask an admin to add you", 403)
+        if self.directory:
+            self.directory.store.touch_sign_in(person.email, person.provider, person.name)
+        return {**self.session_for(person), "role": role}
 
     # -- sessions -----------------------------------------------------------------
 

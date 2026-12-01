@@ -1347,22 +1347,69 @@ http://127.0.0.1:8765/hook?key=<EYETABLE_HOOK_KEY>&source=nightly_export&target_
   one run is recorded. It needs a browser that runs JavaScript; programs such
   as curl or a scheduler call the API's `/hook` directly.
 
-### Signing in with Google or Microsoft
+### Signing in, users, roles and customers
 
-Instead of typing the API token, people can sign in to the page with a Google
-account or a Microsoft (Entra ID) work account, by their email address:
+The page opens on **Sign in to eyetable**. Nothing else shows until you sign in
+with a Google account or a Microsoft (Entra ID) work account. Once you're in,
+the header shows:
 
-* **Connection** shows **Sign in with Google** and **Sign in with Microsoft**
-  once the server has an allow list. The API token still works as before.
+* the address you signed in with, and **with Google** or **with Microsoft**
+* your role
+* **Admin**, for admins, which opens the admin page
+* **Sign out**
+
+**Administrator: use the API token**, tucked under the sign-in buttons, connects
+with the token instead. It's for scripts, and for when no one can sign in, such
+as before the first user exists.
+
+**Users.** Only addresses in `eyetable.users` can sign in, and each has one role.
+The API checks the role on every request, so a change applies at once. A
+removed user's session stops working straight away.
+
+| Role | May |
+|---|---|
+| **Admin** | everything, including the admin page (users and customers) |
+| **Operator** | everything else: load data, change sources, groups, destinations, views |
+| **Reader** | look and query only. The page hides Load data and the load buttons, and the API refuses anything that would change something. |
+
+The API token counts as an admin.
+
+**Customers.** These live in `eyetable.customers`, and
+`eyetable.user_customers` says which customers each user belongs to. An admin
+belongs to every customer without being listed. Sources aren't tied to
+customers yet.
+
+**The admin page** (`admin.html`, the **Admin** link) is for admins only:
+
+* add users by email, with a role
+* tick the customers each user belongs to
+* see when each user last signed in, and with which provider
+* add, rename and remove customers
+
+The only admin can't be removed or made a non-admin.
+
+**From the command line:** `eyetable users add you@example.com --role admin`
+adds the first admin. `eyetable users list` and `eyetable users remove` do the
+rest.
+
+API: `GET /api/admin/users`, `PUT/DELETE /api/admin/users/<email>`
+(`{"role": …, "customers": [ids]}`), `POST /api/admin/customers`,
+`PUT/DELETE /api/admin/customers/<id>`. `GET /api/session` says who you are,
+your role and your customers.
+
+How the sign-in itself works:
+
+* **Sign in with Google** and **Sign in with Microsoft** show once there's at
+  least one user. Microsoft also needs `EYETABLE_MS_CLIENT_ID` and
+  `EYETABLE_MS_TENANT_ID`.
 * The server checks the sign-in itself. For Google it asks Google about the
   access token: it must be for eyetable's OAuth client and have a verified
   email. For Microsoft it checks the ID token's signature against the
   tenant's published keys, its audience (the app registration), its tenant and
   its expiry. The person is the token's sign-in name (`preferred_username`).
-* Only emails on `EYETABLE_ALLOWED_USERS` get in. It takes addresses, and
-  `@domain` for everyone at a domain:
-  `EYETABLE_ALLOWED_USERS=ted@example.com,@example.com`. With no list, nobody
-  can sign in this way.
+* Only users in `eyetable.users` get in. The older `EYETABLE_ALLOWED_USERS`
+  list still works: its addresses, and `@domain` entries, count as operators
+  unless they're in the users table.
 * A sign-in gets a **session** the page uses in place of the token, for
   `EYETABLE_SESSION_HOURS` (12 by default). It is signed with a key made from
   the API token, so it survives restarts. Changing the API token ends every

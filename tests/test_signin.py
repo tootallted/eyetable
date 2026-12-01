@@ -59,7 +59,7 @@ def test_the_allow_list_takes_addresses_and_domains():
 def test_with_no_allow_list_only_the_token_gets_in():
     s = SignIn(TOKEN)
     assert s.options()["enabled"] is False
-    with pytest.raises(SignInError, match="allow list") as exc:
+    with pytest.raises(SignInError, match="no users have been added") as exc:
         s.sign_in("google", "g-token-abcdef")
     assert exc.value.status == 403
 
@@ -92,7 +92,7 @@ def test_a_token_signed_by_another_key_is_refused():
 
 
 def test_someone_off_the_list_is_refused():
-    with pytest.raises(SignInError, match="isn't allowed") as exc:
+    with pytest.raises(SignInError, match="isn't a user of eyetable") as exc:
         signin(allowed="ted@example.com").sign_in("microsoft", id_token(preferred_username="eve@example.com"))
     assert exc.value.status == 403
 

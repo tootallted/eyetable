@@ -79,6 +79,18 @@
   .google-top { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); min-width: 0; }
   .google-top .who { color: var(--text); font-weight: 500; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .google-top .g { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  /* until someone is signed in, only the sign-in card shows */
+  body.locked main > section:not(#settings), body.locked #dock, body.locked #toggle-settings,
+  body.locked #google-top, body.locked #ms-top { display: none !important; }
+  /* a reader can look and query, not change: the controls that change things go (the API refuses them anyway) */
+  body.role-reader [data-fold="load"], body.role-reader #destination-add, body.role-reader #group-new,
+  body.role-reader .load-btns, body.role-reader #q-save, body.role-reader .route-stat select + button { display: none !important; }
+  .settings .signin .actions { gap: 10px; }
+  .token-box { margin-top: 6px; font-size: 13px; }
+  .token-box summary { cursor: pointer; color: var(--muted); }
+  .token-box[open] { display: grid; gap: 10px; }
+  .session-top .role { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+  .session-top .via { color: var(--muted); }
   .session-top { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); min-width: 0; }
   .session-top .who { color: var(--text); font-weight: 500; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .signin { display: grid; gap: 8px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
@@ -595,7 +607,7 @@
   [hidden] { display: none !important; }
 </style>
 </head>
-<body>
+<body class="locked">
 <header class="top">
   <div class="brand"><b>eyetable</b><span>Source management</span></div>
   <span class="pill" id="status"><span class="dot"></span><span id="status-text">Not connected</span></span>
@@ -607,25 +619,25 @@
 
 <main>
   <div id="top-msg" role="status"></div>
-  <section class="card settings" id="settings" hidden aria-labelledby="settings-title">
-    <h2 id="settings-title">Connect to your eyetable API</h2>
+  <section class="card settings" id="settings" aria-labelledby="settings-title">
+    <h2 id="settings-title">Sign in to eyetable</h2>
     <div class="card-body">
-      <p class="hint">This page runs in your browser and talks to the eyetable API you run with
-        <code>eyetable serve</code>. Your data goes from this page straight to that API, nowhere else.</p>
-      <div class="signin" id="signin-box" hidden></div>
-      <div class="row">
-        <label class="field">API URL
-          <input type="url" id="api-base" placeholder="http://localhost:8765" autocomplete="off" spellcheck="false">
-        </label>
-        <label class="field">API token
-          <input type="password" id="api-token" placeholder="EYETABLE_API_TOKEN" autocomplete="off">
-        </label>
-      </div>
-      <div class="actions">
-        <button class="btn primary" id="connect" type="button">Connect</button>
-        <label class="check"><input type="checkbox" id="remember"> Remember on this browser</label>
-        <span class="hint" id="settings-msg" role="status"></span>
-      </div>
+      <p class="hint">Sign in with your Google or Microsoft account. Only people an admin has added can use eyetable.</p>
+      <div class="signin" id="signin-box"><span class="hint">Finding the sign-in options…</span></div>
+      <label class="check"><input type="checkbox" id="remember"> Stay signed in on this browser</label>
+      <span class="hint" id="settings-msg" role="status"></span>
+      <details class="token-box" id="token-box">
+        <summary>Administrator: use the API token</summary>
+        <div class="row">
+          <label class="field">API URL
+            <input type="url" id="api-base" placeholder="http://localhost:8765" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">API token
+            <input type="password" id="api-token" placeholder="EYETABLE_API_TOKEN" autocomplete="off">
+          </label>
+        </div>
+        <div class="actions"><button class="btn" id="connect" type="button">Connect with the token</button></div>
+      </details>
     </div>
   </section>
 
@@ -1308,6 +1320,8 @@
       $('status').className = 'pill ' + kind;
       $('status-text').textContent = text;
       $('status').title = text;
+      document.body.classList.toggle('locked', !state.connected);  // nothing but sign-in until connected
+      if (!state.connected) $('settings').hidden = false;
     }
 
     function connect(given) {
@@ -1484,6 +1498,8 @@
         state.sources = sources;
         var host = state.base.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
         setStatus('ok', 'Connected to ' + host);
+        $('settings').hidden = true;
+        loadMe();
         renderSources();
         renderDestination();
         updateQueryControls();
@@ -4249,9 +4265,15 @@
     function renderSignin() {
       var box = clear($('signin-box'));
       var o = signinOpts;
-      box.hidden = !(o && o.enabled && (o.google || o.microsoft));
-      if (box.hidden) return;
-      box.appendChild(el('div', { class: 'hint', text: 'Sign in with your account, or use the API token below.' }));
+      if (!o) {
+        box.appendChild(banner('err', 'The eyetable API can\u2019t be reached to sign in. It may be restarting; reload this page in a minute.'));
+        return;
+      }
+      if (!o.enabled) {  // no users yet: an administrator gets in with the token and adds them
+        box.appendChild(banner('warn', 'No one has been added yet. An administrator connects with the API token below and adds people on the admin page.'));
+        $('token-box').open = true;
+        return;
+      }
       var row = el('div', { class: 'actions' });
       if (o.google) row.appendChild(googleButton('Sign in with Google', function (t) { startSession('google', t); }, 'signin-msg'));
       if (o.microsoft) row.appendChild(microsoftButton('Sign in with Microsoft', null, 'signin-msg', true));
@@ -4271,7 +4293,7 @@
         })
         .then(function (s) {
           clear($('signin-msg'));
-          var who = JSON.stringify({ email: s.email, provider: s.provider, expires: s.expires });
+          var who = JSON.stringify({ email: s.email, provider: s.provider, expires: s.expires, role: s.role });
           var remember = $('remember').checked;
           write('sessionStorage', KEY_SESSION, who);
           write('localStorage', KEY_SESSION, remember ? who : '');
@@ -4295,22 +4317,43 @@
       write('sessionStorage', KEY_TOKEN, '');
       write('localStorage', KEY_TOKEN, '');
       state.connected = false;
+      state.me = null;
       setStatus('err', 'Signed out');
       $('settings').hidden = false;
-      $('settings-msg').textContent = 'Signed out. Sign in again, or enter the API token.';
+      $('settings-msg').textContent = 'Signed out.';
+      renderSession();
     }
 
     // Who is signed in, in the header.
     function renderSession() {
       var top = clear($('session-top'));
-      var info = sessionInfo();
-      if (!info || !isSession(read('sessionStorage', KEY_TOKEN) || read('localStorage', KEY_TOKEN) || state.token)) return;
-      top.appendChild(el('span', { class: 'who', text: info.email,
-        title: 'Signed in to eyetable with ' + (info.provider === 'microsoft' ? 'Microsoft' : 'Google') +
-          (info.expires ? ' until ' + fmtTime(new Date(info.expires * 1000).toISOString()) : '') }));
-      var out = el('button', { type: 'button', class: 'link', text: 'Sign out' });
-      out.addEventListener('click', signOutSession);
-      top.appendChild(out);
+      var me = state.me, info = sessionInfo();
+      var role = (me && me.role) || (info && info.role) || null;
+      document.body.classList.toggle('role-reader', state.connected && role === 'reader');
+      if (!state.connected || !me) return;
+      if (me.email) {
+        var via = me.provider === 'microsoft' ? 'Microsoft' : 'Google';
+        top.appendChild(el('span', { class: 'who', text: me.email,
+          title: 'Signed in to eyetable with ' + via + (info && info.expires ? ' until ' + fmtTime(new Date(info.expires * 1000).toISOString()) : '') }));
+        top.appendChild(el('span', { class: 'via', text: 'with ' + via }));
+      } else {
+        top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
+      }
+      if (role) top.appendChild(el('span', { class: 'role', text: role.charAt(0).toUpperCase() + role.slice(1),
+        title: role === 'admin' ? 'Admin: everything, including users and customers' : role === 'operator'
+          ? 'Operator: load data and change sources' : 'Reader: look and query, but not change anything' }));
+      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Admin',
+        title: 'Users and customers' }));
+      if (me.email) {
+        var out = el('button', { type: 'button', class: 'link', text: 'Sign out' });
+        out.addEventListener('click', signOutSession);
+        top.appendChild(out);
+      }
+    }
+
+    // Who this is (GET /api/session): their address, how they signed in, their role.
+    function loadMe() {
+      return api('/api/session').then(function (me) { state.me = me; renderSession(); }, function () {});
     }
 
     // -- Sign in with Microsoft (Entra ID): eyetable itself, and OneDrive / SharePoint files ----
@@ -6250,7 +6293,7 @@
       renderSession();
       if (savedToken) { connect(savedToken); return; }
       $('settings').hidden = false;
-      $('settings-msg').textContent = 'Sign in, or enter the API token. Tick Remember on this browser and the page connects by itself from then on.';
+      $('settings-msg').textContent = '';
     });
   })();
 </script>

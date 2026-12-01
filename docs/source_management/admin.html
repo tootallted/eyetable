@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>eyetable admin</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --surface: #fff; --surface-2: #f1f3f6; --text: #1d2330; --muted: #5d6676; --border: #dde1e8;
+    --accent: #255f85; --accent-soft: #e3eef6; --ok: #146c43; --ok-soft: #e3f4ea; --err: #b42318; --err-soft: #fdecea;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #12151b; --surface: #1a1f27; --surface-2: #222833; --text: #e6e9ef; --muted: #9aa3b2; --border: #2c333f;
+      --accent: #7aa2ff; --accent-soft: #1e2a44; --ok: #5fd19a; --ok-soft: #173326; --err: #ff8a80; --err-soft: #3a1d1b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  header b { font-size: 16px; } header .who { color: var(--muted); font-size: 13px; margin-left: auto; }
+  a { color: var(--accent); }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: grid; gap: 12px; }
+  h2 { margin: 0; font-size: 16px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type=text], input[type=email], select { font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+  input[type=email] { min-width: 260px; }
+  .btn { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.danger { color: var(--err); }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  td.mono { font-family: var(--mono); font-size: 12.5px; }
+  .custs { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+  .custs label { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+  .all { color: var(--muted); font-style: italic; }
+  .banner { padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+  .banner.ok { background: var(--ok-soft); color: var(--ok); } .banner.err { background: var(--err-soft); color: var(--err); }
+  .muted { color: var(--muted); }
+  .actions { display: flex; gap: 6px; justify-content: flex-end; }
+  @media (max-width: 700px) { input[type=email] { min-width: 0; width: 100%; } }
+</style>
+</head>
+<body>
+<header>
+  <b>eyetable</b><span class="muted">Admin: users and customers</span>
+  <a href="./">Back to source management</a>
+  <span class="who" id="who"></span>
+</header>
+<main>
+  <div id="msg" role="status"></div>
+
+  <section class="card" id="users-card" hidden>
+    <h2>Users</h2>
+    <p class="hint">Who may sign in (with Google or Microsoft, using this address) and what they may do:
+      <b>Admin</b>: everything, including this page. <b>Operator</b>: load data and change sources.
+      <b>Reader</b>: look and query only. An admin belongs to every customer.</p>
+    <form class="row" id="add-user">
+      <input type="email" id="new-email" placeholder="name@example.com" required aria-label="Email address">
+      <select id="new-role" aria-label="Role"><option value="reader">Reader</option><option value="operator">Operator</option><option value="admin">Admin</option></select>
+      <button class="btn primary" type="submit">Add user</button>
+    </form>
+    <div class="table-wrap" id="users"></div>
+  </section>
+
+  <section class="card" id="customers-card" hidden>
+    <h2>Customers</h2>
+    <p class="hint">Add customers here, then tick the customers each user belongs to above.</p>
+    <form class="row" id="add-customer">
+      <input type="text" id="new-customer" maxlength="80" placeholder="Customer name" required aria-label="Customer name">
+      <button class="btn primary" type="submit">Add customer</button>
+    </form>
+    <div class="table-wrap" id="customers"></div>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  // Uses the sign-in of the source management page (this tab, or this browser with "Stay signed in").
+  function read(store, key) { try { return window[store].getItem(key) || ''; } catch (e) { return ''; } }
+  var base = (read('sessionStorage', 'eyetable.apiBase') || read('localStorage', 'eyetable.apiBase') || location.origin).replace(/\/+$/, '');
+  var token = read('sessionStorage', 'eyetable.apiToken') || read('localStorage', 'eyetable.apiToken');
+  var data = { users: [], customers: [], roles: [] };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function el(tag, attrs, children) {
+    var n = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) {
+      if (k === 'text') n.textContent = attrs[k];
+      else if (k === 'class') n.className = attrs[k];
+      else n.setAttribute(k, attrs[k]);
+    });
+    (children || []).forEach(function (c) { if (c) n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
+  function say(kind, text) { var m = $('msg'); m.textContent = ''; if (text) m.appendChild(el('div', { class: 'banner ' + kind, text: text })); }
+  function when(s) { return s ? new Date(s).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Never'; }
+
+  function api(path, options) {
+    options = options || {};
+    options.headers = Object.assign({ Authorization: 'Bearer ' + token }, options.headers || {});
+    return fetch(base + path, options).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (body) {
+        if (!res.ok) { var e = new Error((body && body.detail) || res.status + ' ' + res.statusText); e.status = res.status; throw e; }
+        return body;
+      });
+    });
+  }
+  var JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+  function load() {
+    if (!token) { say('err', 'Sign in on the source management page first, then open Admin from there.'); return; }
+    api('/api/session').then(function (me) {
+      $('who').textContent = (me.email || 'API token') + (me.role ? ' · ' + me.role : '');
+    }, function () {});
+    return api('/api/admin/users').then(function (d) {
+      data = d;
+      $('users-card').hidden = false;
+      $('customers-card').hidden = false;
+      render();
+    }, function (err) {
+      say('err', err.status === 403 ? 'Only admins can see this page.' : err.status === 401
+        ? 'Your sign-in has ended. Sign in again on the source management page.' : err.message);
+    });
+  }
+
+  function customerBoxes(selected, disabled, onChange) {
+    if (!data.customers.length) return el('span', { class: 'muted', text: 'No customers yet' });
+    if (disabled) return el('span', { class: 'all', text: 'All customers' });
+    return el('span', { class: 'custs' }, data.customers.map(function (c) {
+      var box = el('input', { type: 'checkbox', value: String(c.id) });
+      box.checked = selected.indexOf(c.id) >= 0;
+      box.addEventListener('change', onChange);
+      return el('label', null, [box, c.name]);
+    }));
+  }
+
+  function render() {
+    var head = el('tr', null, ['Email', 'Role', 'Customers', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
+    var rows = data.users.map(function (u) {
+      var role = el('select', { 'aria-label': 'Role of ' + u.email }, data.roles.map(function (r) {
+        return el('option', { value: r, text: r.charAt(0).toUpperCase() + r.slice(1) });
+      }));
+      role.value = u.role;
+      var save = el('button', { class: 'btn primary', type: 'button', text: 'Save' });
+      save.disabled = true;
+      var custCell = el('td');
+      var picked = u.customers.slice();
+      function drawCustomers() {
+        custCell.textContent = '';
+        custCell.appendChild(customerBoxes(picked, role.value === 'admin', function (e) {
+          var id = Number(e.target.value);
+          picked = e.target.checked ? picked.concat([id]) : picked.filter(function (x) { return x !== id; });
+          save.disabled = false;
+        }));
+      }
+      drawCustomers();
+      role.addEventListener('change', function () { save.disabled = false; drawCustomers(); });
+      save.addEventListener('click', function () {
+        save.disabled = true;
+        api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'PUT', headers: JSON_HEADERS,
+          body: JSON.stringify({ role: role.value, customers: role.value === 'admin' ? [] : picked }) })
+          .then(function () { say('ok', 'Saved ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); save.disabled = false; });
+      });
+      var remove = el('button', { class: 'btn danger', type: 'button', text: 'Remove' });
+      remove.addEventListener('click', function () {
+        if (!confirm('Remove ' + u.email + '? They can no longer sign in.')) return;
+        api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'DELETE' })
+          .then(function () { say('ok', 'Removed ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); });
+      });
+      return el('tr', null, [
+        el('td', { class: 'mono', text: u.email }), el('td', null, [role]), custCell,
+        el('td', { text: when(u.last_sign_in_at) + (u.last_provider ? ' (' + u.last_provider + ')' : '') }),
+        el('td', null, [el('div', { class: 'actions' }, [save, remove])])
+      ]);
+    });
+    var u = $('users');
+    u.textContent = '';
+    u.appendChild(rows.length ? el('table', null, [el('thead', null, [head]), el('tbody', null, rows)])
+      : el('p', { class: 'hint', text: 'No users yet.' }));
+
+    var chead = el('tr', null, ['Customer', 'Users', ''].map(function (h) { return el('th', { text: h }); }));
+    var crows = data.customers.map(function (c) {
+      var rename = el('button', { class: 'btn', type: 'button', text: 'Rename' });
+      rename.addEventListener('click', function () {
+        var name = prompt('New name for ' + c.name, c.name);
+        if (!name || name.trim() === c.name) return;
+        api('/api/admin/customers/' + c.id, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ name: name.trim() }) })
+          .then(function () { say('ok', 'Renamed to ' + name.trim() + '.'); return load(); }, function (err) { say('err', err.message); });
+      });
+      var remove = el('button', { class: 'btn danger', type: 'button', text: 'Remove' });
+      remove.addEventListener('click', function () {
+        if (!confirm('Remove the customer ' + c.name + '? Its users stay; they just no longer belong to it.')) return;
+        api('/api/admin/customers/' + c.id, { method: 'DELETE' })
+          .then(function () { say('ok', 'Removed ' + c.name + '.'); return load(); }, function (err) { say('err', err.message); });
+      });
+      return el('tr', null, [el('td', { text: c.name }), el('td', { class: 'mono', text: c.members.join(', ') || '—' }),
+        el('td', null, [el('div', { class: 'actions' }, [rename, remove])])]);
+    });
+    var cw = $('customers');
+    cw.textContent = '';
+    cw.appendChild(crows.length ? el('table', null, [el('thead', null, [chead]), el('tbody', null, crows)])
+      : el('p', { class: 'hint', text: 'No customers yet.' }));
+  }
+
+  $('add-user').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var email = $('new-email').value.trim().toLowerCase();
+    api('/api/admin/users/' + encodeURIComponent(email), { method: 'PUT', headers: JSON_HEADERS,
+      body: JSON.stringify({ role: $('new-role').value, customers: [] }) })
+      .then(function () { $('new-email').value = ''; say('ok', 'Added ' + email + '. Tick their customers below, then Save.'); return load(); },
+            function (err) { say('err', err.message); });
+  });
+  $('add-customer').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var name = $('new-customer').value.trim();
+    api('/api/admin/customers', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ name: name }) })
+      .then(function () { $('new-customer').value = ''; say('ok', 'Added ' + name + '.'); return load(); }, function (err) { say('err', err.message); });
+  });
+  load();
+})();
+</script>
+</body>
+</html>

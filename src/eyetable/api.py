@@ -45,6 +45,7 @@ from eyetable import notify
 from eyetable.groups import KEEP, GroupRunner
 from eyetable import msfiles
 from eyetable.signin import SignIn, SignInError
+from eyetable import users as users_mod
 from eyetable.ratelimit import SlidingWindow, client_ip
 from eyetable.schedule import ScheduleError, describe, next_runs, normalize
 from eyetable.statements import count as statement_count
@@ -269,6 +270,16 @@ class DestinationIn(BaseModel):
     schema_: str | None = Field(default=None, max_length=63, alias="schema")
 
 
+class UserIn(BaseModel):
+    role: str = Field(max_length=16)
+    customers: list[int] = Field(default_factory=list, max_length=500)
+    name: str | None = Field(default=None, max_length=200)
+
+
+class CustomerIn(BaseModel):
+    name: str = Field(max_length=80)
+
+
 class RouteIn(BaseModel):
     destination: str = Field(max_length=40)
 
@@ -308,7 +319,10 @@ def create_app(
     store = engine.store
     queries = query_runner or QueryRunner(store)
     google = google or GoogleConnection(store, None, None, None)
-    signin = signin or SignIn(token)  # with no allow list, only the API token gets in
+    signin = signin or SignIn(token)  # with no users yet, only the API token gets in
+    directory = users_mod.Directory(store)
+    if signin.directory is None:
+        signin.directory = directory  # who may sign in, and their role: the users table
     if sheet_fetch is None:
         def sheet_fetch(url: str, google_token: Any = None):
             # `google_token`: the caller's Google token, or {"google": ..., "microsoft": ...} (sign_ins)
@@ -388,7 +402,8 @@ def create_app(
     ) -> None:
         given = credentials.credentials if credentials else ""
         if given and secrets.compare_digest(given.encode(), token.encode()):
-            request.state.user = None  # the API token: no one in particular
+            request.state.user = None  # the API token: no one in particular, with an admin's rights
+            request.state.role = "admin"
             return
         person = signin.check_session(given) if given else None
         if person is None:
@@ -396,6 +411,10 @@ def create_app(
             raise HTTPException(401, "missing or wrong API token, or your sign-in has ended",
                                 headers={"WWW-Authenticate": "Bearer"})
         request.state.user = person.email
+        request.state.role = signin.role_of(person.email)  # read afresh: a change of role applies at once
+        refused = users_mod.allowed_for(request.state.role, request.method, request.url.path)
+        if refused:
+            raise HTTPException(403, refused)
 
     def user_of(request: Request) -> str | None:
         return getattr(request.state, "user", None)
@@ -422,10 +441,48 @@ def create_app(
         """Who the caller is: a signed-in person, or the API token."""
         authorized(request, credentials)
         person = signin.check_session(credentials.credentials)
+        me = directory.user(person.email) if person else None
         return {"email": person.email if person else None, "provider": person.provider if person else "token",
-                "name": person.name if person else None}
+                "name": person.name if person else None, "role": request.state.role,
+                "customers": [c for c in directory.customers() if me is None or c["id"] in me["customers"]]
+                if (me or not person) else []}
 
     auth = [Depends(authorized)]
+
+    # -- users and customers: admins only (users.allowed_for refuses everyone else) ------
+
+    def users_call(fn: Callable[[], Any]) -> Any:
+        try:
+            return jsonable_encoder(fn())
+        except users_mod.UsersError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+
+    @app.get("/api/admin/users", dependencies=auth)
+    def admin_users() -> dict[str, Any]:
+        """Every user (role, customers, last sign-in) and every customer (with its members)."""
+        return users_call(lambda: {"users": directory.users(), "customers": directory.customers(),
+                                   "roles": list(users_mod.ROLES)})
+
+    @app.put("/api/admin/users/{email}", dependencies=auth)
+    def admin_save_user(email: str, body: UserIn) -> dict[str, Any]:
+        """Add a user, or change one's role and customers (an admin belongs to every customer)."""
+        return users_call(lambda: directory.save_user(email, body.role, body.customers, body.name))
+
+    @app.delete("/api/admin/users/{email}", dependencies=auth)
+    def admin_remove_user(email: str) -> dict[str, Any]:
+        return users_call(lambda: {"removed": directory.remove_user(email)})
+
+    @app.post("/api/admin/customers", dependencies=auth)
+    def admin_add_customer(body: CustomerIn) -> dict[str, Any]:
+        return users_call(lambda: directory.save_customer(body.name))
+
+    @app.put("/api/admin/customers/{customer_id}", dependencies=auth)
+    def admin_rename_customer(customer_id: int, body: CustomerIn) -> dict[str, Any]:
+        return users_call(lambda: directory.save_customer(body.name, customer_id))
+
+    @app.delete("/api/admin/customers/{customer_id}", dependencies=auth)
+    def admin_remove_customer(customer_id: int) -> dict[str, Any]:
+        return users_call(lambda: {"removed": directory.remove_customer(customer_id)})
 
     def db_source_tables(src, datasets) -> list[dict[str, Any]]:
         """Each table a database source loads, with its rows and when it last loaded."""
@@ -1531,6 +1588,11 @@ def create_app(
         @app.get("/source_management/", include_in_schema=False)
         def source_management() -> FileResponse:
             return FileResponse(page)
+
+        @app.get("/source_management/admin.html", include_in_schema=False)
+        def admin_page() -> FileResponse:
+            """Users and customers (admins only: the page asks the API, which checks)."""
+            return FileResponse(page.parent / "admin.html")
 
         @app.get("/source_management/msal-redirect.html", include_in_schema=False)
         def msal_redirect() -> FileResponse:

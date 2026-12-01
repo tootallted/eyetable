@@ -17,6 +17,8 @@ from eyetable.store import CoreStore
 app = typer.Typer(help="Capture data from any source into storage you own.", no_args_is_help=True)
 source_app = typer.Typer(help="Register and manage data sources.", no_args_is_help=True)
 app.add_typer(source_app, name="source")
+users_app = typer.Typer(help="Who may sign in to the source management page, and their role.", no_args_is_help=True)
+app.add_typer(users_app, name="users")
 console = Console()
 
 
@@ -349,3 +351,47 @@ def gsheet(
     console.print(table)
     if any(r.status == "failed" for r in load.results):
         raise typer.Exit(1)
+
+
+def _directory():
+    from eyetable.users import Directory
+
+    s = load_settings()
+    store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
+    store.init()
+    return Directory(store)
+
+
+@users_app.command("add")
+def users_add(
+    email: str,
+    role: Annotated[str, typer.Option(help="admin, operator or reader")] = "reader",
+) -> None:
+    """Let someone sign in (or change their role). An admin belongs to every customer."""
+    from eyetable.users import UsersError
+
+    try:
+        user = _directory().save_user(email, role)
+    except UsersError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    console.print(f"{user['email']} is a{'n' if user['role'] == 'admin' else ''} {user['role']}")
+
+
+@users_app.command("list")
+def users_list() -> None:
+    """Every user, their role and when they last signed in."""
+    for u in _directory().users():
+        seen = u["last_sign_in_at"].strftime("%Y-%m-%d %H:%M") + f" ({u['last_provider']})" if u["last_sign_in_at"] else "never signed in"
+        console.print(f"{u['email']:40} {u['role']:9} {seen}")
+
+
+@users_app.command("remove")
+def users_remove(email: str) -> None:
+    """Stop someone signing in."""
+    from eyetable.users import UsersError
+
+    try:
+        _directory().remove_user(email)
+    except UsersError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    console.print(f"{email} removed")

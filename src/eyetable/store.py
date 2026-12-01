@@ -324,6 +324,31 @@ class CoreStore:
             sa.Column("connected_at", UTCDateTime(), nullable=False),
             sa.Column("last_used_at", UTCDateTime()),
         )
+        # Who may sign in, with which role, and the customers they belong to (see users.py).
+        self.users = sa.Table(
+            "users",
+            self.metadata,
+            sa.Column("email", sa.String(254), primary_key=True),
+            sa.Column("role", sa.String(16), nullable=False),
+            sa.Column("name", sa.Text),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+            sa.Column("last_sign_in_at", UTCDateTime()),
+            sa.Column("last_provider", sa.String(16)),
+        )
+        self.customers = sa.Table(
+            "customers",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("name", sa.String(80), nullable=False, unique=True),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+        )
+        self.user_customers = sa.Table(
+            "user_customers",
+            self.metadata,
+            sa.Column("email", sa.String(254), primary_key=True),
+            sa.Column("customer_id", sa.Integer, primary_key=True),
+        )
         # The databases sources can load into besides eyetable's own (see destinations.py); the
         # connection config keeps any password encrypted.
         self.destinations = sa.Table(
@@ -735,6 +760,79 @@ class CoreStore:
                 .values(status="failed", finished_at=_now())
             )
             return result.rowcount
+
+    # -- users and customers (users.py) ---------------------------------------------
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(self.users).order_by(self.users.c.email)).mappings().all()
+        return [dict(r) for r in rows]
+
+    def count_users(self) -> int:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(sa.func.count()).select_from(self.users)).scalar_one()
+
+    def get_user_role(self, email: str) -> str | None:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.users.c.role).where(self.users.c.email == email)).scalar()
+
+    def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None) -> None:
+        """Add or change a user; `customer_ids` replaces their customers (None: none listed)."""
+        now = _now()
+        with self.db.begin() as conn:
+            old = conn.execute(sa.select(self.users).where(self.users.c.email == email)).mappings().first()
+            values = {"role": role, "updated_at": now}
+            if name:
+                values["name"] = name
+            if old:
+                conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
+            else:
+                conn.execute(sa.insert(self.users).values(email=email, created_at=now, **values))
+            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.email == email))
+            if customer_ids:
+                conn.execute(sa.insert(self.user_customers), [{"email": email, "customer_id": c} for c in customer_ids])
+
+    def delete_user(self, email: str) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.email == email))
+            conn.execute(sa.delete(self.users).where(self.users.c.email == email))
+
+    def touch_sign_in(self, email: str, provider: str, name: str | None) -> None:
+        values: dict[str, Any] = {"last_sign_in_at": _now(), "last_provider": provider}
+        if name:
+            values["name"] = name
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
+
+    def user_customer_ids(self, email: str) -> list[int]:
+        with self.db.connect() as conn:
+            return sorted(conn.execute(sa.select(self.user_customers.c.customer_id).where(
+                self.user_customers.c.email == email)).scalars())
+
+    def customer_members(self) -> dict[int, list[str]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(self.user_customers)).all()
+        out: dict[int, list[str]] = {}
+        for r in rows:
+            out.setdefault(r.customer_id, []).append(r.email)
+        return out
+
+    def list_customers(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(self.customers).order_by(self.customers.c.name)).mappings().all()
+        return [dict(r) for r in rows]
+
+    def save_customer(self, name: str, customer_id: int | None = None) -> int:
+        with self.db.begin() as conn:
+            if customer_id is None:
+                return conn.execute(sa.insert(self.customers).values(name=name, created_at=_now())).inserted_primary_key[0]
+            conn.execute(sa.update(self.customers).where(self.customers.c.id == customer_id).values(name=name))
+            return customer_id
+
+    def delete_customer(self, customer_id: int) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.customer_id == customer_id))
+            conn.execute(sa.delete(self.customers).where(self.customers.c.id == customer_id))
 
     # -- destinations ----------------------------------------------------------
 
