@@ -1213,7 +1213,13 @@ WHERE p."ET_timestamp" > now() - interval '1 day';
 * Drag the table list's right edge to make it wider when long names are cut
   off. Double-click the edge to fit the longest name, or focus it and use the
   arrow keys. The width is remembered on this browser.
-* **Run** or **Ctrl+Enter** (⌘↩ on a Mac) runs the query; if text is highlighted, only the
+* **The pop-out button** (→) at the right end of the query window's bar opens
+  the query window on its own in a new browser tab (`?view=query`). It fills
+  the tab, with your sign-in and SQL carried over. In that tab, F5 runs the
+  query wherever the cursor is.
+* **Run**, **Ctrl+Enter** (⌘↩ on a Mac) or **F5**, as in SSMS, while working in
+  the query window, runs the query. Ctrl+F5 still reloads the page, as does F5
+  elsewhere on the page. If text is highlighted, only the
   selection runs. Results show up to 100 / 1,000 / 10,000 rows and can be
   downloaded as CSV. Drag the panel's top edge to resize it, or collapse it.
 * Mixed-case columns need double quotes in Postgres: `"ET_id"`, `"ET_source"`.

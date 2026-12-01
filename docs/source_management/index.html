@@ -527,6 +527,14 @@
     background: var(--surface); border-top: 1px solid var(--border);
     box-shadow: 0 -6px 18px rgba(16, 24, 40, .08);
   }
+  .q-popout { padding-left: 8px; padding-right: 8px; display: inline-flex; align-items: center; }
+  /* ?view=query: the query window alone, filling the tab under the header */
+  body.query-only main, body.query-only #toggle-settings, body.query-only .q-popout,
+  body.query-only .dock-resize, body.query-only .dock-toggle svg { display: none !important; }
+  body.query-only { padding-bottom: 0; }
+  body.query-only .dock { top: var(--top-h, 57px); height: auto; box-shadow: none; }
+  body.query-only.locked main { display: block !important; }  /* signing in still shows its card */
+  body.query-only.locked .dock { display: none; }
   .dock-resize { position: absolute; top: -5px; left: 0; right: 0; height: 10px; cursor: ns-resize; touch-action: none; }
   .dock-resize::after { content: ""; position: absolute; left: 50%; top: 3px; width: 40px; height: 4px; margin-left: -20px; border-radius: 2px; background: var(--border); }
   .dock-resize:hover::after, .dock-resize:focus-visible::after { background: var(--accent); }
@@ -1143,7 +1151,10 @@
         <option value="10000">10,000</option>
       </select>
       <button class="btn small" id="q-csv" type="button" disabled><span class="wide-only">Download </span>CSV</button>
-      <button class="btn primary small" id="q-run" type="button" disabled title="Runs the selected text if you have selected some">Run <kbd id="q-kbd">Ctrl+Enter</kbd></button>
+      <button class="btn primary small" id="q-run" type="button" disabled title="Runs the selected text if you have selected some (Ctrl+Enter or F5)">Run <kbd id="q-kbd">Ctrl+Enter</kbd></button>
+      <button class="btn small q-popout" id="q-popout" type="button" title="Open the query window in its own browser tab" aria-label="Open the query window in its own browser tab">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </button>
     </span>
   </div>
   <div class="dock-body" id="dock-body">
@@ -3611,6 +3622,12 @@
 
     // -- query window ------------------------------------------------------
     var KEY_SQL = 'eyetable.querySql', KEY_DOCK = 'eyetable.dock';
+    var QUERY_ONLY = new URLSearchParams(location.search).get('view') === 'query';
+    if (QUERY_ONLY) {
+      document.body.classList.add('query-only');
+      document.title = 'eyetable \u00b7 Query';
+      document.documentElement.style.setProperty('--top-h', document.querySelector('header.top').offsetHeight + 'px');
+    }
     var query = { schema: null, result: null, running: false, height: 0, collapsed: false };
     var dock = $('dock');
     var isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
@@ -3641,6 +3658,8 @@
     }
 
     var saveTimer = null;
+    function saveSqlNow() { clearTimeout(saveTimer); write('localStorage', KEY_SQL, $('q-sql').value); }
+
     function saveSql() {
       clearTimeout(saveTimer);
       saveTimer = setTimeout(function () { write('localStorage', KEY_SQL, $('q-sql').value); }, 300);
@@ -4080,8 +4099,28 @@
     $('q-run').addEventListener('click', runQuery);
     $('q-csv').addEventListener('click', downloadCsv);
     $('q-sql').addEventListener('input', saveSql);
-    $('q-sql').addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runQuery(); }
+    // Run: Ctrl+Enter (Cmd+Enter on a Mac) or F5, as in SSMS, anywhere in the query window (the
+    // editor, its bar, its table list). Ctrl+F5 still reloads the page; F5 elsewhere does too.
+    $('dock').addEventListener('keydown', function (e) {
+      var f5 = e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+      if (f5 || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) {
+        e.preventDefault();
+        runQuery();
+      }
+    });
+    // In a tab of its own, the query window is all there is: F5 runs from anywhere in it.
+    document.addEventListener('keydown', function (e) {
+      if (QUERY_ONLY && e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey &&
+          !$('dock').contains(document.activeElement)) {
+        e.preventDefault();
+        runQuery();
+      }
+    });
+    // The pop-out: this page again, showing only the query window, in a new tab. A tab opened by
+    // this one starts with a copy of its sign-in (sessionStorage), and the SQL is shared (localStorage).
+    $('q-popout').addEventListener('click', function () {
+      saveSqlNow();
+      window.open(location.pathname + '?view=query', '_blank');
     });
     $('dock-toggle').addEventListener('click', function () { setDock(query.height, !query.collapsed); });
     (function () {
@@ -6359,7 +6398,7 @@
       var saved = {};
       try { saved = JSON.parse(read('localStorage', KEY_DOCK) || '{}'); } catch (e) {}
       var small = window.innerWidth < 760 || window.innerHeight < 640;
-      setDock(saved.h, saved.collapsed === undefined ? small : saved.collapsed);
+      setDock(saved.h, QUERY_ONLY ? false : saved.collapsed === undefined ? small : saved.collapsed);
     })();
     updateQueryControls();
     renderDestination();
