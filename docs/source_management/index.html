@@ -1334,18 +1334,25 @@
       });
     }
 
+    // The page is locked (nothing but the sign-in card) only when there is no sign-in, or the API
+    // rejected it (401: ended, or the person was removed or disabled). While the API can't be
+    // reached for a moment (a network blip, the service restarting, a new tunnel address) the page
+    // and query window stay; it reconnects in the background.
+    function isLocked() { return !state.token || !!state.rejected; }
+
     function setStatus(kind, text) {
       $('status').className = 'pill ' + kind;
       $('status-text').textContent = text;
       $('status').title = text;
-      document.body.classList.toggle('locked', !state.connected);  // nothing but sign-in until connected
-      if (!state.connected) $('settings').hidden = false;
+      document.body.classList.toggle('locked', isLocked());
+      if (isLocked()) $('settings').hidden = false;
       if (typeof state.me !== 'undefined') renderSession();  // the header's Sign in follows the connection
     }
 
     function connect(given) {
       state.base = $('api-base').value.trim() || defaultBase();
       state.token = typeof given === 'string' ? given : $('api-token').value.trim();
+      state.rejected = false;  // new credentials: not rejected (yet)
       if (typeof given !== 'string') forgetSession();  // the API token typed in, not a sign-in
       var remember = $('remember').checked;
       write('localStorage', KEY_BASE, remember ? state.base : '');
@@ -1364,7 +1371,7 @@
     function startConnecting() {
       clearTimeout(conn.timer);
       clearInterval(conn.tick);
-      conn = { run: conn.run + 1, tries: [], timer: null, tick: null };
+      conn = { run: conn.run + 1, tries: [], timer: null, tick: null, busy: true };
       clear($('top-msg'));
       tryConnect(conn.run);
     }
@@ -1404,6 +1411,7 @@
         return refresh();
       }).then(function () {
         if (run !== conn.run) return;
+        conn.busy = false;
         $('settings-msg').textContent = '';
         $('settings').hidden = true;
         clear($('top-msg'));
@@ -1480,11 +1488,12 @@
 
     function connectionReport() {
       clearInterval(conn.tick);
+      conn.busy = false;
       var tries = conn.tries, last = tries[tries.length - 1], first = tries[0];
       var unauthorized = last.error && last.error.status === 401;
-      setStatus('err', unauthorized ? 'Token rejected' : 'Not connected');
-      $('settings-msg').textContent = unauthorized ? 'The API rejected that token.' : '';
-      $('settings').hidden = false;
+      setStatus('err', unauthorized ? (isSession(state.token) ? 'Sign-in ended' : 'Token rejected') : 'Not connected');
+      $('settings-msg').textContent = unauthorized ? (isSession(state.token)
+        ? 'Your sign-in has ended. Sign in again; your query is kept.' : 'The API rejected that token.') : '';
       var minutes = Math.round((last.at - first.at) / 60000);
       var details = el('dl', { class: 'kv' });
       var row = function (k, v) { details.appendChild(el('dt', { text: k })); details.appendChild(el('dd', { text: v })); };
@@ -1501,7 +1510,7 @@
       var settings = el('button', { type: 'button', class: 'btn small', text: 'Connection settings' });
       settings.addEventListener('click', function () { $('settings').hidden = false; $('api-token').focus(); });
       clear($('top-msg')).appendChild(el('div', { class: 'banner err conn-report', role: 'alert' }, [
-        el('h3', { text: unauthorized ? 'The eyetable API rejected the token' : 'Couldn\u2019t connect to the eyetable API' + (tries.length > 1 ? ' after ' + tries.length + ' tries' : '') }),
+        el('h3', { text: unauthorized ? (isSession(state.token) ? 'Your eyetable sign-in has ended' : 'The eyetable API rejected the token') :'Couldn\u2019t connect to the eyetable API' + (tries.length > 1 ? ' after ' + tries.length + ' tries' : '') }),
         details,
         el('h4', { text: 'Each try' }),
         el('ol', null, tries.map(function (a) { return el('li', { text: a.at.toLocaleTimeString() + ' \u2014 ' + (a.base || state.base) + ' \u2014 ' + attemptSummary(a) }); })),
@@ -1534,8 +1543,15 @@
         if (state.selected) selectSource(state.selected);
       }, function (err) {
         state.connected = false;
-        setStatus('err', err.status === 401 ? 'Token rejected' : 'Not connected');
-        clear($('sources')).appendChild(el('div', { class: 'empty', text: err.message }));
+        if (err.status === 401) state.rejected = true;
+        setStatus('err', err.status === 401 ? (isSession(state.token) ? 'Sign-in ended' : 'Token rejected') : 'Reconnecting\u2026');
+        if (err.status === 401) {
+          $('settings-msg').textContent = isSession(state.token) ? 'Your sign-in has ended. Sign in again; your query is kept.' : 'The API rejected that token.';
+        } else {
+          // keep what's on the page; the connect loop retries (and follows a new tunnel address)
+          if (!conn.busy) startConnecting();
+        }
+        if (err.status === 401 || !state.sources.length) clear($('sources')).appendChild(el('div', { class: 'empty', text: err.message }));
         renderDestination();
         updateQueryControls();
         renderSheetControls();
@@ -3676,7 +3692,8 @@
       $('q-csv').disabled = !query.result || !query.result.columns.length;
       updateSaveBar();
       if (!state.connected && !query.running) {
-        clear($('q-status')).appendChild(document.createTextNode('Connect to run queries.'));
+        clear($('q-status')).appendChild(document.createTextNode(isLocked() ? 'Sign in to run queries.'
+          : 'Reconnecting to the eyetable API\u2026 Run comes back when it answers.'));
       }
     }
 
@@ -4577,11 +4594,14 @@
     // Who is signed in, in the header.
     function renderSession() {
       var top = clear($('session-top'));
-      var me = state.me, info = sessionInfo();
+      var info = sessionInfo();
+      var signedIn = !isLocked();
+      // who: as the API last said, or (before it has answered) as the sign-in was kept
+      var me = state.me || (isSession(state.token) && info && info.email ? info : null);
       var role = (me && me.role) || (info && info.role) || null;
-      document.body.classList.toggle('role-reader', state.connected && role === 'reader');
-      if (!state.connected || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
-      if (!state.connected || !me) return;
+      document.body.classList.toggle('role-reader', signedIn && role === 'reader');
+      if (!signedIn || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
+      if (!signedIn || !me) return;
       if (me.email) {
         var via = me.provider === 'microsoft' ? 'Microsoft' : me.provider === 'password' ? 'password' : 'Google';
         top.appendChild(el('span', { class: 'who', text: me.email,
