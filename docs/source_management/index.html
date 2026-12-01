@@ -1330,7 +1330,7 @@
       if (typeof given !== 'string') forgetSession();  // the API token typed in, not a sign-in
       var remember = $('remember').checked;
       write('localStorage', KEY_BASE, remember ? state.base : '');
-      write('localStorage', KEY_TOKEN, remember ? state.token : '');
+      write('localStorage', KEY_TOKEN, remember && isSession(state.token) ? state.token : '');  // only a sign-in is remembered
       write('sessionStorage', KEY_BASE, state.base);
       write('sessionStorage', KEY_TOKEN, state.token);
       startConnecting();
@@ -4342,8 +4342,8 @@
       if (role) top.appendChild(el('span', { class: 'role', text: role.charAt(0).toUpperCase() + role.slice(1),
         title: role === 'admin' ? 'Admin: everything, including users and customers' : role === 'operator'
           ? 'Operator: load data and change sources' : 'Reader: look and query, but not change anything' }));
-      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Admin',
-        title: 'Users and customers' }));
+      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Users & customers',
+        title: 'The admin page: who may sign in, their roles and customers' }));
       if (me.email) {
         var out = el('button', { type: 'button', class: 'link', text: 'Sign out' });
         out.addEventListener('click', signOutSession);
@@ -6272,7 +6272,11 @@
 
     // -- start -------------------------------------------------------------
     var savedBase = read('sessionStorage', KEY_BASE) || read('localStorage', KEY_BASE);
-    var savedToken = read('sessionStorage', KEY_TOKEN) || read('localStorage', KEY_TOKEN);
+    // People sign in: a remembered API token (from before sign-in was required) no longer connects by
+    // itself. The token still works for an administrator, for the tab it's typed into.
+    var keptToken = read('localStorage', KEY_TOKEN);
+    if (keptToken && !isSession(keptToken)) { write('localStorage', KEY_TOKEN, ''); keptToken = ''; }
+    var savedToken = read('sessionStorage', KEY_TOKEN) || keptToken;
     $('api-token').value = isSession(savedToken) ? '' : savedToken;  // a sign-in's session isn't shown as a token
     $('remember').checked = !!read('localStorage', KEY_TOKEN);
     $('q-sql').value = read('localStorage', KEY_SQL);
