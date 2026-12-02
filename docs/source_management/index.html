@@ -610,6 +610,42 @@
   .mx-fields select { padding: 1px 4px; font-size: 12px; width: auto; }
   .mx-fields tr.on td { background: var(--accent-soft); }
   .mx-sql summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+  /* charts of a model's results: categorical slots in fixed order, hairline chrome */
+  .viz { --viz-grid: #e7e9ed; --viz-axis: #c2c7cf;
+         --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+         display: grid; gap: 14px; position: relative; }
+  @media (prefers-color-scheme: dark) {
+    .viz { --viz-grid: #26303b; --viz-axis: #46525f;
+           --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; }
+  }
+  .viz-bar { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-size: 12.5px; }
+  .viz-bar .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .viz-bar .seg button { border: 0; background: var(--surface); color: var(--text); padding: 3px 10px; font: inherit; cursor: pointer; }
+  .viz-bar .seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .viz-bar select { width: auto; padding: 2px 6px; font-size: 12.5px; }
+  .viz-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+  .viz-card h4 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+  .viz-card .sub { font-size: 12px; color: var(--muted); margin: -4px 0 6px; }
+  .viz-card svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .viz-card svg text { font: 11px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--muted); font-variant-numeric: tabular-nums; }
+  .viz-card svg text.val { fill: var(--text); font-weight: 600; }
+  .viz-card svg .hit { fill: transparent; cursor: default; outline: none; }
+  .viz-card svg g.mark:hover .bar, .viz-card svg g.mark:focus-within .bar { opacity: .78; }
+  .viz-tiles { display: flex; flex-wrap: wrap; gap: 10px; }
+  .viz-tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; min-width: 150px; }
+  .viz-tile .k { font-size: 12px; color: var(--muted); }
+  .viz-tile .v { font-size: 26px; font-weight: 600; color: var(--text); line-height: 1.25; }
+  .viz-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .viz-legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .viz-legend i { display: inline-block; width: 14px; height: 2px; border-radius: 1px; }
+  .viz-note { font-size: 12px; color: var(--muted); }
+  .viz-tip { position: absolute; pointer-events: none; z-index: 5; background: var(--surface); color: var(--text); border: 1px solid var(--border);
+             border-radius: 8px; box-shadow: var(--shadow); padding: 6px 9px; font-size: 12px; display: grid; gap: 3px; min-width: 120px; }
+  .viz-tip .h { color: var(--muted); }
+  .viz-tip .r { display: flex; align-items: center; gap: 6px; }
+  .viz-tip .r i { display: inline-block; width: 12px; height: 2px; border-radius: 1px; }
+  .viz-tip .r b { font-variant-numeric: tabular-nums; }
+  .viz-tip .r span { color: var(--muted); }
   .mx-sql pre { white-space: pre-wrap; word-break: break-all; font: 11.5px var(--mono); background: var(--surface-2); padding: 8px; border-radius: 6px; margin: 6px 0 0; }
   .tbl .fn-note { margin: 0 0 4px 36px; color: var(--muted); font-size: 11.5px; }
   .dock-tables .objs-none { padding: 2px 12px 6px; font-size: 12px; color: var(--muted); }
@@ -4160,14 +4196,292 @@
         .then(function (r) {
           clear($('q-status')).appendChild(el('span', { class: 'ok', text: plural(r.row_count, 'row') +
             (r.truncated ? ' shown; the ' + fmtInt(r.limit) + '-row limit was reached' : '') + ' \u00b7 ' + r.elapsed_ms + ' ms \u00b7 model ' + m.name }));
-          var numeric = {};
-          r.columns.forEach(function (c, i) { numeric[c] = r.rows.length && r.rows.every(function (row) { return row[i] === null || typeof row[i] === 'number'; }); });
-          out.appendChild(r.columns.length ? dataTable(r.columns, r.rows, { empty: 'No rows.', numeric: numeric }) : el('div', { class: 'empty', text: 'No columns.' }));
+          renderModelResult(out, m, r, dims, measures);
           out.appendChild(el('details', { class: 'mx-sql' }, [el('summary', { text: 'The SQL it ran' }), el('pre', { text: r.sql })]));
         }, function (err) {
           clear($('q-status')).appendChild(el('span', { class: 'err', text: err.message }));
         })
         .then(function () { btn.disabled = false; });
+    }
+
+    // -- charts of a model's results -------------------------------------------------------
+    // The form follows the result's shape: no group-by -> a number per aggregate; a text group-by ->
+    // ranked bars; a date or number group-by -> a line; a second group-by -> one line per value (at
+    // most 8, in fixed slot order). Each aggregate gets its own chart: never two scales on one axis.
+    // The table view always has every value; tooltips add to it, never replace it.
+    var vizPrefs = {};  // per model: {view: 'chart'|'table', form: 'auto'|'bar'|'line'|'number'}
+    var SVGNS = 'http://www.w3.org/2000/svg';
+
+    function svgEl(tag, attrs) {
+      var n = document.createElementNS(SVGNS, tag);
+      Object.keys(attrs || {}).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+      return n;
+    }
+    function svgText(x, y, text, attrs) {
+      var t = svgEl('text', Object.assign({ x: x, y: y }, attrs || {}));
+      t.textContent = text;
+      return t;
+    }
+    function num(v) { if (v === null || v === undefined || v === '') return null; var n = Number(v); return isFinite(n) ? n : null; }
+    function fmtNum(n) {
+      if (n === null) return '\u2014';
+      var a = Math.abs(n);
+      if (a >= 10000) return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+      return n.toLocaleString(undefined, { maximumFractionDigits: a < 10 ? 2 : 1 });
+    }
+    function fmtFull(n) { return n === null ? '\u2014' : n.toLocaleString(undefined, { maximumFractionDigits: 4 }); }
+    function niceTicks(lo, hi, count) {
+      if (lo === hi) { hi = lo === 0 ? 1 : lo + Math.abs(lo); }
+      var step = Math.pow(10, Math.floor(Math.log10((hi - lo) / count)));
+      var err = (hi - lo) / count / step;
+      step *= err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1;
+      var start = Math.floor(lo / step) * step, out = [];
+      for (var v = start; v <= hi + step * 0.5; v += step) out.push(Math.abs(v) < step / 1e6 ? 0 : v);
+      return out;
+    }
+    function fieldKind(m, name) { var f = m.fields.filter(function (x) { return x.name === name; })[0]; return f ? f.kind : 'text'; }
+    function asX(v, kind) {
+      if (v === null || v === undefined) return null;
+      if (kind === 'date') { var t = Date.parse(v); return isNaN(t) ? null : t; }
+      return num(v);
+    }
+    function fmtX(x, kind) {
+      if (kind !== 'date') return fmtNum(x);
+      var d = new Date(x);
+      return d.getUTCHours() || d.getUTCMinutes() ? d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+        : d.toLocaleDateString(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
+    }
+
+    function renderModelResult(out, m, r, dims, measures) {
+      var prefs = vizPrefs[m.name] || (vizPrefs[m.name] = { view: 'chart', form: 'auto' });
+      var measureCols = r.columns.slice(dims.length);
+      var dimKinds = dims.map(function (d) { return fieldKind(m, d); });
+      var axisy = function (k) { return k === 'date' || k === 'number'; };
+      // with two group-by columns, the date or number one is the x axis, whichever comes first
+      var xi = dims.length === 2 ? (axisy(dimKinds[0]) ? 0 : axisy(dimKinds[1]) ? 1 : -1) : 0;
+      var auto = !measureCols.length ? null : !dims.length ? 'number' : dims.length === 1 ? (axisy(dimKinds[0]) ? 'line' : 'bar')
+        : dims.length === 2 && measureCols.length === 1 && xi >= 0 ? 'line' : null;
+      var forms = !measureCols.length ? [] : !dims.length ? ['number'] : dims.length === 1 ? ['bar', 'line'] : auto ? ['line'] : [];
+      var form = prefs.form !== 'auto' && forms.indexOf(prefs.form) >= 0 ? prefs.form : auto;
+      var host = el('div');
+      var bar = el('div', { class: 'viz-bar' });
+      var seg = el('span', { class: 'seg', role: 'group', 'aria-label': 'Show the result as' });
+      ['chart', 'table'].forEach(function (v) {
+        var b = el('button', { type: 'button', text: v === 'chart' ? 'Chart' : 'Table', 'aria-pressed': String(prefs.view === v) });
+        if (v === 'chart' && !form) { b.disabled = true; b.title = 'This shape of result is read best as a table'; }
+        b.addEventListener('click', function () { prefs.view = v; renderModelResultAgain(); });
+        seg.appendChild(b);
+      });
+      bar.appendChild(seg);
+      if (form && prefs.view === 'chart' && forms.length > 1) {
+        var pick = el('select', { 'aria-label': 'Chart type' }, [el('option', { value: 'auto', text: 'Auto (' + (auto === 'bar' ? 'bars' : auto) + ')' })]
+          .concat(forms.map(function (f) { return el('option', { value: f, text: f === 'bar' ? 'Bars' : f === 'line' ? 'Line' : 'Numbers' }); })));
+        pick.value = prefs.form;
+        pick.addEventListener('change', function () { prefs.form = pick.value; renderModelResultAgain(); });
+        bar.appendChild(pick);
+      }
+      if (!form) bar.appendChild(el('span', { class: 'viz-note', text: dims.length > 2 || (dims.length === 2 && measureCols.length > 1)
+        ? 'Charts take one group-by column (or a date and one more, with one aggregate); the table has this result.'
+        : !measureCols.length ? 'Pick an aggregate to chart it; the table lists the values.' : 'The table has this result.' }));
+      host.appendChild(bar);
+      var view = form && prefs.view === 'chart' ? 'chart' : 'table';
+      if (view === 'chart') host.appendChild(drawCharts(form, m, r, dims, dimKinds, measureCols, xi));
+      else {
+        var numeric = {};
+        r.columns.forEach(function (c, i) { numeric[c] = r.rows.length && r.rows.every(function (row) { return row[i] === null || num(row[i]) !== null; }); });
+        host.appendChild(r.columns.length ? dataTable(r.columns, r.rows, { empty: 'No rows.', numeric: numeric }) : el('div', { class: 'empty', text: 'No columns.' }));
+      }
+      var sql = out.querySelector('.mx-sql');
+      clear(out).appendChild(host);
+      if (sql) out.appendChild(sql);
+      function renderModelResultAgain() { renderModelResult(out, m, r, dims, measures); }
+    }
+
+    function drawCharts(form, m, r, dims, dimKinds, measureCols, xi) {
+      var wrap = el('div', { class: 'viz' });
+      var tip = el('div', { class: 'viz-tip', hidden: '' });
+      wrap.appendChild(tip);
+      if (!r.rows.length) { wrap.appendChild(el('div', { class: 'empty', text: 'No rows to chart.' })); return wrap; }
+      if (form === 'number') {
+        wrap.appendChild(el('div', { class: 'viz-tiles' }, measureCols.map(function (c, i) {
+          var v = num(r.rows[0][dims.length + i]);
+          return el('div', { class: 'viz-tile' }, [el('div', { class: 'k', text: c }), el('div', { class: 'v', text: fmtNum(v), title: fmtFull(v) })]);
+        })));
+        return wrap;
+      }
+      measureCols.forEach(function (c, i) {
+        var card = el('div', { class: 'viz-card' }, [el('h4', { text: c + (dims.length ? ' by ' + dims.join(' and ') : '') })]);
+        wrap.appendChild(card);
+        if (form === 'bar') barChart(card, tip, wrap, r.rows, 0, dims.length + i, dims[0], c);
+        else if (dims.length === 2) multiLine(card, tip, wrap, r.rows, xi, dimKinds[xi], dims[xi], dims[1 - xi], dims.length + i, c);
+        else lineChart(card, tip, wrap, r.rows, dimKinds[0], dims[0], dims.length + i, c);
+      });
+      return wrap;
+    }
+
+    function width(card) { return Math.max(320, Math.min(1100, (card.parentNode && card.parentNode.clientWidth) || 640) - 26); }
+
+    function showTip(tip, wrap, evt, head, rows) {
+      clear(tip);
+      tip.appendChild(el('div', { class: 'h', text: head }));
+      rows.forEach(function (x) {
+        tip.appendChild(el('div', { class: 'r' }, [x.color ? el('i', { style: 'background:' + x.color }) : null, el('b', { text: x.value }), x.label ? el('span', { text: x.label }) : null]));
+      });
+      tip.hidden = false;
+      var box = wrap.getBoundingClientRect(), px, py;
+      if (evt && evt.clientX !== undefined && evt.type !== 'focus') { px = evt.clientX - box.left; py = evt.clientY - box.top; }
+      else { var t = (evt.target || evt).getBoundingClientRect(); px = t.right - box.left; py = t.top - box.top; }
+      var w = tip.offsetWidth, h = tip.offsetHeight;
+      tip.style.left = Math.max(0, Math.min(box.width - w, px + 14)) + 'px';
+      tip.style.top = Math.max(0, py - h - 10) + 'px';
+    }
+    function hideTip(tip) { tip.hidden = true; }
+
+    // ranked horizontal bars, one hue: the value at each tip
+    function barChart(card, tip, wrap, rows, di, vi, dimName, valName) {
+      var items = rows.map(function (row) { return { label: row[di] === null ? '(none)' : String(row[di]), v: num(row[vi]) }; })
+        .filter(function (x) { return x.v !== null; });
+      items.sort(function (a, b) { return b.v - a.v; });
+      var MAX = 30, shown = items.slice(0, MAX);
+      if (items.length > MAX) card.appendChild(el('div', { class: 'sub', text: 'The ' + MAX + ' largest of ' + fmtInt(items.length) + '; the table has them all.' }));
+      var W = width(card), band = 28, thick = 16, labelW = Math.min(200, Math.round(W * 0.32)), valW = 64;
+      var H = shown.length * band + 22;
+      var lo = Math.min(0, Math.min.apply(null, shown.map(function (x) { return x.v; }))), hi = Math.max(0, Math.max.apply(null, shown.map(function (x) { return x.v; })));
+      var ticks = niceTicks(lo, hi, 4), x0 = labelW + 8, x1 = W - valW;
+      var lo2 = Math.min(lo, ticks[0]), hi2 = Math.max(hi, ticks[ticks.length - 1]);
+      var sx = function (v) { return x0 + (v - lo2) / (hi2 - lo2 || 1) * (x1 - x0); };
+      var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': valName + ' by ' + dimName + ', as bars' });
+      ticks.forEach(function (t) {
+        svg.appendChild(svgEl('line', { x1: sx(t), x2: sx(t), y1: 0, y2: shown.length * band, stroke: 'var(--viz-grid)', 'stroke-width': 1 }));
+        svg.appendChild(svgText(sx(t), shown.length * band + 15, fmtNum(t), { 'text-anchor': 'middle' }));
+      });
+      svg.appendChild(svgEl('line', { x1: sx(0), x2: sx(0), y1: 0, y2: shown.length * band, stroke: 'var(--viz-axis)', 'stroke-width': 1 }));
+      shown.forEach(function (x, i) {
+        var y = i * band + (band - thick) / 2, a = sx(0), b = sx(x.v), left = Math.min(a, b), w = Math.abs(b - a), r = Math.min(4, w);
+        var g = svgEl('g', { class: 'mark' });
+        var label = x.label.length > 28 ? x.label.slice(0, 27) + '\u2026' : x.label;
+        g.appendChild(svgText(labelW, y + thick / 2 + 4, label, { 'text-anchor': 'end' }));
+        // square at the baseline, 4px rounded at the data end
+        var d = x.v >= 0
+          ? 'M' + left + ',' + y + 'h' + (w - r) + 'a' + r + ',' + r + ' 0 0 1 ' + r + ',' + r + 'v' + (thick - 2 * r) + 'a' + r + ',' + r + ' 0 0 1 ' + (-r) + ',' + r + 'h' + (-(w - r)) + 'z'
+          : 'M' + (left + w) + ',' + y + 'h' + (-(w - r)) + 'a' + r + ',' + r + ' 0 0 0 ' + (-r) + ',' + r + 'v' + (thick - 2 * r) + 'a' + r + ',' + r + ' 0 0 0 ' + r + ',' + r + 'h' + (w - r) + 'z';
+        g.appendChild(svgEl('path', { class: 'bar', d: w > 0 ? d : 'M0,0', fill: 'var(--s1)' }));
+        g.appendChild(svgText(x.v >= 0 ? b + 6 : a + 6, y + thick / 2 + 4, fmtNum(x.v), { class: 'val' }));
+        var hit = svgEl('rect', { class: 'hit', x: 0, y: i * band, width: W, height: band, tabindex: 0, role: 'img', 'aria-label': x.label + ': ' + fmtFull(x.v) });
+        var show = function (e) { showTip(tip, wrap, e, x.label, [{ color: 'var(--s1)', value: fmtFull(x.v), label: valName }]); };
+        hit.addEventListener('pointermove', show);
+        hit.addEventListener('focus', show);
+        hit.addEventListener('pointerleave', function () { hideTip(tip); });
+        hit.addEventListener('blur', function () { hideTip(tip); });
+        g.appendChild(hit);
+        svg.appendChild(g);
+      });
+      card.appendChild(svg);
+    }
+
+    // one line per series over a date or number axis; a crosshair finds the nearest x
+    function linePlot(card, tip, wrap, xs, series, xKind, xName, valName) {
+      var W = width(card), H = 240, ml = 52, mr = series.length > 1 ? 110 : 60, mt = 10, mb = 26;
+      var allX = xs.slice().sort(function (a, b) { return a - b; });
+      var ys = []; series.forEach(function (s) { s.points.forEach(function (p) { if (p.y !== null) ys.push(p.y); }); });
+      if (!allX.length || !ys.length) { card.appendChild(el('div', { class: 'empty', text: 'Nothing to plot.' })); return; }
+      var ticks = niceTicks(Math.min(0, Math.min.apply(null, ys)), Math.max.apply(null, ys), 4);
+      var lo = ticks[0], hi = ticks[ticks.length - 1], xlo = allX[0], xhi = allX[allX.length - 1];
+      var sx = function (x) { return xhi === xlo ? ml + (W - ml - mr) / 2 : ml + (x - xlo) / (xhi - xlo) * (W - ml - mr); };
+      var sy = function (y) { return mt + (1 - (y - lo) / (hi - lo || 1)) * (H - mt - mb); };
+      var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': valName + ' by ' + xName + ', as a line' });
+      ticks.forEach(function (t) {
+        svg.appendChild(svgEl('line', { x1: ml, x2: W - mr, y1: sy(t), y2: sy(t), stroke: t === 0 ? 'var(--viz-axis)' : 'var(--viz-grid)', 'stroke-width': 1 }));
+        svg.appendChild(svgText(ml - 6, sy(t) + 4, fmtNum(t), { 'text-anchor': 'end' }));
+      });
+      var nx = Math.min(6, allX.length);
+      for (var k = 0; k < nx; k++) {
+        var xv = allX[Math.round(k * (allX.length - 1) / Math.max(1, nx - 1))];
+        svg.appendChild(svgText(sx(xv), H - 8, fmtX(xv, xKind), { 'text-anchor': k === 0 && nx > 1 ? 'start' : k === nx - 1 && nx > 1 ? 'end' : 'middle' }));
+      }
+      series.forEach(function (s, si) {
+        var pts = s.points.filter(function (p) { return p.y !== null; });
+        if (!pts.length) return;
+        var d = pts.map(function (p, i) { return (i ? 'L' : 'M') + sx(p.x).toFixed(1) + ',' + sy(p.y).toFixed(1); }).join('');
+        if (series.length === 1 && pts.length > 1) {  // a single series gets a light wash under its line
+          svg.appendChild(svgEl('path', { d: d + 'L' + sx(pts[pts.length - 1].x).toFixed(1) + ',' + sy(Math.max(lo, 0)) + 'L' + sx(pts[0].x).toFixed(1) + ',' + sy(Math.max(lo, 0)) + 'Z',
+            fill: s.color, 'fill-opacity': 0.1, stroke: 'none' }));
+        }
+        svg.appendChild(svgEl('path', { d: d, fill: 'none', stroke: s.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+        var last = pts[pts.length - 1];
+        svg.appendChild(svgEl('circle', { cx: sx(last.x), cy: sy(last.y), r: 4, fill: s.color, stroke: 'var(--surface)', 'stroke-width': 2 }));
+        if (series.length <= 4) {  // end labels; the legend names every series too
+          var lab = series.length > 1 ? (s.name.length > 12 ? s.name.slice(0, 11) + '\u2026' : s.name) + ' ' + fmtNum(last.y) : fmtNum(last.y);
+          svg.appendChild(svgText(sx(last.x) + 8, sy(last.y) + 4, lab, { class: 'val' }));
+        }
+      });
+      // the crosshair layer
+      var cross = svgEl('line', { y1: mt, y2: H - mb, stroke: 'var(--viz-axis)', 'stroke-width': 1, visibility: 'hidden' });
+      var dots = svgEl('g', { visibility: 'hidden' });
+      svg.appendChild(cross);
+      svg.appendChild(dots);
+      var layer = svgEl('rect', { class: 'hit', x: ml, y: mt, width: Math.max(1, W - ml - mr), height: H - mt - mb, tabindex: 0,
+        'aria-label': valName + ' by ' + xName + ': use the arrow keys to read each point' });
+      var at = 0;
+      function point(i, e) {
+        at = Math.max(0, Math.min(allX.length - 1, i));
+        var x = allX[at];
+        cross.setAttribute('x1', sx(x)); cross.setAttribute('x2', sx(x)); cross.setAttribute('visibility', 'visible');
+        while (dots.firstChild) dots.removeChild(dots.firstChild);
+        var rowsOut = [];
+        series.forEach(function (s) {
+          var p = s.points.filter(function (q) { return q.x === x; })[0];
+          if (!p || p.y === null) return;
+          dots.appendChild(svgEl('circle', { cx: sx(x), cy: sy(p.y), r: 4, fill: s.color, stroke: 'var(--surface)', 'stroke-width': 2 }));
+          rowsOut.push({ color: s.color, value: fmtFull(p.y), label: series.length > 1 ? s.name : valName });
+        });
+        dots.setAttribute('visibility', 'visible');
+        showTip(tip, wrap, e || layer, fmtX(x, xKind), rowsOut);
+      }
+      function nearest(e) {
+        var box = svg.getBoundingClientRect(), px = (e.clientX - box.left) * W / box.width, best = 0, bd = Infinity;
+        allX.forEach(function (x, i) { var dd = Math.abs(sx(x) - px); if (dd < bd) { bd = dd; best = i; } });
+        return best;
+      }
+      layer.addEventListener('pointermove', function (e) { point(nearest(e), e); });
+      layer.addEventListener('focus', function () { point(at); });
+      layer.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); point(at + (e.key === 'ArrowRight' ? 1 : -1)); }
+      });
+      var off = function () { cross.setAttribute('visibility', 'hidden'); dots.setAttribute('visibility', 'hidden'); hideTip(tip); };
+      layer.addEventListener('pointerleave', off);
+      layer.addEventListener('blur', off);
+      svg.appendChild(layer);
+      card.appendChild(svg);
+    }
+
+    function lineChart(card, tip, wrap, rows, xKind, xName, vi, valName) {
+      var pts = rows.map(function (row) { return { x: asX(row[0], xKind), y: num(row[vi]) }; }).filter(function (p) { return p.x !== null; });
+      pts.sort(function (a, b) { return a.x - b.x; });
+      if (pts.length < rows.length) card.appendChild(el('div', { class: 'sub', text: plural(rows.length - pts.length, 'row') + ' without a ' + xName + ' left out; the table has them.' }));
+      linePlot(card, tip, wrap, pts.map(function (p) { return p.x; }), [{ name: valName, color: 'var(--s1)', points: pts }], xKind, xName, valName);
+    }
+
+    function multiLine(card, tip, wrap, rows, xi, xKind, xName, sName, vi, valName) {
+      var bySeries = {}, order = [], totals = {}, xsSeen = {}, xs = [];
+      rows.forEach(function (row) {
+        var x = asX(row[xi], xKind), name = row[1 - xi] === null ? '(none)' : String(row[1 - xi]), y = num(row[vi]);
+        if (x === null) return;
+        if (!bySeries[name]) { bySeries[name] = []; order.push(name); totals[name] = 0; }
+        bySeries[name].push({ x: x, y: y });
+        totals[name] += Math.abs(y || 0);
+        if (!xsSeen[x]) { xsSeen[x] = true; xs.push(x); }
+      });
+      // at most 8 series, the largest; slots stay with their series by the order they first appear
+      var kept = order.slice().sort(function (a, b) { return totals[b] - totals[a]; }).slice(0, 8);
+      var series = order.filter(function (n) { return kept.indexOf(n) >= 0; }).map(function (n, i) {
+        return { name: n, color: 'var(--s' + (i + 1) + ')', points: bySeries[n].sort(function (a, b) { return a.x - b.x; }) };
+      });
+      if (order.length > 8) card.appendChild(el('div', { class: 'sub', text: 'The 8 largest of ' + order.length + ' ' + sName + ' values; the table has them all.' }));
+      card.appendChild(el('div', { class: 'viz-legend' }, series.map(function (s) {
+        return el('span', null, [el('i', { style: 'background:' + s.color }), s.name]);
+      })));
+      linePlot(card, tip, wrap, xs, series, xKind, xName, valName);
     }
 
     // The database's functions (as_of, a SQL Server table's <table>_as_of, ...): the name puts a

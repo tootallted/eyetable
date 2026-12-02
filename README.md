@@ -1363,6 +1363,26 @@ Count distinct, Min, Max). Then press **Run model**; **The SQL it ran** shows
 the query. `ET_` columns are hidden unless you tick **ET columns**. **Open its
 SQL** puts the model back in the editor, to change it and save it again.
 
+**Charts.** A model's result shows as a chart, with **Table** a click away. The
+table holds every value, and tooltips only add to it. The chart's form follows
+what you grouped by:
+
+| Grouped by | Chart |
+|---|---|
+| nothing | a number for each aggregate |
+| one text column | ranked bars, largest first, with the value at each bar's end (at most 30; the table has the rest) |
+| one date or number column | a line, with a crosshair that reads the nearest point (arrow keys work too) |
+| a date or number column and a text one, with one aggregate | one line per text value (at most 8, the largest), with a legend |
+| more than that | the table |
+
+* **One chart per aggregate:** each gets its own chart, so two numbers of
+  different sizes never share one axis.
+* **Changing the form:** a one-column result can switch between bars and a
+  line (**Auto** picks).
+* **Colors:** they come in a fixed order and are checked for colorblind
+  readers in light and dark mode. Every line also has its name, in the legend
+  or at its end.
+
 **For a visualization engine:** `POST /api/models/<name>/query` takes:
 
 ```json
