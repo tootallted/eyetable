@@ -3869,7 +3869,7 @@
         if (v) nav.appendChild(tableEntry(v.table, null, v.columns, owner));
       }
       if (onOwnDb()) renderObjects(nav);
-      renderFunctions(nav, schema.functions || []);
+      renderFunctions(nav, schema.functions || [], schema.dialect);
       if (!files.length && !others.length) {
         nav.appendChild(el('div', { class: 'none', text: 'Nothing to query yet. Load a file above.' }));
         return;
@@ -3894,9 +3894,21 @@
 
     // The database's functions (as_of, a SQL Server table's <table>_as_of, ...): the name puts a
     // call in the editor, ▶ runs an example, and the caret shows what it takes (or returns).
-    function renderFunctions(nav, funcs) {
-      if (!funcs.length) return;
+    function renderFunctions(nav, funcs, dialect) {
+      // none yet: say how a table gets one (SQL Server), or where as_of comes from (Postgres)
+      var hint = dialect === 'mssql'
+        ? 'None yet. A table gets its own <table>_as_of(@at), to query it as it was at a time, once it keeps history: ' +
+          'choose its natural key under Sources, then load it again.'
+        : dialect === 'postgresql'
+          ? 'None yet. as_of comes with saving views and procedures (the author role; see the README).' : '';
+      if (!funcs.length && !hint) return;
       nav.appendChild(el('h3', { text: 'Functions' }));
+      if (!funcs.length) {
+        var none = el('div', { class: 'tbl objs-none', text: hint });
+        none.searchText = '';
+        none.tags = [];
+        nav.appendChild(none);
+      }
       funcs.forEach(function (f) { nav.appendChild(functionEntry(f)); });
     }
 
