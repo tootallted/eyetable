@@ -542,6 +542,7 @@
   .dock-resize { position: absolute; top: -5px; left: 0; right: 0; height: 10px; cursor: ns-resize; touch-action: none; }
   .dock-resize::after { content: ""; position: absolute; left: 50%; top: 3px; width: 40px; height: 4px; margin-left: -20px; border-radius: 2px; background: var(--border); }
   .dock-resize:hover::after, .dock-resize:focus-visible::after { background: var(--accent); }
+  .dock.collapsed { height: auto; }  /* just the bar, however tall it is */
   .dock.collapsed .dock-resize { display: none; }
   .dock-bar { display: flex; align-items: center; gap: 8px 12px; padding: 6px 16px; min-height: 44px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
   .dock.collapsed .dock-bar { border-bottom: 0; }
@@ -3665,7 +3666,9 @@
       query.collapsed = !!collapsed;
       dock.classList.toggle('collapsed', query.collapsed);
       $('dock-toggle').setAttribute('aria-expanded', String(!query.collapsed));
-      var current = query.collapsed ? $('dock-bar').offsetHeight : query.height;
+      // Collapsed, the window is just its bar (sized by CSS); the bar measures 0 while the page is
+      // locked (hidden), so this is only the page's bottom padding, with the bar's usual height then.
+      var current = query.collapsed ? ($('dock-bar').offsetHeight || 44) : query.height;
       document.documentElement.style.setProperty('--dock-current', current + 'px');
       write('localStorage', KEY_DOCK, JSON.stringify({ h: query.height, collapsed: query.collapsed }));
     }
