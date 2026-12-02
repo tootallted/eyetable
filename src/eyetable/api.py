@@ -942,7 +942,16 @@ def create_app(
             if src.type == "dbtable":
                 entry["tables"] = targets.tables(src)
             sources.append(entry)
-        return {"destination": "eyetable", "dialect": store.db.dialect.name, "sources": sources, "tables": queries.tables()}
+        tables = queries.tables()
+        from eyetable import functions
+
+        try:  # the functions too (as_of and the like); a problem reading them never hides the tables
+            funcs = functions.listed(store.db, [store.data_schema, queries.views_schema],
+                                     path=[store.data_schema, queries.views_schema], sample_table=functions.history_table(tables))
+        except Exception:
+            funcs = []
+        return {"destination": "eyetable", "dialect": store.db.dialect.name, "sources": sources, "tables": tables,
+                "functions": jsonable_encoder(funcs)}
 
     @app.post("/api/query", dependencies=auth)
     def query(body: QueryIn) -> dict[str, Any]:

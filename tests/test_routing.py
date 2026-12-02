@@ -182,3 +182,22 @@ def test_querying_sql_server(mssql, store):
     with pytest.raises(QueryError, match="only one read-only query"):
         destquery.run(store, "sqlhere", "EXEC sp_who")
     assert on_sql_server(db, "SELECT COUNT(*) FROM loads.parts__data") == [(2,)]
+
+
+def test_the_query_window_lists_sql_server_functions(mssql, store):
+    """A history table's <table>_as_of shows under Functions, with its columns and an example that runs."""
+    from eyetable import destquery
+
+    engine, db = mssql
+    engine.ingest_upload("parts", "p.csv", b"id,name\n1,bolt\n", create=True)
+    route(store, "parts", "sqlhere")
+    engine.ingest_upload("parts", "p.csv", b"id,name\n1,bolt\n2,nut\n", mode="replace")
+    keys.choose_key(store, "parts__data", ["id"])
+    engine.ingest_upload("parts", "p.csv", b"id,name\n1,BOLT\n2,nut\n", mode="replace")
+    [f] = destquery.schema(store, "sqlhere")["functions"]
+    assert f["ref"] == "loads.parts__data_as_of" and f["table_valued"] and f["args"] == "@at datetime2"
+    assert {"id", "name", "ET_isCurrent"} <= {c["name"] for c in f["columns"]}
+    assert f["call"].startswith("loads.parts__data_as_of('") and f["example"].startswith("SELECT * FROM loads.parts__data_as_of(")
+    later = f["example"].replace(f["call"], "loads.parts__data_as_of('9999-01-01')")
+    rows = destquery.run(store, "sqlhere", later.rstrip(";"))
+    assert sorted(r[rows.columns.index("name")] for r in rows.rows) == ["BOLT", "nut"]

@@ -581,6 +581,8 @@
   .obj-kind { font-size: 10.5px; padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); margin-left: auto; }
   .obj-kind.procedure { background: var(--warn-soft); color: var(--warn); }
   .obj-kind.table { background: var(--surface-2); color: var(--muted); }
+  .obj-kind.function { background: var(--ok-soft); color: var(--ok); }
+  .tbl .fn-note { margin: 0 0 4px 36px; color: var(--muted); font-size: 11.5px; }
   .dock-tables .objs-none { padding: 2px 12px 6px; font-size: 12px; color: var(--muted); }
   #q-sql {
     width: 100%; height: 100%; resize: none; border: 0; border-bottom: 1px solid var(--border);
@@ -3867,6 +3869,7 @@
         if (v) nav.appendChild(tableEntry(v.table, null, v.columns, owner));
       }
       if (onOwnDb()) renderObjects(nav);
+      renderFunctions(nav, schema.functions || []);
       if (!files.length && !others.length) {
         nav.appendChild(el('div', { class: 'none', text: 'Nothing to query yet. Load a file above.' }));
         return;
@@ -3887,6 +3890,51 @@
       }
       renderTableTags();
       filterTables();
+    }
+
+    // The database's functions (as_of, a SQL Server table's <table>_as_of, ...): the name puts a
+    // call in the editor, ▶ runs an example, and the caret shows what it takes (or returns).
+    function renderFunctions(nav, funcs) {
+      if (!funcs.length) return;
+      nav.appendChild(el('h3', { text: 'Functions' }));
+      funcs.forEach(function (f) { nav.appendChild(functionEntry(f)); });
+    }
+
+    function functionEntry(f) {
+      var signature = f.ref + '(' + (f.args || '') + ')' + (f.returns ? ' \u2192 ' + f.returns : '');
+      var cols = el('ul', { class: 'tbl-cols', hidden: '' }, (f.columns || []).map(function (c) {
+        var b = el('button', { type: 'button', title: 'Insert ' + c.name }, [
+          el('span', { text: c.name }), el('span', { class: 't', text: String(c.type).toLowerCase() })
+        ]);
+        b.addEventListener('click', function () { insertText(c.name); });
+        return el('li', null, [b]);
+      }));
+      var caret = el('button', { type: 'button', class: 'caret', 'aria-expanded': 'false',
+        'aria-label': (f.table_valued && f.returns === 'table' ? 'Show the columns of ' : 'Show the arguments of ') + f.ref });
+      caret.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
+      caret.addEventListener('click', function () {
+        var open = caret.getAttribute('aria-expanded') !== 'true';
+        caret.setAttribute('aria-expanded', String(open));
+        cols.hidden = !open;
+      });
+      if (!(f.columns || []).length) caret.style.visibility = 'hidden';
+      var nameBtn = el('button', { type: 'button', class: 'name', text: f.ref, title: 'Insert ' + f.call });
+      nameBtn.addEventListener('click', function () { insertText(f.call); });
+      var peek = el('button', { type: 'button', class: 'peek', text: '\u25b6', title: 'Run an example: ' + f.example, 'aria-label': 'Run an example of ' + f.ref });
+      peek.addEventListener('click', function () {
+        $('q-sql').value = f.example;
+        saveSql();
+        runQuery();
+      });
+      var entry = el('div', { class: 'tbl' }, [
+        el('div', { class: 'tbl-head' }, [caret, nameBtn, el('span', { class: 'obj-kind function', text: 'function' }), peek]),
+        el('div', { class: 'alias', text: signature, title: signature }),
+        f.comment ? el('div', { class: 'fn-note', text: f.comment }) : null,
+        cols
+      ]);
+      entry.searchText = (f.ref + ' ' + f.name + ' function').toLowerCase();
+      entry.tags = [];
+      return entry;
     }
 
     function runQuery() {

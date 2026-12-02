@@ -1210,6 +1210,14 @@ WHERE p."ET_timestamp" > now() - interval '1 day';
 * The sidebar lists each source with its columns: click a name to insert it,
   ▶ to see its first 100 rows. The physical table (`eyetable_raw.parts__data`)
   works too.
+* **Functions** come first in the list, after any views and procedures: on
+  eyetable's own database, `as_of` and any other function in `eyetable_raw` or
+  `eyetable_views`; on a SQL Server destination, each history table's
+  `<table>_as_of`. The line under each name shows its arguments and what it
+  returns, and the caret lists them (or a table function's columns). Click the
+  name to insert a call, such as `as_of(NULL::<a history table>, '<today>')`,
+  or ▶ to run an example. Procedures aren't listed here; saved ones are under
+  Views & procedures.
 * Drag the table list's right edge to make it wider when long names are cut
   off. Double-click the edge to fit the longest name, or focus it and use the
   arrow keys. The width is remembered on this browser.

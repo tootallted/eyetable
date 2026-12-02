@@ -68,7 +68,14 @@ def schema(store: CoreStore, dest_id: str) -> dict[str, Any]:
         raise QueryError(f"couldn't read {dest_id}'s tables: {_message(exc)}") from None
     routed = aliases(store, dest_id)
     sources = [{"name": n, "type": "", "table": (f"{sch}.{t}" if sch and "." not in t else t)} for n, t in sorted(routed.items())]
-    return {"destination": dest_id, "dialect": ds.db.dialect.name, "schema": sch, "sources": sources, "tables": tables}
+    from eyetable import functions
+
+    try:  # its functions too (on SQL Server, each history table's <table>_as_of)
+        funcs = functions.listed(ds.db, [sch], path=[], sample_table=functions.history_table(tables))
+    except Exception:
+        funcs = []
+    return {"destination": dest_id, "dialect": ds.db.dialect.name, "schema": sch, "sources": sources, "tables": tables,
+            "functions": funcs}
 
 
 def run(store: CoreStore, dest_id: str, sql: str, limit: int = 1000, timeout_s: float = 30) -> QueryResult:
