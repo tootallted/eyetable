@@ -201,3 +201,21 @@ def test_the_query_window_lists_sql_server_functions(mssql, store):
     later = f["example"].replace(f["call"], "loads.parts__data_as_of('9999-01-01')")
     rows = destquery.run(store, "sqlhere", later.rstrip(";"))
     assert sorted(r[rows.columns.index("name")] for r in rows.rows) == ["BOLT", "nut"]
+
+
+def test_a_model_on_sql_server(mssql, store):
+    """A model on a SQL Server destination: T-SQL with ROW_NUMBER() OVER, each header counted once."""
+    engine, db = mssql
+    header = b"InvNumber,NumberOfLines,TotalAmount\n1,3,10000\n2,2,5000\n3,1,1000\n"
+    lines = b"InvNumber,LineNumber,LineAmount\n1,1,8000\n1,2,1500\n1,3,500\n2,1,3000\n2,2,2000\n3,1,1000\n"
+    for name, data in (("invoiceheader", header), ("invoiceline", lines)):
+        engine.ingest_upload(name, f"{name}.csv", data, create=True)
+        route(store, name, "sqlhere")
+        engine.ingest_upload(name, f"{name}.csv", data, mode="replace")
+    c = TestClient(create_app(engine, TOKEN))
+    sql = "SELECT * FROM invoiceheader h LEFT JOIN invoiceline l ON l.invnumber = h.invnumber"
+    r = c.post("/api/models", headers=AUTH, json={"name": "invoices", "sql": sql, "destination": "sqlhere"})
+    assert r.status_code == 200, r.text
+    q = c.post("/api/models/invoices/query", headers=AUTH, json={
+        "dimensions": ["invoiceheader_invnumber"], "measures": [{"field": "invoiceheader_totalamount", "agg": "sum"}]}).json()
+    assert "[invoiceheader_invnumber]" in q["sql"] and [[float(v) for v in row] for row in q["rows"]] == [[1, 10000], [2, 5000], [3, 1000]], q

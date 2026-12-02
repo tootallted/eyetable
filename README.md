@@ -1321,6 +1321,69 @@ ORDER BY started_at DESC
 LIMIT 50;
 ```
 
+#### Models: joined tables for visualizations
+
+A model is a set of joined tables, saved from the query window, for a
+visualization to query a few columns at a time (`modeling.py`). Write the
+joins as you would a view, name it, and press **Save as Model**:
+
+```sql
+SELECT * FROM invoiceheader h
+LEFT OUTER JOIN invoiceline l ON l.invnumber = h.invnumber
+```
+
+* **Column names:** a model's columns are named `<table>_<column>`, such as
+  `invoiceheader_totalamount` and `invoiceline_lineamount`, so no two clash. A
+  column given its own `AS name` keeps that name. A calculation needs one.
+* **Each row counted once:** joining a header to its lines repeats the header
+  on every line. A model's aggregates count each table's row once, however
+  many rows it was joined to. For three invoices of 10000, 5000 and 1000 with
+  3, 2 and 1 lines:
+  * the sum of `invoiceheader_totalamount` by invoice is 10000, 5000 and 1000,
+    not 30000, 10000 and 1000;
+  * over everything it's 16000, not 41000.
+* **How:** a model query numbers the copies of each row within a group,
+  `ROW_NUMBER() OVER (PARTITION BY the group, the table's row identity)`, and
+  aggregates only the first. Sum, average and count work this way; min, max
+  and count distinct need no such care.
+* **A table's row identity:** its `ET_id` (every table eyetable loads has one),
+  else its natural key, else its primary key, else all its columns.
+* **What a model can't have:** `GROUP BY`, `DISTINCT`, `ORDER BY`, `LIMIT` or
+  `TOP`, because a visualization does those when it queries the model.
+  Subqueries go in a view first, and the model joins the view.
+* **Where it runs:** on the database picked in the query window's Destination
+  list, eyetable's own or a SQL Server or Postgres destination. Queries stay
+  read-only.
+* **Kept as SQL:** a model is kept as its SQL and worked out again each time,
+  so new columns show up.
+
+**Exploring a model:** click it under **Models** in the table list. For each
+column you can tick **Group by** or pick an aggregate (Sum, Average, Count,
+Count distinct, Min, Max). Then press **Run model**; **The SQL it ran** shows
+the query. `ET_` columns are hidden unless you tick **ET columns**. **Open its
+SQL** puts the model back in the editor, to change it and save it again.
+
+**For a visualization engine:** `POST /api/models/<name>/query` takes:
+
+```json
+{"dimensions": ["invoiceheader_invnumber"],
+ "measures": [{"field": "invoiceheader_totalamount", "agg": "sum", "as": "total"}],
+ "filters": [{"field": "invoiceline_lineamount", "op": ">=", "value": 1500}],
+ "order": [{"field": "total", "dir": "desc"}],
+ "limit": 1000}
+```
+
+It answers `{columns, rows, sql, ...}`.
+* **Filters:** the operators are `=`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `like`,
+  `is null` and `is not null`. Filters apply to the joined rows before
+  anything is counted. Values are quoted by the SQL writer, never pasted in.
+* **Readers** may query models, but only operators and admins save or remove
+  them.
+* **The other endpoints:** `GET /api/models`, `GET /api/models/<name>` (its
+  tables, row identities and fields), `POST /api/models`
+  (`{"name", "sql", "destination", "replace"}`), and
+  `DELETE /api/models/<name>`.
+
 #### Querying another destination
 
 The **Destination** dropdown in the query window's bar picks the database you

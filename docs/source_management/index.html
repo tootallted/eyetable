@@ -593,6 +593,24 @@
   .obj-kind.procedure { background: var(--warn-soft); color: var(--warn); }
   .obj-kind.table { background: var(--surface-2); color: var(--muted); }
   .obj-kind.function { background: var(--ok-soft); color: var(--ok); }
+  .obj-kind.model { background: var(--warn-soft); color: var(--warn); }
+  /* a model's explorer, in the results area */
+  .mx { display: grid; gap: 10px; padding: 10px 14px; }
+  .mx-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .mx-head h3 { margin: 0; font-size: 14px; }
+  .mx-head .spacer { flex: 1; }
+  .mx-tables { font-size: 12px; color: var(--muted); }
+  .mx-fields { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .mx-fields table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .mx-fields th, .mx-fields td { padding: 3px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+  .mx-fields thead th { position: sticky; top: 0; background: var(--surface-2); z-index: 1; }
+  .mx-fields .grp td { background: var(--surface); font-weight: 600; color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .03em; }
+  .mx-fields td.f { font-family: var(--mono); }
+  .mx-fields td .t { color: var(--muted); font-size: 11px; }
+  .mx-fields select { padding: 1px 4px; font-size: 12px; width: auto; }
+  .mx-fields tr.on td { background: var(--accent-soft); }
+  .mx-sql summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+  .mx-sql pre { white-space: pre-wrap; word-break: break-all; font: 11.5px var(--mono); background: var(--surface-2); padding: 8px; border-radius: 6px; margin: 6px 0 0; }
   .tbl .fn-note { margin: 0 0 4px 36px; color: var(--muted); font-size: 11.5px; }
   .dock-tables .objs-none { padding: 2px 12px 6px; font-size: 12px; color: var(--muted); }
   #q-sql {
@@ -1255,6 +1273,7 @@
           <input type="text" id="q-save-name" maxlength="63" autocomplete="off" spellcheck="false" placeholder="name"
             aria-label="Name for the view or procedure">
           <button class="btn small" id="q-save-btn" type="button">Save as view</button>
+          <button class="btn small" id="q-model-btn" type="button" title="Save these joins as a model: its columns are named table_column, and its aggregates count each table's row once, for visualizations">Save as Model</button>
         </span>
         <span class="q-save-deploy" id="q-save-deploy" hidden>
           <button class="btn small primary" id="q-deploy" type="button">Deploy</button>
@@ -3843,6 +3862,7 @@
 
     function loadSchema() {
       if (onOwnDb()) loadObjects();
+      loadModels();
       var dest = query.dest;
       clear($('q-tables')).appendChild(el('div', { class: 'none', text: 'Reading ' + dest + '\u2019s tables\u2026' }));
       return api('/api/schema' + (onOwnDb() ? '' : '?destination=' + encodeURIComponent(dest))).then(function (schema) {
@@ -3972,6 +3992,7 @@
         var v = viewOf[ref];
         if (v) nav.appendChild(tableEntry(v.table, null, v.columns, owner));
       }
+      renderModels(nav);
       if (onOwnDb()) renderObjects(nav);
       renderFunctions(nav, schema.functions || [], schema.dialect);
       if (!files.length && !others.length) {
@@ -3994,6 +4015,159 @@
       }
       renderTableTags();
       filterTables();
+    }
+
+    // -- models: joined tables for visualizations (API: /api/models; modeling.py) ------------
+    // Save as Model keeps the query's joins; its columns are named table_column, and a model's
+    // aggregates count each table's row once, however many rows it was joined to.
+    query.models = [];
+    query.model = null;  // the model open in the explorer
+    var modelPicks = {};  // per model: {group: {field: true}, agg: {field: 'sum'}}
+    var AGG_LABELS = [['', '\u2014'], ['sum', 'Sum'], ['avg', 'Average'], ['count', 'Count'], ['count_distinct', 'Count distinct'],
+                      ['min', 'Min'], ['max', 'Max']];
+
+    function loadModels() {
+      return api('/api/models').then(function (list) {
+        query.models = list;
+        if (query.schema) renderTables();
+      }, function () { query.models = []; });
+    }
+
+    function renderModels(nav) {
+      var mine = query.models.filter(function (m) { return m.destination === query.dest; });
+      if (!mine.length) return;
+      nav.appendChild(el('h3', { text: 'Models' }));
+      mine.forEach(function (m) {
+        var open = el('button', { type: 'button', class: 'name', text: m.name, title: 'Explore the model ' + m.name + ': group by its columns and aggregate them' });
+        open.addEventListener('click', function () { openModel(m.name); });
+        var entry = el('div', { class: 'tbl' }, [el('div', { class: 'tbl-head' }, [open, el('span', { class: 'obj-kind model', text: 'model' })])]);
+        entry.searchText = (m.name + ' model').toLowerCase();
+        entry.tags = [];
+        nav.appendChild(entry);
+      });
+    }
+
+    function saveModel() {
+      var name = $('q-save-name').value.trim().toLowerCase(), src = saveSource();
+      if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) {
+        setSaveMsg('err', 'Name the model first: lowercase letters, digits and _, starting with a letter.');
+        $('q-save-name').focus();
+        return;
+      }
+      var existing = query.models.filter(function (m) { return m.name === name; })[0];
+      if (existing && !confirm('Replace the model ' + name + '?')) return;
+      $('q-model-btn').disabled = true;
+      setSaveMsg('', 'Saving the model\u2026');
+      api('/api/models', { method: 'POST', headers: JSON_HEADERS,
+        body: JSON.stringify({ name: name, sql: src.sql, destination: query.dest, replace: !!existing }) })
+        .then(function (m) {
+          var shown = m.fields.filter(function (f) { return !f.hidden && !f.system; }).length;
+          setSaveMsg('ok', 'Saved the model ' + m.name + ': ' + plural(shown, 'column') + ' from ' + plural(m.tables.length, 'table') + '. It\u2019s open below; find it under Models on the left.');
+          $('q-save-name').value = '';
+          return loadModels().then(function () { renderModelExplorer(m); });
+        }, function (err) { setSaveMsg('err', err.message); })
+        .then(function () { $('q-model-btn').disabled = false; });
+    }
+
+    function openModel(name) {
+      if (query.collapsed) setDock(query.height, false);
+      clear($('q-status')).appendChild(document.createTextNode('Opening the model ' + name + '\u2026'));
+      api('/api/models/' + encodeURIComponent(name)).then(renderModelExplorer, function (err) {
+        clear($('q-status')).appendChild(el('span', { class: 'err', text: err.message }));
+      });
+    }
+
+    function renderModelExplorer(m) {
+      query.model = m;
+      query.result = null;
+      updateSaveBar();
+      var picks = modelPicks[m.name] || (modelPicks[m.name] = { group: {}, agg: {}, system: false });
+      clear($('q-status')).appendChild(document.createTextNode('Model ' + m.name + ': tick columns to group by, pick aggregates, then Run model.'));
+      var box = clear($('q-results'));
+      var run = el('button', { type: 'button', class: 'btn small primary', text: 'Run model' });
+      var edit = el('button', { type: 'button', class: 'btn small', text: 'Open its SQL', title: 'Put the model\u2019s SQL in the editor, to change it and save it again' });
+      var drop = el('button', { type: 'button', class: 'btn small danger', text: 'Remove model' });
+      var showSys = el('input', { type: 'checkbox' });
+      showSys.checked = !!picks.system;
+      var out = el('div', { class: 'mx-out' });
+      box.appendChild(el('div', { class: 'mx' }, [
+        el('div', { class: 'mx-head' }, [el('h3', { text: 'Model ' + m.name }), el('span', { class: 'muted', text: 'on ' + m.destination }),
+          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, edit, drop]),
+        m.problem ? banner('err', 'This model can\u2019t be used now: ' + m.problem) : null,
+        el('div', { class: 'mx-tables', text: m.tables.map(function (t) {
+          return t.label + (t.alias !== t.label ? ' (' + t.alias + ')' : '') + ': each row counted once by ' + (t.key_kind === 'all columns' ? 'all its columns' : t.row_key.join(', '));
+        }).join(' \u00b7 ') }),
+        modelFields(m, picks),
+        out
+      ]));
+      showSys.addEventListener('change', function () { picks.system = showSys.checked; renderModelExplorer(m); });
+      run.addEventListener('click', function () { runModel(m, picks, out, run); });
+      edit.addEventListener('click', function () {
+        var ta = $('q-sql');
+        if (ta.value.trim() && ta.value.trim() !== m.sql.trim() && !confirm('Replace the SQL in the editor with the model ' + m.name + '\u2019s?')) return;
+        ta.value = m.sql;
+        saveSql();
+        $('q-save-name').value = m.name;
+        updateSaveBar();
+        ta.focus();
+      });
+      drop.addEventListener('click', function () {
+        if (!confirm('Remove the model ' + m.name + '? Its tables aren\u2019t touched.')) return;
+        api('/api/models/' + encodeURIComponent(m.name), { method: 'DELETE' }).then(function () {
+          query.model = null;
+          clear($('q-results'));
+          clear($('q-status')).appendChild(document.createTextNode('Removed the model ' + m.name + '.'));
+          return loadModels();
+        }, function (err) { out.appendChild(banner('err', err.message)); });
+      });
+    }
+
+    function modelFields(m, picks) {
+      var rows = [], last = null;
+      m.fields.forEach(function (f) {
+        if (f.hidden || (f.system && !picks.system)) return;
+        var group = f.table_label ? f.table_label + (f.table !== f.table_label ? ' (' + f.table + ')' : '') : 'Calculated';
+        if (group !== last) { rows.push(el('tr', { class: 'grp' }, [el('td', { colspan: '3', text: group })])); last = group; }
+        var g = el('input', { type: 'checkbox', 'aria-label': 'Group by ' + f.name });
+        g.checked = !!picks.group[f.name];
+        var a = el('select', { 'aria-label': 'Aggregate of ' + f.name }, AGG_LABELS.filter(function (x) {
+          return f.kind === 'number' || ['', 'count', 'count_distinct', 'min', 'max'].indexOf(x[0]) >= 0;
+        }).map(function (x) { return el('option', { value: x[0], text: x[1] }); }));
+        a.value = picks.agg[f.name] || '';
+        var tr = el('tr', { class: g.checked || a.value ? 'on' : '' }, [
+          el('td', { class: 'f' }, [f.name, ' ', el('span', { class: 't', text: (f.type || '').toLowerCase() })]),
+          el('td', null, [el('label', null, [g, ' Group by'])]),
+          el('td', null, [a])]);
+        g.addEventListener('change', function () { if (g.checked) picks.group[f.name] = true; else delete picks.group[f.name]; tr.className = g.checked || a.value ? 'on' : ''; });
+        a.addEventListener('change', function () { if (a.value) picks.agg[f.name] = a.value; else delete picks.agg[f.name]; tr.className = g.checked || a.value ? 'on' : ''; });
+        rows.push(tr);
+      });
+      return el('div', { class: 'mx-fields' }, [el('table', null, [
+        el('thead', null, [el('tr', null, [el('th', { text: 'Column' }), el('th', { text: 'Group' }), el('th', { text: 'Aggregate' })])]),
+        el('tbody', null, rows)])]);
+    }
+
+    function runModel(m, picks, out, btn) {
+      var order = m.fields.map(function (f) { return f.name; });
+      var dims = order.filter(function (n) { return picks.group[n]; });
+      var measures = order.filter(function (n) { return picks.agg[n]; }).map(function (n) { return { field: n, agg: picks.agg[n] }; });
+      clear(out);
+      if (!dims.length && !measures.length) { out.appendChild(banner('warn', 'Tick a column to group by, or pick an aggregate.')); return; }
+      btn.disabled = true;
+      clear($('q-status')).appendChild(document.createTextNode('Running the model ' + m.name + '\u2026'));
+      api('/api/models/' + encodeURIComponent(m.name) + '/query', { method: 'POST', headers: JSON_HEADERS,
+        body: JSON.stringify({ dimensions: dims, measures: measures, limit: Number($('q-limit').value) }) })
+        .then(function (r) {
+          clear($('q-status')).appendChild(el('span', { class: 'ok', text: plural(r.row_count, 'row') +
+            (r.truncated ? ' shown; the ' + fmtInt(r.limit) + '-row limit was reached' : '') + ' \u00b7 ' + r.elapsed_ms + ' ms \u00b7 model ' + m.name }));
+          var numeric = {};
+          r.columns.forEach(function (c, i) { numeric[c] = r.rows.length && r.rows.every(function (row) { return row[i] === null || typeof row[i] === 'number'; }); });
+          out.appendChild(r.columns.length ? dataTable(r.columns, r.rows, { empty: 'No rows.', numeric: numeric }) : el('div', { class: 'empty', text: 'No columns.' }));
+          out.appendChild(el('details', { class: 'mx-sql' }, [el('summary', { text: 'The SQL it ran' }), el('pre', { text: r.sql })]));
+        }, function (err) {
+          clear($('q-status')).appendChild(el('span', { class: 'err', text: err.message }));
+        })
+        .then(function () { btn.disabled = false; });
     }
 
     // The database's functions (as_of, a SQL Server table's <table>_as_of, ...): the name puts a
@@ -4159,12 +4333,17 @@
 
     function updateSaveBar() {
       var bar = $('q-save'), o = query.objects || { ready: false, list: [] };
-      bar.hidden = !state.connected || (!o.ready && !o.problem) || !onOwnDb();  // views are saved in eyetable's own database
+      bar.hidden = !state.connected;  // a model can be saved on any database; views only in eyetable's own
       if (bar.hidden) return;
-      if (!o.ready) {
-        $('q-save-make').hidden = true;
+      var viewsOk = o.ready && onOwnDb();
+      $('q-save-btn').hidden = !viewsOk;
+      if (!viewsOk) {
+        var msrc = saveSource();
+        $('q-save-make').hidden = false;
         $('q-save-deploy').hidden = true;
-        $('q-save-what').textContent = 'Saving views isn\u2019t available: ' + (o.problem || 'not set up');
+        $('q-model-btn').disabled = !msrc.sql.trim();
+        $('q-save-what').textContent = msrc.sql.trim() ? 'Saves ' + msrc.what + ' as a model on ' + query.dest +
+          (onOwnDb() && o.problem ? ' (views can\u2019t be saved here: ' + o.problem + ')' : '') : '';
         return;
       }
       var text = $('q-sql').value, def = DEFINITION.exec(text);
@@ -4182,6 +4361,7 @@
       var src = saveSource();
       $('q-save-what').textContent = src.sql.trim() ? 'Saves ' + src.what + ' in ' + o.schema : '';
       $('q-save-btn').disabled = !src.sql.trim();
+      $('q-model-btn').disabled = !src.sql.trim();
       clearTimeout(kindTimer);
       var seq = ++kindSeq;
       kindTimer = setTimeout(function () {  // view or procedure? the API decides, as Save will
@@ -4258,6 +4438,7 @@
     }
 
     $('q-save-btn').addEventListener('click', saveObject);
+    $('q-model-btn').addEventListener('click', saveModel);
     $('q-save-name').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); saveObject(); } });
     $('q-deploy').addEventListener('click', deployObject);
     $('q-call').addEventListener('click', callObject);

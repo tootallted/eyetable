@@ -42,11 +42,16 @@ def clean_email(email: str) -> str:
     return email
 
 
+# a model query reads only (POST /api/models/<name>/query)
+READER_POST_PATTERNS = (re.compile(r"^/api/models/[^/]+/query$"),)
+
+
 def allowed_for(role: str | None, method: str, path: str) -> str | None:
     """Why a request isn't allowed for a role, or None if it is."""
     if path.startswith("/api/admin"):
         return None if role == "admin" else "only admins can manage users and customers"
-    if role == "reader" and method not in ("GET", "HEAD", "OPTIONS") and path not in READER_POSTS:
+    if role == "reader" and method not in ("GET", "HEAD", "OPTIONS") and path not in READER_POSTS \
+            and not any(p.match(path) for p in READER_POST_PATTERNS):
         return "a reader can look and query but not change anything; ask an admin for the operator role"
     return None
 

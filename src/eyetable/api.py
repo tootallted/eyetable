@@ -36,7 +36,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import dbconnect, entra, filesets, hooks, jumpbox, keys, targets
+from eyetable import dbconnect, entra, filesets, hooks, jumpbox, keys, modeling, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -307,6 +307,38 @@ class CustomerIn(BaseModel):
 
 class RouteIn(BaseModel):
     destination: str = Field(max_length=40)
+
+
+class ModelIn(BaseModel):
+    name: str = Field(max_length=63)
+    sql: str = Field(min_length=1, max_length=100_000)
+    destination: str = Field(default="eyetable", max_length=40)
+    replace: bool = False
+
+
+class ModelMeasureIn(BaseModel):
+    field: str = Field(max_length=200)
+    agg: str = Field(max_length=20)
+    as_: str | None = Field(default=None, alias="as", max_length=200)
+
+
+class ModelFilterIn(BaseModel):
+    field: str = Field(max_length=200)
+    op: str = Field(default="=", max_length=12)
+    value: Any = None
+
+
+class ModelOrderIn(BaseModel):
+    field: str = Field(max_length=200)
+    dir: str = "asc"
+
+
+class ModelQueryIn(BaseModel):
+    dimensions: list[str] = Field(default_factory=list, max_length=50)
+    measures: list[ModelMeasureIn] = Field(default_factory=list, max_length=50)
+    filters: list[ModelFilterIn] = Field(default_factory=list, max_length=50)
+    order: list[ModelOrderIn] = Field(default_factory=list, max_length=10)
+    limit: int = 1000
 
 
 class JumpIn(BaseModel):
@@ -1029,6 +1061,130 @@ def create_app(
     @app.put("/api/destinations/{dest_id}", dependencies=auth)
     def update_destination(dest_id: str, body: DestinationIn) -> dict[str, Any]:
         return dest_call(lambda: dests.update(dest_id, body.name, body.connection, body.schema_))
+
+    # -- models: joined tables for visualizations, aggregated without fan-out (see modeling.py) ----
+
+    def model_db(destination: str) -> tuple[str, Callable[[str], str], Any]:
+        """(its dialect, a ref -> real table, the store of its tables) for a model's database."""
+        from eyetable import destquery
+
+        if destination == "eyetable":
+            names, db_store = file_aliases(), store
+            dialect = store.db.dialect.name
+        else:
+            try:
+                db_store = destquery._store(store, destination)
+                names = destquery.aliases(store, destination)
+            except QueryError as exc:
+                raise HTTPException(404, str(exc)) from None
+            dialect = db_store.db.dialect.name
+        lowered = {k.lower(): v for k, v in names.items()}
+        return dialect, (lambda ref: lowered.get(ref.lower(), ref)), db_store
+
+    def compile_model(row_or_sql: Any, destination: str) -> dict[str, Any]:
+        import sqlalchemy as sa
+
+        dialect, real, db_store = model_db(destination)
+
+        def columns_of(ref: str) -> list[dict[str, Any]]:
+            try:
+                return [{"name": c["name"], "type": str(c["type"])} for c in db_store.columns(real(ref))]
+            except sa.exc.NoSuchTableError:
+                return []
+
+        def key_of(ref: str, cols: list[str]) -> tuple[list[str], str]:
+            table = real(ref)
+            saved = store.get_table_key(table)
+            try:
+                schema, name = db_store.split(table)
+                primary = sa.inspect(db_store.db).get_pk_constraint(name, schema=schema).get("constrained_columns")
+            except Exception:
+                primary = None
+            return modeling.row_identity(cols, saved["key"] if saved else None, primary)
+
+        return {**modeling.compile_model(row_or_sql, dialect, columns_of, key_of), "dialect": dialect}
+
+    def run_model_sql(sql: str, destination: str, limit: int):
+        from eyetable import destquery
+
+        if destination == "eyetable":
+            return queries.run(sql, limit, file_aliases())
+        return destquery.run(store, destination, sql, limit, queries.timeout_ms / 1000)
+
+    def model_call(fn: Callable[[], Any]) -> Any:
+        try:
+            return jsonable_encoder(fn())
+        except modeling.ModelError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except QueryError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    def model_view(row) -> dict[str, Any]:
+        out = {"name": row.name, "destination": row.destination, "sql": row.sql, "created_by": row.created_by,
+               "created_at": row.created_at, "updated_at": row.updated_at}
+        try:
+            out.update(compile_model(row.sql, row.destination), problem=None)
+        except (modeling.ModelError, HTTPException) as exc:  # e.g. a table it joins was dropped
+            out.update(tables=[], fields=[], problem=getattr(exc, "detail", None) or str(exc))
+        return out
+
+    def get_model_row(name: str):
+        row = store.get_model(name.strip().lower())
+        if row is None:
+            raise HTTPException(404, f"there's no model named {name}")
+        return row
+
+    @app.get("/api/models", dependencies=auth)
+    def list_models() -> list[dict[str, Any]]:
+        """Every model: its name, the database it's on, and its SQL."""
+        return jsonable_encoder([{"name": r.name, "destination": r.destination, "sql": r.sql, "created_by": r.created_by,
+                                  "updated_at": r.updated_at} for r in store.list_models()])
+
+    @app.get("/api/models/{name}", dependencies=auth)
+    def get_model(name: str) -> dict[str, Any]:
+        """A model's tables (each with its row identity) and its fields, named <table>_<column>."""
+        return model_view(get_model_row(name))
+
+    @app.post("/api/models", dependencies=auth)
+    def save_model(body: ModelIn, request: Request) -> dict[str, Any]:
+        """Save the query window's joins as a model; it must run (one row is fetched to check)."""
+        name = body.name.strip().lower()
+        if not modeling.NAME.match(name):
+            raise HTTPException(400, "a model's name is lowercase letters, digits and _, starting with a letter (at most 63)")
+        existing = store.get_model(name)
+        if existing and not body.replace:
+            raise HTTPException(409, f"there's already a model named {name}; save again to replace it")
+        destination = (body.destination or "eyetable").strip() or "eyetable"
+
+        def go() -> dict[str, Any]:
+            model = compile_model(body.sql, destination)
+            run_model_sql(modeling.rows_sql(model, model["dialect"]), destination, 1)
+            store.save_model(name, destination, body.sql.strip().rstrip(";").strip(), user_of(request))
+            return model_view(store.get_model(name))
+        return model_call(go)
+
+    @app.delete("/api/models/{name}", dependencies=auth)
+    def remove_model(name: str) -> dict[str, Any]:
+        row = get_model_row(name)
+        store.delete_model(row.name)
+        return {"removed": row.name}
+
+    @app.post("/api/models/{name}/query", dependencies=auth)
+    def query_model(name: str, body: ModelQueryIn) -> dict[str, Any]:
+        """A few of the model's columns: grouped by `dimensions`, with `measures` ({field, agg}) that count
+        each table's row once however many rows it was joined to. What a visualization asks for."""
+        row = get_model_row(name)
+
+        def go() -> dict[str, Any]:
+            model = compile_model(row.sql, row.destination)
+            sql = modeling.query_sql(model, model["dialect"], body.dimensions,
+                                     [{"field": m.field, "agg": m.agg, "as": m.as_} for m in body.measures],
+                                     [f.model_dump() for f in body.filters], [o.model_dump() for o in body.order])
+            result = run_model_sql(sql, row.destination, body.limit)
+            return {"columns": result.columns, "rows": [[_json_safe(v) for v in r] for r in result.rows],
+                    "row_count": len(result.rows), "truncated": result.truncated, "limit": body.limit,
+                    "elapsed_ms": result.elapsed_ms, "sql": sql}
+        return model_call(go)
 
     # -- jump boxes: SSH hosts database sources can be reached through (see jumpbox.py) --------
 

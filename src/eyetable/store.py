@@ -389,6 +389,19 @@ class CoreStore:
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
+        # Models (modeling.py): joined tables saved from the query window, for visualizations. Only
+        # the SQL is kept; its fields are worked out again each time, so new columns show up.
+        self.models = sa.Table(
+            "models",
+            self.metadata,
+            sa.Column("name", sa.String(63), primary_key=True),
+            sa.Column("destination", sa.String(40), nullable=False),
+            sa.Column("sql", sa.Text, nullable=False),
+            sa.Column("description", sa.Text),
+            sa.Column("created_by", sa.String(254)),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
         # One row at most: the Microsoft Entra sign-ins database connections use
         # (MSAL's token cache, encrypted; see entra.py).
         self.entra_cache = sa.Table(
@@ -929,6 +942,30 @@ class CoreStore:
         self._dest_stores.pop(dest_id, None)
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.destinations).where(self.destinations.c.id == dest_id))
+
+    # -- models (modeling.py) --------------------------------------------------
+
+    def list_models(self) -> list[Any]:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.models).order_by(self.models.c.name)).all()
+
+    def get_model(self, name: str) -> Any:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.models).where(self.models.c.name == name)).first()
+
+    def save_model(self, name: str, destination: str, sql: str, created_by: str | None = None) -> None:
+        now = _now()
+        with self.db.begin() as conn:
+            old = conn.execute(sa.select(self.models.c.created_at, self.models.c.created_by)
+                               .where(self.models.c.name == name)).first()
+            conn.execute(sa.delete(self.models).where(self.models.c.name == name))
+            conn.execute(sa.insert(self.models).values(
+                name=name, destination=destination, sql=sql, created_by=old.created_by if old else created_by,
+                created_at=old.created_at if old else now, updated_at=now))
+
+    def delete_model(self, name: str) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.models).where(self.models.c.name == name))
 
     # -- jump boxes (jumpbox.py) ----------------------------------------------
 

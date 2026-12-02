@@ -24,6 +24,7 @@ dependencies = [
     "msal>=1.31",  # Microsoft Entra sign-in (MFA) for database connections
     "pyjwt[crypto]>=2.8",  # checks Microsoft ID tokens when people sign in to the page (signin.py)
     "paramiko>=3.4",  # SSH: loads database sources through a jump box (jumpbox.py)
+    "sqlglot>=25",  # reads and writes the SQL of models (modeling.py)
 ]
 
 [project.optional-dependencies]
