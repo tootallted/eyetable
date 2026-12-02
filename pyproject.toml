@@ -23,6 +23,7 @@ dependencies = [
     "pyodbc>=5.1",  # SQL Server / Azure SQL and other ODBC connection strings
     "msal>=1.31",  # Microsoft Entra sign-in (MFA) for database connections
     "pyjwt[crypto]>=2.8",  # checks Microsoft ID tokens when people sign in to the page (signin.py)
+    "paramiko>=3.4",  # SSH: loads database sources through a jump box (jumpbox.py)
 ]
 
 [project.optional-dependencies]

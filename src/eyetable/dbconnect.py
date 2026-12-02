@@ -223,10 +223,55 @@ def prepare(text: str, secret_key: str | None) -> Prepared:
     return Prepared(config, password or None, server, database, warnings)
 
 
+_DEFAULT_PORTS = {"postgresql": 5432, "mysql": 3306, "mariadb": 3306, "mssql": 1433, "oracle": 1521}
+_SERVER_KEYS = ("server", "address", "addr", "data source")
+
+
+def _odbc_through_jump(pairs: list[tuple[str, str]], jump: str, driver: str) -> list[tuple[str, str]]:
+    """An ODBC string's server swapped for a tunnel through the jump box (jumpbox.py)."""
+    from eyetable import jumpbox
+
+    server = _get(pairs, *_SERVER_KEYS)
+    if not server:
+        raise ConnectionError_("the connection string has no Server=, so there's nothing to reach through the jump box")
+    address = re.sub(r"^tcp:", "", server.strip(), flags=re.I)
+    host, _, port = address.partition(",")
+    host, _, instance = host.partition("\\")
+    if instance and not port:
+        raise ConnectionError_("through a jump box, give the server's port instead of an instance name "
+                               "(Server=host,1433): the instance lookup can't go through the tunnel")
+    if not port.strip().isdigit() and port:
+        raise ConnectionError_(f"the server's port {port!r} isn't a number")
+    local = jumpbox.forward(jump, host.strip(), int(port or 1433))
+    out = [(k, f"tcp:127.0.0.1,{local}" if k.lower() in _SERVER_KEYS else v) for k, v in pairs]
+    # the certificate is still checked against the server's own name (ODBC Driver 18 and later)
+    family = _DRIVER_FAMILY.match(driver or "")
+    if family and int(family.group(1)) >= 18 and not _get(pairs, "hostnameincertificate"):
+        out.append(("HostNameInCertificate", host.strip()))
+    return out
+
+
+def _url_through_jump(url, jump: str):
+    """A URL's host swapped for a tunnel through the jump box. Postgres keeps the host name (for its
+    certificate check) and connects to hostaddr instead."""
+    from eyetable import jumpbox
+
+    if not url.host:
+        raise ConnectionError_("the URL has no host, so there's nothing to reach through the jump box")
+    port = url.port or _DEFAULT_PORTS.get(url.get_backend_name())
+    if not port:
+        raise ConnectionError_(f"give the port in the URL ({url.drivername}://host:port/...) to go through a jump box")
+    local = jumpbox.forward(jump, url.host, int(port))
+    if url.get_backend_name() == "postgresql":
+        return url.set(port=local).update_query_dict({"hostaddr": "127.0.0.1"})
+    return url.set(host="127.0.0.1", port=local)
+
+
 def make_engine(config: dict[str, Any], password: str | None = None, login_timeout: int = 20,
                 fast: bool = False) -> tuple[sa.Engine, list[str]]:
     """An engine for a (decrypted) connection config, and any warnings. `fast`: send many rows in one
-    round trip on SQL Server (for loading into a destination)."""
+    round trip on SQL Server (for loading into a destination). With config["jump"], the database is
+    reached through that jump box (jumpbox.py)."""
     password = password if password is not None else config.get("password")
     warnings: list[str] = []
     if "odbc" in config:
@@ -236,6 +281,8 @@ def make_engine(config: dict[str, Any], password: str | None = None, login_timeo
         if warning:
             warnings.append(warning)
         pairs = [(k, use if k.lower() == "driver" else v) for k, v in pairs]
+        if config.get("jump"):
+            pairs = _odbc_through_jump(pairs, config["jump"], use)
         if password:
             pairs.append(("PWD", password))
         odbc = build_odbc(pairs)
@@ -255,6 +302,8 @@ def make_engine(config: dict[str, Any], password: str | None = None, login_timeo
     url = make_url(config["url"])
     if password:
         url = url.set(password=password)
+    if config.get("jump"):
+        url = _url_through_jump(url, config["jump"])
     try:
         return sa.create_engine(url, pool_pre_ping=True), warnings
     except sa.exc.NoSuchModuleError:

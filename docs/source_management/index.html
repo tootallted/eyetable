@@ -84,7 +84,8 @@
   body.locked #google-top, body.locked #ms-top { display: none !important; }
   /* a reader can look and query, not change: the controls that change things go (the API refuses them anyway) */
   body.role-reader [data-fold="load"], body.role-reader #destination-add, body.role-reader #group-new,
-  body.role-reader .load-btns, body.role-reader #q-save, body.role-reader .route-stat select + button { display: none !important; }
+  body.role-reader .load-btns, body.role-reader #q-save, body.role-reader .route-stat select + button,
+  body.role-reader #jump-add, body.role-reader .jump-actions, body.role-reader .jump-check button { display: none !important; }
   .settings .signin .actions { gap: 10px; }
   .token-box { margin-top: 6px; font-size: 13px; }
   .token-box summary { cursor: pointer; color: var(--muted); }
@@ -510,6 +511,16 @@
   .dest-table .srcs { display: flex; flex-wrap: wrap; gap: 4px; max-width: 360px; }
   .dest-table .actions { display: flex; gap: 6px; justify-content: flex-end; }
   .dest-table .test-ok { color: var(--ok); font-size: 12.5px; } .dest-table .test-bad { color: var(--err); font-size: 12.5px; }
+  .jump-key { display: flex; gap: 6px; align-items: flex-start; max-width: 420px; }
+  .jump-key code { font: 11.5px/1.4 var(--mono); word-break: break-all; background: var(--surface-2); padding: 4px 6px; border-radius: 6px; flex: 1; min-width: 0; }
+  .jump-check { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: var(--warn-soft); color: var(--text); font-size: 12.5px; display: grid; gap: 6px; max-width: 520px; }
+  .jump-check code { font: 12px var(--mono); word-break: break-all; }
+  .jump-check.changed { background: var(--err-soft); }
+  .jump-setup { font-size: 13px; margin: 4px 0 8px; }
+  .jump-setup summary { cursor: pointer; color: var(--accent); }
+  .jump-setup ol { margin: 6px 0 0 18px; padding: 0; display: grid; gap: 4px; }
+  .db-reach { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+  .db-reach select { width: auto; padding: 4px 8px; }
   .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); font-size: 12px; color: var(--muted); }
   .empty { padding: 28px 16px; text-align: center; color: var(--muted); }
 
@@ -846,7 +857,13 @@
       <div class="gs sub-body" id="sub-db" hidden>
         <textarea id="db-conn" aria-label="Connection string" spellcheck="false" autocomplete="off"
           placeholder="Driver={ODBC Driver 18 for SQL Server};Server=tcp:yourserver.database.windows.net,1433;Database=yourdb;Uid=…;Pwd={…};Encrypt=yes;"></textarea>
-        <div><button class="btn" id="db-connect" type="button" disabled>Connect</button></div>
+        <div class="db-reach">
+          <button class="btn" id="db-connect" type="button" disabled>Connect</button>
+          <label for="db-jump">Reach it</label>
+          <select id="db-jump" aria-label="Reach the database directly or through a jump box">
+            <option value="">Directly</option>
+          </select>
+        </div>
         <p class="hint">An ODBC or JDBC connection string (SQL Server, Azure SQL, Dataverse; <code>Authentication=ActiveDirectoryInteractive</code>
           signs in with Microsoft Entra and MFA), or a URL such as
           <code>postgresql://user:password@host:5432/db</code>. eyetable lists the tables and views; pick the ones to bring
@@ -1103,6 +1120,62 @@
         <div id="de-msg" role="status" aria-live="polite"></div>
       </form>
       <div class="table-wrap" id="dest-list"><div class="empty">Connect to see your destinations.</div></div>
+    </div>
+  </section>
+
+  <section class="card" data-fold="jumps" aria-labelledby="jump-title">
+    <div class="card-head">
+      <h2 id="jump-title"><button class="fold" type="button" aria-expanded="true" aria-controls="jump-body"><span class="tri"></span>Jump boxes</button></h2>
+      <button class="btn small" id="jump-add" type="button" disabled>Add jump box</button>
+    </div>
+    <div class="card-body" id="jump-body">
+      <p class="hint">A jump box is an SSH host that can reach databases this PC can't, such as one logged in to a VPN. A database
+        source set to go through it is loaded through an SSH tunnel, and its connection string stays as written. eyetable makes
+        each jump box its own key: put the public key in the jump box's <code>authorized_keys</code>, then Test.</p>
+      <details class="jump-setup">
+        <summary>Setting up the jump box</summary>
+        <ol>
+          <li>Keep its VPN connected while loads run (the VPN client's always-on or service mode).</li>
+          <li>Run an SSH server. On Windows: Settings → System → Optional features → OpenSSH Server, then start the
+            <code>sshd</code> service. Make a user for eyetable, e.g. <code>eyetable</code>.</li>
+          <li>Make sure this PC can reach it. Tailscale on both machines is easiest: use the jump box's 100.x address or
+            MagicDNS name as its host here, with no port opened to the internet.</li>
+          <li>Add the jump box below, then copy its key line into that user's <code>~/.ssh/authorized_keys</code>. On Windows,
+            that's <code>C:\Users\eyetable\.ssh\authorized_keys</code>, or <code>C:\ProgramData\ssh\administrators_authorized_keys</code>
+            if the user is an administrator. The line starts with <code>restrict,port-forwarding</code>, so the key can only
+            make tunnels: no shell, no files.</li>
+          <li>Press Test. The first time, check the fingerprint shown against the jump box's own
+            (<code>ssh-keygen -lf</code> on its <code>ssh_host_ed25519_key.pub</code>), then Trust it.</li>
+          <li>Pick the jump box under Load data → Connection string → Reach it, or in a database source's details.</li>
+        </ol>
+      </details>
+      <div id="jump-msg" role="status"></div>
+      <form class="editor" id="jump-editor" hidden>
+        <h3 id="je-title">Add a jump box</h3>
+        <label class="field">Name
+          <input type="text" id="je-name" maxlength="40" autocomplete="off" spellcheck="false" placeholder="e.g. corp_vpn">
+          <span class="note">Lowercase letters, digits, - and _, starting with a letter.</span>
+        </label>
+        <label class="field">Host
+          <input type="text" id="je-host" maxlength="255" autocomplete="off" spellcheck="false" placeholder="jumpbox.example.com or 100.101.102.103">
+          <span class="note">As this PC reaches it. With Tailscale, its 100.x address or MagicDNS name.</span>
+        </label>
+        <label class="field">SSH port
+          <input type="number" id="je-port" min="1" max="65535" value="22">
+        </label>
+        <label class="field">SSH user
+          <input type="text" id="je-user" maxlength="128" autocomplete="off" spellcheck="false" placeholder="eyetable">
+          <span class="note">The login on the jump box that eyetable signs in as, with its own key (never a password).</span>
+        </label>
+        <div class="actions">
+          <button class="btn primary" type="submit" id="je-save">Save jump box</button>
+          <button class="btn" type="button" id="je-cancel">Cancel</button>
+          <span class="spacer"></span>
+          <button class="btn danger" type="button" id="je-remove" hidden>Remove</button>
+        </div>
+        <div id="je-msg" role="status" aria-live="polite"></div>
+      </form>
+      <div class="table-wrap" id="jump-list"><div class="empty">Connect to see your jump boxes.</div></div>
     </div>
   </section>
 
@@ -1540,6 +1613,7 @@
         loadSchema();
         loadGroups();
         loadDestList();
+        loadJumps();
         loadGoogleConnection();
         loadQueue();
         if (groupsState.editing) renderEditor();
@@ -2883,6 +2957,35 @@
         el('div', { class: 'v' }, [sel, move]), note]);
     }
 
+    // How a database source is reached: directly, or through a jump box (API: PUT /api/sources/<name>/jump).
+    function jumpStat(src) {
+      var current = src.jump || '';
+      var names = jumpState.list.map(function (j) { return j.name; });
+      if (current && names.indexOf(current) < 0) names.push(current);
+      var sel = el('select', { 'aria-label': 'How ' + src.name + ' is reached' },
+        [el('option', { value: '', text: 'Directly' })].concat(names.map(function (n) { return el('option', { value: n, text: 'Through ' + n }); })));
+      sel.value = current;
+      var save = el('button', { type: 'button', class: 'btn small', text: 'Change' });
+      save.hidden = true;
+      var note = el('div', { class: 'route-note', role: 'status' });
+      sel.addEventListener('change', function () { save.hidden = sel.value === current; note.textContent = ''; });
+      save.addEventListener('click', function () {
+        save.disabled = true;
+        api('/api/sources/' + encodeURIComponent(src.name) + '/jump', { method: 'PUT', headers: JSON_HEADERS,
+          body: JSON.stringify({ jump: sel.value || null }) }).then(function (r) {
+          note.className = 'route-note ok';
+          note.textContent = r.note + ' Reload it to check.';
+          current = sel.value;
+          save.hidden = true;
+          refreshSourcesOnly();
+          loadJumps();
+        }, function (err) { note.className = 'route-note err'; note.textContent = err.message; })
+          .then(function () { save.disabled = false; });
+      });
+      return el('div', { class: 'stat route-stat jump-stat' }, [el('div', { class: 'k', text: 'Reached' }),
+        el('div', { class: 'v' }, [sel, save]), note]);
+    }
+
     function renderDetail(src, preview) {
       $('detail').hidden = false;
       $('detail-name').textContent = src.name;
@@ -2903,6 +3006,7 @@
         stat('Runs', fmtInt(src.runs.length));
       }
       stats.appendChild(routeStat(src));
+      if (src.type === 'dbtable') stats.appendChild(jumpStat(src));
 
       loadSettings(src);
       renderNaming(src, src.tables && src.tables.length > 1 ? (state.pickedTable[src.name] || src.table) : src.table);
@@ -4974,6 +5078,156 @@
       }, function (err) { clear($('de-msg')).appendChild(banner('err', err.message)); });
     });
 
+    // -- jump boxes: SSH hosts database sources can be reached through (API: /api/jumps) -----
+    var jumpState = { list: [], editing: null, tests: {} };
+
+    function loadJumps() {
+      return api('/api/jumps').then(function (list) {
+        jumpState.list = list;
+        renderJumps();
+        renderDbJumpChoice();
+      }, function (err) { clear($('jump-list')).appendChild(el('div', { class: 'empty', text: err.message })); });
+    }
+
+    // Load data → Connection string → Reach it: directly, or through one of the jump boxes
+    function renderDbJumpChoice() {
+      var sel = $('db-jump'), was = sel.value;
+      clear(sel).appendChild(el('option', { value: '', text: 'Directly' }));
+      jumpState.list.forEach(function (j) {
+        sel.appendChild(el('option', { value: j.name, text: 'Through ' + j.name + (j.trusted ? '' : ' (not tested yet)') }));
+      });
+      sel.value = jumpState.list.some(function (j) { return j.name === was; }) ? was : '';
+    }
+
+    function copyText(text, btn) {
+      var done = function () { var t = btn.textContent; btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = t; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () { window.prompt('Copy this line:', text); });
+      else window.prompt('Copy this line:', text);
+    }
+
+    function renderJumps() {
+      $('jump-add').disabled = !state.connected;
+      var wrap = clear($('jump-list'));
+      if (!jumpState.list.length) {
+        wrap.appendChild(el('div', { class: 'empty', text: state.connected ? 'No jump boxes yet. Add one to reach databases on another network.' : 'Connect to see your jump boxes.' }));
+        return;
+      }
+      var head = el('tr', null, ['Jump box', 'Key for authorized_keys', 'Host key', 'Sources through it', ''].map(function (h) { return el('th', { text: h, scope: 'col' }); }));
+      var body = jumpState.list.map(function (j) {
+        var test = jumpState.tests[j.name];
+        var copy = el('button', { type: 'button', class: 'btn small', text: 'Copy', title: 'Copy the line for ' + j.username + '\u2019s authorized_keys on ' + j.host });
+        copy.addEventListener('click', function () { copyText(j.authorized_keys_line, copy); });
+        var testBtn = el('button', { type: 'button', class: 'btn small', text: 'Test' });
+        testBtn.addEventListener('click', function () { testJump(j.name, testBtn); });
+        var edit = el('button', { type: 'button', class: 'btn small', text: 'Edit' });
+        edit.addEventListener('click', function () { openJumpEditor(j); });
+        var rekey = el('button', { type: 'button', class: 'btn small', text: 'New key', title: 'Make a new key pair (the old one stops working)' });
+        rekey.addEventListener('click', function () { newJumpKey(j); });
+        var result = null;
+        if (test && test.step === 'host_key') result = hostKeyCheck(j, test);
+        else if (test) result = el('div', { class: test.ok ? 'test-ok' : 'test-bad', text: (test.ok ? '\u2714 ' : '\u2716 ') + test.message, title: test.server || '' });
+        return el('tr', null, [
+          el('td', null, [el('strong', { class: 'mono', text: j.name }),
+            el('div', { class: 'muted mono', style: 'font-size:12px', text: j.username + '@' + j.host + (j.port !== 22 ? ':' + j.port : '') })]),
+          el('td', null, [el('div', { class: 'jump-key' }, [el('code', { text: j.authorized_keys_line }), copy])]),
+          el('td', null, [j.trusted ? el('div', null, [el('div', { class: 'test-ok', text: '\u2714 Trusted' }),
+              el('div', { class: 'muted mono', style: 'font-size:11.5px; word-break:break-all', text: j.host_key_fingerprint })])
+            : el('span', { class: 'muted', text: 'Not checked yet: press Test' })]),
+          el('td', null, [j.used_by.length ? el('div', { class: 'srcs' }, j.used_by.map(function (n) { return el('span', { class: 'tag', text: n }); }))
+            : el('span', { class: 'muted', text: 'None yet' })]),
+          el('td', null, [el('div', { class: 'actions jump-actions' }, [testBtn, edit, rekey]), result])
+        ]);
+      });
+      wrap.appendChild(el('table', { class: 'dest-table' }, [el('thead', null, [head]), el('tbody', null, body)]));
+    }
+
+    // The first test (or a changed jump box): its host key, to check on the jump box itself before trusting it.
+    function hostKeyCheck(j, test) {
+      var trust = el('button', { type: 'button', class: 'btn small primary', text: 'Trust this key' });
+      trust.addEventListener('click', function () {
+        trust.disabled = true;
+        api('/api/jumps/' + encodeURIComponent(j.name) + '/trust', { method: 'POST', headers: JSON_HEADERS,
+          body: JSON.stringify({ fingerprint: test.fingerprint }) }).then(function () {
+          delete jumpState.tests[j.name];
+          return loadJumps().then(function () {
+            var row = jumpState.list.filter(function (x) { return x.name === j.name; })[0];
+            if (row) testJump(j.name, null);  // and now sign in with eyetable's key
+          });
+        }, function (err) { trust.disabled = false; jumpState.tests[j.name] = { ok: false, message: err.message }; renderJumps(); });
+      });
+      return el('div', { class: 'jump-check' + (test.changed ? ' changed' : '') }, [
+        el('div', { text: test.changed
+          ? 'Warning: ' + j.host + ' presented a different host key than the one trusted. If the jump box was reinstalled, check the new fingerprint below on it; otherwise don\u2019t trust it, something may be posing as it.'
+          : 'First connection to ' + j.host + '. On the jump box, check its host key shows this fingerprint (ssh-keygen -lf on its ssh_host_' + String(test.key_type || 'ed25519').replace(/^ssh-/, '') + '_key.pub), then trust it:' }),
+        el('code', { text: test.key_type + ' ' + test.fingerprint }),
+        el('div', null, [trust])]);
+    }
+
+    function testJump(name, btn) {
+      if (btn) { btn.disabled = true; btn.textContent = 'Testing\u2026'; }
+      return api('/api/jumps/' + encodeURIComponent(name) + '/test', { method: 'POST', headers: JSON_HEADERS, body: '{}' })
+        .then(function (r) { jumpState.tests[name] = r; }, function (err) { jumpState.tests[name] = { ok: false, message: err.message }; })
+        .then(renderJumps);
+    }
+
+    function newJumpKey(j) {
+      if (!confirm('Make a new key for ' + j.name + '? The current one stops working for eyetable at once: put the new key line in ' +
+                   j.username + '\u2019s authorized_keys on ' + j.host + ' (and take the old line out).')) return;
+      api('/api/jumps/' + encodeURIComponent(j.name) + '/new-key', { method: 'POST' }).then(function () {
+        delete jumpState.tests[j.name];
+        clear($('jump-msg')).appendChild(banner('ok', 'New key for ' + j.name + '. Copy its line into authorized_keys on ' + j.host + ', then Test.'));
+        return loadJumps();
+      }, function (err) { clear($('jump-msg')).appendChild(banner('err', err.message)); });
+    }
+
+    function openJumpEditor(j) {
+      unfold('jumps');
+      jumpState.editing = j ? j.name : null;
+      $('je-title').textContent = j ? 'Edit ' + j.name : 'Add a jump box';
+      $('je-name').value = j ? j.name : '';
+      $('je-name').disabled = !!j;
+      $('je-host').value = j ? j.host : '';
+      $('je-port').value = j ? j.port : 22;
+      $('je-user').value = j ? j.username : '';
+      $('je-remove').hidden = !j;
+      clear($('je-msg'));
+      $('jump-editor').hidden = false;
+      (j ? $('je-host') : $('je-name')).focus();
+    }
+
+    function closeJumpEditor() { jumpState.editing = null; $('jump-editor').hidden = true; }
+
+    $('jump-add').addEventListener('click', function () { openJumpEditor(null); });
+    $('je-cancel').addEventListener('click', closeJumpEditor);
+    $('jump-editor').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var editing = jumpState.editing, msg = clear($('je-msg'));
+      var b = { name: $('je-name').value.trim().toLowerCase(), host: $('je-host').value.trim(),
+                port: Number($('je-port').value) || 22, username: $('je-user').value.trim() };
+      if (!editing && !b.name) { msg.appendChild(banner('err', 'Give the jump box a name.')); return; }
+      if (!b.host || !b.username) { msg.appendChild(banner('err', 'Give its host and the SSH user eyetable signs in as.')); return; }
+      $('je-save').disabled = true;
+      api(editing ? '/api/jumps/' + encodeURIComponent(editing) : '/api/jumps', {
+        method: editing ? 'PUT' : 'POST', headers: JSON_HEADERS, body: JSON.stringify(b)
+      }).then(function (j) {
+        closeJumpEditor();
+        delete jumpState.tests[j.name];
+        clear($('jump-msg')).appendChild(banner('ok', editing ? 'Saved ' + j.name + '.' + (j.trusted ? '' : ' Test it to check its host key.')
+          : 'Added ' + j.name + '. Copy its key line into ' + j.username + '\u2019s authorized_keys on ' + j.host + ', then press Test.'));
+        return loadJumps();
+      }, function (err) { msg.appendChild(banner('err', err.message)); })
+        .then(function () { $('je-save').disabled = false; });
+    });
+    $('je-remove').addEventListener('click', function () {
+      var name = jumpState.editing;
+      if (!name || !confirm('Remove the jump box ' + name + '? Its key is forgotten; take its line out of authorized_keys on the jump box too.')) return;
+      api('/api/jumps/' + encodeURIComponent(name), { method: 'DELETE' }).then(function () {
+        closeJumpEditor();
+        clear($('jump-msg')).appendChild(banner('ok', 'Removed ' + name + '.'));
+        return loadJumps();
+      }, function (err) { clear($('je-msg')).appendChild(banner('err', err.message)); });
+    });
+
     // -- groups ---------------------------------------------------------------
     var DAY_SHORT = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     var BROWSER_TZ = (function () { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (e) { return 'UTC'; } })();
@@ -6276,10 +6530,12 @@
       $('db-pick').hidden = true;
       $('db-connect').textContent = 'Connecting…';
       renderDbControls();
-      api('/api/db/inspect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ connection: text }) })
+      var jump = $('db-jump').value || null;
+      api('/api/db/inspect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ connection: text, jump: jump }) })
         .then(function (listing) {
           dbState.listing = listing;
           dbState.conn = text;
+          dbState.jump = jump;
           $('db-filter').value = '';
           $('db-kind').value = '';
           renderDbListing();
@@ -6369,7 +6625,7 @@
       renderDbControls();
       var out = clear($('db-result'));
       api('/api/db/load', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ connection: dbState.conn, items: items, mode: mode }) })
+        body: JSON.stringify({ connection: dbState.conn, jump: dbState.jump || null, items: items, mode: mode }) })
         .then(function (r) { return pollJob(r.job_id, function (job) {
           $('db-load').textContent = 'Loading… (' + Math.round((Date.now() - Date.parse(job.started_at)) / 1000) + ' s)';
         }); })
@@ -6393,11 +6649,12 @@
 
     // After a load, refresh "loaded as" marks without clearing the result message.
     function connectDbQuiet() {
-      return api('/api/db/inspect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ connection: dbState.conn }) })
+      return api('/api/db/inspect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ connection: dbState.conn, jump: dbState.jump || null }) })
         .then(function (listing) { dbState.listing = listing; renderDbListing(); }, function () {});
     }
 
     $('db-conn').addEventListener('input', function () { dbState.listing = null; $('db-pick').hidden = true; renderDbControls(); });
+    $('db-jump').addEventListener('change', function () { dbState.listing = null; $('db-pick').hidden = true; clear($('db-result')); renderDbControls(); });
     $('db-conn').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); connectDb(); } });
     $('db-connect').addEventListener('click', connectDb);
     $('db-load').addEventListener('click', loadDb);

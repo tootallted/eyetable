@@ -982,6 +982,71 @@ opens a choice under it:
 API: `PUT /api/sources/<name>/tags`, `GET /api/tags`,
 `POST /api/tags/<tag>/run` (`{"incremental": true}` for an incremental run).
 
+### Jump boxes: databases on another network
+
+A jump box is an SSH host that can reach databases the eyetable PC can't, such
+as one logged in to a VPN (`jumpbox.py`):
+
+```
+eyetable PC --SSH--> jump box --(its VPN)--> the database
+```
+
+A database source set to go through a jump box is loaded through an SSH
+tunnel. Its connection string stays as written (`Server=db-host,1433`,
+`postgresql://…@db-host/db`), so the server name is the one the jump box sees.
+The eyetable PC itself stays off the VPN.
+
+**Setting one up** (the **Jump boxes** card):
+
+1. **On the jump box:**
+   * Keep its VPN connected while loads run.
+   * Run an SSH server, with a user for eyetable. On Windows: Settings →
+     Optional features → OpenSSH Server, then start the `sshd` service.
+2. **Reaching it:** the eyetable PC must reach it on port 22. Tailscale on both
+   machines is easiest, with no port opened to the internet: use the jump
+   box's 100.x address or MagicDNS name as its host.
+3. **Add jump box:** give its name, host, SSH port and user. eyetable makes it
+   an Ed25519 key pair. The private key never leaves eyetable and is kept
+   encrypted; no SSH password is ever stored.
+4. **Copy** its key line into that user's `~/.ssh/authorized_keys`. On Windows,
+   that's `C:\Users\<user>\.ssh\authorized_keys`, or
+   `C:\ProgramData\ssh\administrators_authorized_keys` for an administrator.
+   The line starts with `restrict,port-forwarding`, so the key can only make
+   tunnels: no shell, no files.
+5. **Test.** The first time, it shows the jump box's host key fingerprint.
+   Check it on the jump box (`ssh-keygen -lf` on its
+   `ssh_host_ed25519_key.pub`), then press **Trust this key**. From then on,
+   eyetable refuses any other host key, so nothing can pose as the jump box. A
+   changed key is shown as a warning, to check again.
+6. **Use it:**
+   * For a new database, pick it under Load data → Connection string →
+     **Reach it**.
+   * For an existing source, use **Reached** in the source's details.
+
+**How the tunnel works:**
+
+* eyetable listens on `127.0.0.1` only. It opens the SSH connection when a
+  load, connection check or sample needs it, keeps it alive, and opens it again
+  after a drop.
+* Before the database driver connects, eyetable checks the jump box can reach
+  the database. A wrong name or port, or a VPN that's down, then reads as
+  "the jump box couldn't reach db-host:1433", not as a driver timeout.
+* Certificates are still checked against the database's own name. On SQL
+  Server (ODBC Driver 18) eyetable adds `HostNameInCertificate`; on Postgres it
+  connects to `hostaddr` and keeps the host name.
+* A SQL Server named instance needs its port (`Server=host,1433`), because the
+  instance lookup can't go through the tunnel.
+* **New key** replaces the key pair, for example after someone leaves. Put
+  the new line in `authorized_keys` and take the old one out.
+* A jump box can't be removed while sources use it.
+
+API: `GET/POST /api/jumps`, `PUT/DELETE /api/jumps/<name>`,
+`POST /api/jumps/<name>/test` (with `{"host", "port"}` it also checks the jump
+box reaches them), `POST /api/jumps/<name>/trust` (`{"fingerprint"}`),
+`POST /api/jumps/<name>/new-key`, `PUT /api/sources/<name>/jump`
+(`{"jump": name}` or `{"jump": null}`), and `"jump"` on `/api/db/inspect` and
+`/api/db/load`.
+
 ### Destinations
 
 A **destination** is a database a source's data can be loaded into. Every

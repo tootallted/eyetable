@@ -36,7 +36,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import dbconnect, entra, filesets, hooks, keys, targets
+from eyetable import dbconnect, entra, filesets, hooks, jumpbox, keys, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -79,6 +79,7 @@ class ScheduleIn(BaseModel):
 
 class DbIn(BaseModel):
     connection: str = Field(min_length=1, max_length=4000)
+    jump: str | None = Field(default=None, max_length=40)  # reach the database through this jump box (jumpbox.py)
 
 
 class DbItem(BaseModel):
@@ -306,6 +307,26 @@ class CustomerIn(BaseModel):
 
 class RouteIn(BaseModel):
     destination: str = Field(max_length=40)
+
+
+class JumpIn(BaseModel):
+    name: str = Field(default="", max_length=40)
+    host: str = Field(max_length=255)
+    port: int = 22
+    username: str = Field(max_length=128)
+
+
+class JumpTestIn(BaseModel):
+    host: str | None = Field(default=None, max_length=255)  # also check the jump box can reach this
+    port: int | None = None
+
+
+class JumpTrustIn(BaseModel):
+    fingerprint: str = Field(max_length=100)
+
+
+class SourceJumpIn(BaseModel):
+    jump: str | None = Field(default=None, max_length=40)  # None: connect directly
 
 
 class DestinationTestIn(BaseModel):
@@ -634,6 +655,7 @@ def create_app(
             "last_loaded_at": store.last_loaded(src.name),
             "datasets": len(datasets),
             "destination": (src.config or {}).get("destination") or "eyetable",  # where its data loads (destinations.py)
+            "jump": (src.config or {}).get("jump"),  # the jump box it's reached through, if any (jumpbox.py)
         }
         if src.type == "dbtable":
             tables = db_source_tables(src, datasets)
@@ -979,6 +1001,8 @@ def create_app(
     from eyetable.destinations import Destinations, DestinationError
 
     dests = Destinations(store, engine.secret_key)
+    jumps = jumpbox.JumpHosts(store, engine.secret_key)
+    jumpbox.use(jumps)  # database connections (dbconnect.make_engine) ask it for tunnels
 
     def dest_call(fn: Callable[[], Any]) -> Any:
         try:
@@ -1005,6 +1029,76 @@ def create_app(
     @app.put("/api/destinations/{dest_id}", dependencies=auth)
     def update_destination(dest_id: str, body: DestinationIn) -> dict[str, Any]:
         return dest_call(lambda: dests.update(dest_id, body.name, body.connection, body.schema_))
+
+    # -- jump boxes: SSH hosts database sources can be reached through (see jumpbox.py) --------
+
+    def jumps_used(name: str) -> list[str]:
+        return sorted([s.name for s in store.list_sources() if (s.config or {}).get("jump") == name]
+                      + [f"destination {d.id}" for d in store.list_destinations() if (d.config or {}).get("jump") == name])
+
+    def jump_call(fn: Callable[[], Any]) -> Any:
+        try:
+            return jsonable_encoder(fn())
+        except jumpbox.JumpError as exc:
+            raise HTTPException(exc.status if exc.status != 401 else 400, str(exc)) from None
+
+    def jump_view(name: str) -> dict[str, Any]:
+        return jumps.describe(store.get_jump_host(name), jumps_used(name))
+
+    @app.get("/api/jumps", dependencies=auth)
+    def list_jumps() -> list[dict[str, Any]]:
+        """The jump boxes, each with its public key (for authorized_keys) and what goes through it."""
+        return jump_call(lambda: [jumps.describe(r, jumps_used(r.name)) for r in store.list_jump_hosts()])
+
+    @app.post("/api/jumps", dependencies=auth)
+    def add_jump(body: JumpIn) -> dict[str, Any]:
+        """A new jump box, with a key pair of its own; put its public key in authorized_keys, then test it."""
+        def go():
+            jumps.add(body.name, body.host, body.port, body.username)
+            return jump_view(body.name.strip().lower())
+        return jump_call(go)
+
+    @app.put("/api/jumps/{name}", dependencies=auth)
+    def change_jump(name: str, body: JumpIn) -> dict[str, Any]:
+        """Change its host, port or user (another host or port means checking its host key again)."""
+        return jump_call(lambda: (jumps.change(name, body.host, body.port, body.username), jump_view(name))[1])
+
+    @app.post("/api/jumps/{name}/test", dependencies=auth)
+    def test_jump(name: str, body: JumpTestIn | None = None) -> dict[str, Any]:
+        """Connect and sign in; the first time, it answers with the host key fingerprint to check."""
+        body = body or JumpTestIn()
+        return jump_call(lambda: jumps.test(name, body.host, body.port))
+
+    @app.post("/api/jumps/{name}/trust", dependencies=auth)
+    def trust_jump(name: str, body: JumpTrustIn) -> dict[str, Any]:
+        """Trust the jump box's host key, once its fingerprint has been checked on the jump box itself."""
+        return jump_call(lambda: (jumps.trust(name, body.fingerprint), jump_view(name))[1])
+
+    @app.post("/api/jumps/{name}/new-key", dependencies=auth)
+    def rekey_jump(name: str) -> dict[str, Any]:
+        """A new key pair: the old public key stops working once it's taken out of authorized_keys."""
+        return jump_call(lambda: (jumps.rekey(name), jump_view(name))[1])
+
+    @app.delete("/api/jumps/{name}", dependencies=auth)
+    def remove_jump(name: str) -> dict[str, Any]:
+        return jump_call(lambda: (jumps.remove(name, jumps_used(name)), {"removed": name})[1])
+
+    @app.put("/api/sources/{name}/jump", dependencies=auth)
+    def source_jump(name: str, body: SourceJumpIn) -> dict[str, Any]:
+        """Reach a database source through a jump box from its next connection on, or directly again."""
+        src = get_source(name)
+        if src.type != "dbtable":
+            raise HTTPException(400, "only database sources can go through a jump box")
+        jump = (body.jump or "").strip() or None
+        if jump:
+            jump_call(lambda: jumps.jump(jump))
+        config = {k: v for k, v in src.config.items() if k != "jump"}
+        if jump:
+            config["jump"] = jump
+        store.save_source(name, src.type, config)
+        return jsonable_encoder({"source": source_summary(store.get_source(name)),
+                                 "note": f"{name} now connects through the jump box {jump}." if jump
+                                 else f"{name} now connects to its database directly."})
 
     @app.put("/api/sources/{name}/destination", dependencies=auth)
     def route_source(name: str, body: RouteIn) -> dict[str, Any]:
@@ -1104,6 +1198,8 @@ def create_app(
         """A refusal for the page: a needed Microsoft sign-in says for whom, so the page can offer it."""
         if isinstance(exc, entra.EntraSignInNeeded):
             return HTTPException(409, {"message": str(exc), "entra": exc.request})
+        if isinstance(exc, jumpbox.JumpError):
+            return HTTPException(exc.status if exc.status != 401 else 400, str(exc))
         return HTTPException(400, str(exc).strip("'\""))
 
     @app.post("/api/entra/sign-in", dependencies=auth)
@@ -1538,6 +1634,9 @@ def create_app(
         """Connect and list every table and view. Saves nothing; the password is never sent back."""
         try:
             prepared = dbconnect.prepare(body.connection, engine.secret_key)
+            if body.jump:
+                jumps.jump(body.jump)  # it exists
+                prepared.config["jump"] = body.jump
             db_engine, warnings = dbconnect.make_engine(prepared.config, prepared.password)
             try:
                 objects = dbconnect.list_objects(db_engine)
@@ -1566,15 +1665,17 @@ def create_app(
             raise HTTPException(400, "mode must be replace or append")
         try:
             dbconnect.prepare(body.connection, engine.secret_key)  # fail fast on an unusable string
+            if body.jump:
+                jumps.jump(body.jump)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise problem(exc) from None
         names = [i.source for i in body.items]
         if len(set(names)) != len(names):
             raise HTTPException(400, "two of the chosen tables have the same source name")
         items = [{"schema": i.schema_, "name": i.name, "kind": i.kind, "source": i.source} for i in body.items]
 
         def work() -> dict[str, Any]:
-            results = engine.load_db_objects(body.connection, items, body.mode)
+            results = engine.load_db_objects(body.connection, items, body.mode, jump=body.jump)
             return {"items": results, "loaded": sum(1 for r in results if r["status"] == "succeeded"),
                     "rows": sum(r["rows"] for r in results)}
 

@@ -516,6 +516,7 @@ class Engine:
         connection: str,
         items: list[dict[str, str]],
         mode: str = "replace",
+        jump: str | None = None,
     ) -> list[dict[str, Any]]:
         """Make one source per chosen table/view of a database and load each.
 
@@ -543,6 +544,8 @@ class Engine:
                 entry["error"] = f"{name} is already a {existing.type} source; pick another name"
                 continue
             config = dbconnect.source_config(prepared, item["schema"], item["name"], item.get("kind", "table"))
+            if jump:  # reached through a jump box (jumpbox.py)
+                config["jump"] = jump
             try:
                 self.store.save_source(name, "dbtable", config)
                 self.discover(name)

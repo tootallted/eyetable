@@ -373,6 +373,22 @@ class CoreStore:
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
+        # Jump boxes (jumpbox.py): SSH hosts a database source can be reached through, e.g. one on a
+        # VPN. eyetable makes each its own key pair; the private key is kept encrypted. host_key is
+        # the jump box's own key, trusted once someone has checked its fingerprint.
+        self.jump_hosts = sa.Table(
+            "jump_hosts",
+            self.metadata,
+            sa.Column("name", sa.String(40), primary_key=True),
+            sa.Column("host", sa.String(255), nullable=False),
+            sa.Column("port", sa.Integer, nullable=False),
+            sa.Column("username", sa.String(128), nullable=False),
+            sa.Column("private_key", sa.Text, nullable=False),
+            sa.Column("public_key", sa.Text, nullable=False),
+            sa.Column("host_key", sa.Text),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
         # One row at most: the Microsoft Entra sign-ins database connections use
         # (MSAL's token cache, encrypted; see entra.py).
         self.entra_cache = sa.Table(
@@ -913,6 +929,31 @@ class CoreStore:
         self._dest_stores.pop(dest_id, None)
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.destinations).where(self.destinations.c.id == dest_id))
+
+    # -- jump boxes (jumpbox.py) ----------------------------------------------
+
+    def list_jump_hosts(self) -> list[Any]:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.jump_hosts).order_by(self.jump_hosts.c.name)).all()
+
+    def get_jump_host(self, name: str) -> Any:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.jump_hosts).where(self.jump_hosts.c.name == name)).first()
+
+    def save_jump_host(self, name: str, **values: Any) -> None:
+        """Add a jump box (all of host, port, username, private_key, public_key), or change some of
+        its values."""
+        now = _now()
+        with self.db.begin() as conn:
+            exists = conn.execute(sa.select(self.jump_hosts.c.name).where(self.jump_hosts.c.name == name)).first()
+            if exists:
+                conn.execute(sa.update(self.jump_hosts).where(self.jump_hosts.c.name == name).values(**values, updated_at=now))
+            else:
+                conn.execute(sa.insert(self.jump_hosts).values(name=name, **values, created_at=now, updated_at=now))
+
+    def delete_jump_host(self, name: str) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.jump_hosts).where(self.jump_hosts.c.name == name))
 
     # -- Google connection ---------------------------------------------------
 
