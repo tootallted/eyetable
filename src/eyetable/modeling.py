@@ -306,6 +306,34 @@ def query_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measur
     return outer.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))
 
 
+PAGE_SIZE = 50
+
+
+def page_sql(model: dict[str, Any], dialect: str, page: int, size: int = PAGE_SIZE, all_columns: bool = False) -> tuple[str, list[str]]:
+    """(SQL for one page of the model's joined rows, its columns): in a fixed order (each table's row
+    identity, in turn), so pages don't shuffle; one row more than a page, to tell whether another follows.
+    ET_ columns only with all_columns."""
+    cols = [f["name"] for f in model["fields"] if not f["hidden"] and (all_columns or not f["system"])]
+    if not cols:
+        raise ModelError("the model has no columns to list")
+    order = list(dict.fromkeys(k for t in model["tables"] for k in t["key_fields"]))
+    flat = sqlglot.parse_one(model["flat_sql"], read="postgres")
+    # rows numbered in that order, then a slice of the numbers: the same SQL on every database (and no
+    # OFFSET ... FETCH, which SQL Server's read-only check would take for a cursor's FETCH)
+    n = exp.column("__row", quoted=True)
+    window = exp.Window(this=exp.RowNumber(),
+                        order=exp.Order(expressions=[exp.Ordered(this=exp.column(k, quoted=True)) for k in order]))
+    numbered = (exp.select(*[exp.column(c, quoted=True) for c in cols], exp.alias_(window, exp.to_identifier("__row", quoted=True)))
+                .from_(exp.alias_(exp.Subquery(this=flat), "m", table=True)))
+    first = (max(1, page) - 1) * size
+    q = (exp.select(*[exp.column(c, quoted=True) for c in cols])
+         .from_(exp.alias_(exp.Subquery(this=numbered), "p", table=True))
+         .where(exp.and_(exp.GT(this=n, expression=exp.Literal.number(first)),
+                         exp.LTE(this=n, expression=exp.Literal.number(first + size + 1))))
+         .order_by(n))
+    return q.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect)), cols
+
+
 def rows_sql(model: dict[str, Any], dialect: str) -> str:
     """The model's joined rows, every column (what a view of it would show)."""
     return sqlglot.parse_one(model["flat_sql"], read="postgres").sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))

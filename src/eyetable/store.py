@@ -398,6 +398,8 @@ class CoreStore:
             sa.Column("destination", sa.String(40), nullable=False),
             sa.Column("sql", sa.Text, nullable=False),
             sa.Column("description", sa.Text),
+            sa.Column("api_enabled", sa.Boolean),  # its rows at GET /api/models/<name>/rows?key=...
+            sa.Column("api_key", sa.Text),  # that key, encrypted
             sa.Column("created_by", sa.String(254)),
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
@@ -486,7 +488,7 @@ class CoreStore:
     def _add_new_columns(self) -> None:
         """Columns added after a table was first made (create_all leaves existing tables as they are)."""
         inspector = sa.inspect(self.db)
-        for table in (self.groups, self.group_runs, self.users):
+        for table in (self.groups, self.group_runs, self.users, self.models):
             have = {c["name"] for c in inspector.get_columns(table.name, schema=self.meta_schema)}
             missing = [c for c in table.columns if c.name not in have]
             if missing:
@@ -956,12 +958,17 @@ class CoreStore:
     def save_model(self, name: str, destination: str, sql: str, created_by: str | None = None) -> None:
         now = _now()
         with self.db.begin() as conn:
-            old = conn.execute(sa.select(self.models.c.created_at, self.models.c.created_by)
-                               .where(self.models.c.name == name)).first()
+            old = conn.execute(sa.select(self.models).where(self.models.c.name == name)).first()
             conn.execute(sa.delete(self.models).where(self.models.c.name == name))
-            conn.execute(sa.insert(self.models).values(
+            conn.execute(sa.insert(self.models).values(  # its API (switch and key) stays as it was
                 name=name, destination=destination, sql=sql, created_by=old.created_by if old else created_by,
+                api_enabled=old.api_enabled if old else False, api_key=old.api_key if old else None,
                 created_at=old.created_at if old else now, updated_at=now))
+
+    def set_model_api(self, name: str, enabled: bool, key_encrypted: str | None) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.models).where(self.models.c.name == name)
+                         .values(api_enabled=enabled, api_key=key_encrypted, updated_at=_now()))
 
     def delete_model(self, name: str) -> None:
         with self.db.begin() as conn:

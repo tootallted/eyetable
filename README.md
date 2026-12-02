@@ -1383,6 +1383,33 @@ what you grouped by:
   readers in light and dark mode. Every line also has its name, in the legend
   or at its end.
 
+**A model's rows as an API.** **Publish as API** in a model's window gives
+the model a URL that returns its joined rows as JSON:
+
+```
+GET https://<the API's address>/api/models/invoices/rows?key=<its key>
+```
+
+* **Copying it:** the window shows the whole URL, with **Copy** and **Open**,
+  so it can be pasted into a browser or a tool to test.
+* **50 rows a page,** in a fixed order (each table's row identity), so pages
+  don't shuffle.
+* **The answer:** `{"model", "page", "page_size": 50, "columns", "row_count",
+  "from_row", "to_row", "next", "previous", "rows": [{column: value, …}]}`.
+  `next` is the full URL of the next page (`…&page=2`) while there is more,
+  and `null` on the last page.
+* **Columns:** the model's own; `&all_columns=true` adds the `ET_` columns.
+* **The key** is made when the API is published and kept encrypted. Anyone
+  with the URL can read the model's rows, so pass it on with care.
+  * **New key** replaces it and **Turn off** ends it; either way the old URL
+    stops working at once.
+  * A wrong key counts toward the address's sign-in lockout.
+  * Readers see that a model has an API, but not its key.
+  * A sign-in or the API token (`Authorization: Bearer …`) also works
+    without the key.
+* **The URL changes** when the API's public address does, after a restart on
+  a quick tunnel.
+
 **For a visualization engine:** `POST /api/models/<name>/query` takes:
 
 ```json

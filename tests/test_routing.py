@@ -219,3 +219,7 @@ def test_a_model_on_sql_server(mssql, store):
     q = c.post("/api/models/invoices/query", headers=AUTH, json={
         "dimensions": ["invoiceheader_invnumber"], "measures": [{"field": "invoiceheader_totalamount", "agg": "sum"}]}).json()
     assert "[invoiceheader_invnumber]" in q["sql"] and [[float(v) for v in row] for row in q["rows"]] == [[1, 10000], [2, 5000], [3, 1000]], q
+    key = c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True}).json()["key"]
+    page = c.get(f"/api/models/invoices/rows?key={key}").json()  # OFFSET ... FETCH on SQL Server
+    assert "row_count" in page, page
+    assert page["row_count"] == 6 and page["next"] is None, page

@@ -610,6 +610,12 @@
   .mx-fields select { padding: 1px 4px; font-size: 12px; width: auto; }
   .mx-fields tr.on td { background: var(--accent-soft); }
   .mx-sql summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+  .mx-api { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 12.5px; padding: 8px 10px;
+            border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+  .mx-api .lbl { font-weight: 600; }
+  .mx-api input { flex: 1 1 360px; min-width: 0; font: 12px var(--mono); padding: 4px 6px; }
+  .mx-api .hint { flex-basis: 100%; color: var(--muted); }
+  body.role-reader .mx-api button.change { display: none !important; }
   /* charts of a model's results: categorical slots in fixed order, hairline chrome */
   .viz { --viz-grid: #e7e9ed; --viz-axis: #c2c7cf;
          --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
@@ -4133,6 +4139,7 @@
         el('div', { class: 'mx-tables', text: m.tables.map(function (t) {
           return t.label + (t.alias !== t.label ? ' (' + t.alias + ')' : '') + ': each row counted once by ' + (t.key_kind === 'all columns' ? 'all its columns' : t.row_key.join(', '));
         }).join(' \u00b7 ') }),
+        modelApi(m),
         modelFields(m, picks),
         out
       ]));
@@ -4156,6 +4163,48 @@
           return loadModels();
         }, function (err) { out.appendChild(banner('err', err.message)); });
       });
+    }
+
+    // The model's rows as JSON at a URL of their own: GET /api/models/<name>/rows?key=..., 50 a page.
+    function modelApi(m) {
+      var a = m.api || { enabled: false, path: '/api/models/' + m.name + '/rows', page_size: 50 };
+      var box = el('div', { class: 'mx-api' }, [el('span', { class: 'lbl', text: 'API' })]);
+      var change = function (body, btn) {
+        btn.disabled = true;
+        api('/api/models/' + encodeURIComponent(m.name) + '/api', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) })
+          .then(function (r) { m.api = r; box.replaceWith(modelApi(m)); }, function (err) { btn.disabled = false; box.appendChild(el('span', { class: 'err', text: err.message })); });
+      };
+      if (!a.enabled) {
+        var on = el('button', { type: 'button', class: 'btn small change', text: 'Publish as API' });
+        on.addEventListener('click', function () { change({ enabled: true }, on); });
+        box.appendChild(el('span', { class: 'muted', text: 'Off. Publish it to get a URL that returns the model\u2019s rows as JSON, ' + a.page_size + ' a page.' }));
+        box.appendChild(on);
+        return box;
+      }
+      if (!a.key) {  // a reader: the API is on, but its key is for operators to hand out
+        box.appendChild(el('span', { class: 'muted', text: 'On. Ask an operator or admin for its URL.' }));
+        return box;
+      }
+      var url = apiRoot() + a.path + '?key=' + encodeURIComponent(a.key);
+      var field = el('input', { type: 'text', readonly: '', value: url, 'aria-label': 'The model\u2019s API URL', spellcheck: 'false' });
+      field.addEventListener('focus', function () { field.select(); });
+      var copy = el('button', { type: 'button', class: 'btn small', text: 'Copy' });
+      copy.addEventListener('click', function () { copyText(url, copy); });
+      var open = el('a', { class: 'btn small', href: url, target: '_blank', rel: 'noreferrer noopener', text: 'Open' });
+      var rekey = el('button', { type: 'button', class: 'btn small change', text: 'New key', title: 'Make a new key: the URL above stops working' });
+      rekey.addEventListener('click', function () {
+        if (confirm('Make a new key for the ' + m.name + ' API? The current URL stops working at once.')) change({ enabled: true, new_key: true }, rekey);
+      });
+      var off = el('button', { type: 'button', class: 'btn small change', text: 'Turn off' });
+      off.addEventListener('click', function () {
+        if (confirm('Turn off the ' + m.name + ' API? Its URL stops working at once.')) change({ enabled: false }, off);
+      });
+      box.appendChild(field);
+      [copy, open, rekey, off].forEach(function (b) { box.appendChild(b); });
+      box.appendChild(el('span', { class: 'hint', text: 'GET returns JSON: rows (each an object of column: value), ' + a.page_size +
+        ' a page, and next, the URL of the next page (&page=2, &page=3, \u2026) while there is more. Anyone with this URL can read the model\u2019s rows; ' +
+        'it changes when the API\u2019s public address does (after a restart).' }));
+      return box;
     }
 
     function modelFields(m, picks) {
