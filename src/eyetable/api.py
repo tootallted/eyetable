@@ -336,6 +336,9 @@ class ModelOrderIn(BaseModel):
 class ModelApiIn(BaseModel):
     enabled: bool
     new_key: bool = False  # a new key: the old URL stops working
+    # what the API returns, as picked in the model window: grouped by these, with these aggregates
+    dimensions: list[str] | None = Field(default=None, max_length=50)
+    measures: list["ModelMeasureIn"] | None = Field(default=None, max_length=50)
 
 
 class ModelQueryIn(BaseModel):
@@ -1127,7 +1130,7 @@ def create_app(
     def model_api(row, role: str | None) -> dict[str, Any]:
         """The model's API: on or off, its path, and (for those who may change models) its key."""
         out: dict[str, Any] = {"enabled": bool(row.api_enabled), "path": f"/api/models/{row.name}/rows",
-                               "page_size": modeling.PAGE_SIZE}
+                               "page_size": modeling.PAGE_SIZE, "query": row.api_query}
         if row.api_enabled and row.api_key and role != "reader":
             out["key"] = decrypt_secrets({"k": row.api_key}, engine.secret_key)["k"]
         return out
@@ -1160,20 +1163,32 @@ def create_app(
 
     @app.post("/api/models/{name}/api", dependencies=auth)
     def model_api_switch(name: str, body: ModelApiIn, request: Request) -> dict[str, Any]:
-        """Publish the model's rows at GET /api/models/<name>/rows?key=..., or stop. Turning it on makes
-        a key if there is none; new_key replaces it (the old URL stops working)."""
+        """Publish what's picked in the model window (grouped by `dimensions`, with `measures`) at
+        GET /api/models/<name>/rows?key=..., or stop. Turning it on makes a key if there is none; new_key
+        replaces it (the old URL stops working); a new selection replaces the one it returns."""
         row = get_model_row(name)
-        key = row.api_key
-        if body.enabled and (body.new_key or not key):
-            key = encrypt_secret(secrets.token_urlsafe(24), engine.secret_key)
-        store.set_model_api(row.name, body.enabled, key if body.enabled else None)
+        key, query = row.api_key, row.api_query
+        if body.enabled:
+            if body.dimensions or body.measures:
+                query = {"dimensions": list(body.dimensions or []),
+                         "measures": [{"field": m.field, "agg": m.agg, **({"as": m.as_} if m.as_ else {})} for m in body.measures or []]}
+            if not query:
+                raise HTTPException(400, "pick what the API returns first: tick columns to group by, or pick aggregates")
+            def check() -> None:  # it must make sense for this model
+                model = compile_model(row.sql, row.destination)
+                modeling.query_sql(model, model["dialect"], query["dimensions"], query["measures"])
+            model_call(check)
+            if body.new_key or not key:
+                key = encrypt_secret(secrets.token_urlsafe(24), engine.secret_key)
+        store.set_model_api(row.name, body.enabled, key if body.enabled else None, query)
         return model_api(get_model_row(name), getattr(request.state, "role", None))
 
     @app.get("/api/models/{name}/rows")
-    def model_rows(name: str, request: Request, page: int = 1, key: str | None = None, all_columns: bool = False,
+    def model_rows(name: str, request: Request, page: int = 1, key: str | None = None,
                    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)] = None) -> dict[str, Any]:
-        """A published model's joined rows as JSON, 50 a page, with a link to the next page. Reached with
-        the model's key (?key=...) or a sign-in or the API token."""
+        """A published model's result, as picked in the model window (grouped columns and their
+        aggregates, each table's row counted once), as JSON: 50 rows a page, with a link to the next
+        page. Reached with the model's key (?key=...) or a sign-in or the API token."""
         row = store.get_model(name.strip().lower())
         if key is not None:
             stored = row.api_key if row is not None and row.api_enabled else None
@@ -1188,15 +1203,20 @@ def create_app(
         if page < 1 or page > 1_000_000:
             raise HTTPException(400, "page is a number from 1")
 
+        query = row.api_query
+        if not query:
+            raise HTTPException(409, "this model's API has nothing picked to return; publish it again from the model window")
+
         def go() -> dict[str, Any]:
             model = compile_model(row.sql, row.destination)
-            sql, cols = modeling.page_sql(model, model["dialect"], page, all_columns=all_columns)
+            sql = modeling.query_page_sql(model, model["dialect"], query["dimensions"], query["measures"], page)
             result = run_model_sql(sql, row.destination, modeling.PAGE_SIZE)
             rows = [dict(zip(result.columns, [_json_safe(v) for v in r])) for r in result.rows[:modeling.PAGE_SIZE]]
             first = (page - 1) * modeling.PAGE_SIZE
             more = result.truncated or len(result.rows) > modeling.PAGE_SIZE
             return {
-                "model": row.name, "page": page, "page_size": modeling.PAGE_SIZE, "columns": result.columns,
+                "model": row.name, "grouped_by": query["dimensions"], "aggregates": query["measures"],
+                "page": page, "page_size": modeling.PAGE_SIZE, "columns": result.columns,
                 "row_count": len(rows), "from_row": first + 1 if rows else None, "to_row": first + len(rows) if rows else None,
                 "next": str(request.url.include_query_params(page=page + 1)) if more else None,
                 "previous": str(request.url.include_query_params(page=page - 1)) if page > 1 else None,

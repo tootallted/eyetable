@@ -309,29 +309,27 @@ def query_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measur
 PAGE_SIZE = 50
 
 
-def page_sql(model: dict[str, Any], dialect: str, page: int, size: int = PAGE_SIZE, all_columns: bool = False) -> tuple[str, list[str]]:
-    """(SQL for one page of the model's joined rows, its columns): in a fixed order (each table's row
-    identity, in turn), so pages don't shuffle; one row more than a page, to tell whether another follows.
-    ET_ columns only with all_columns."""
-    cols = [f["name"] for f in model["fields"] if not f["hidden"] and (all_columns or not f["system"])]
-    if not cols:
-        raise ModelError("the model has no columns to list")
-    order = list(dict.fromkeys(k for t in model["tables"] for k in t["key_fields"]))
-    flat = sqlglot.parse_one(model["flat_sql"], read="postgres")
-    # rows numbered in that order, then a slice of the numbers: the same SQL on every database (and no
-    # OFFSET ... FETCH, which SQL Server's read-only check would take for a cursor's FETCH)
+def query_page_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measures: list[dict[str, str]],
+                   page: int, size: int = PAGE_SIZE) -> str:
+    """One page of a grouped, aggregated result (query_sql), in a fixed order (its columns, grouped ones
+    first), and one row more than a page, to tell whether another follows. The rows are numbered and a
+    slice of the numbers taken: the same SQL on every database (no OFFSET ... FETCH, which SQL Server's
+    read-only check would take for a cursor's FETCH)."""
+    tree = sqlglot.parse_one(query_sql(model, "postgres", dimensions, measures), read="postgres")
+    tree.set("order", None)
+    cols = list(tree.named_selects)
     n = exp.column("__row", quoted=True)
     window = exp.Window(this=exp.RowNumber(),
-                        order=exp.Order(expressions=[exp.Ordered(this=exp.column(k, quoted=True)) for k in order]))
+                        order=exp.Order(expressions=[exp.Ordered(this=exp.column(c, quoted=True)) for c in cols]))
     numbered = (exp.select(*[exp.column(c, quoted=True) for c in cols], exp.alias_(window, exp.to_identifier("__row", quoted=True)))
-                .from_(exp.alias_(exp.Subquery(this=flat), "m", table=True)))
+                .from_(exp.alias_(exp.Subquery(this=tree), "q", table=True)))
     first = (max(1, page) - 1) * size
     q = (exp.select(*[exp.column(c, quoted=True) for c in cols])
          .from_(exp.alias_(exp.Subquery(this=numbered), "p", table=True))
          .where(exp.and_(exp.GT(this=n, expression=exp.Literal.number(first)),
                          exp.LTE(this=n, expression=exp.Literal.number(first + size + 1))))
          .order_by(n))
-    return q.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect)), cols
+    return q.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))
 
 
 def rows_sql(model: dict[str, Any], dialect: str) -> str:

@@ -615,6 +615,8 @@
   .mx-api .lbl { font-weight: 600; }
   .mx-api input { flex: 1 1 360px; min-width: 0; font: 12px var(--mono); padding: 4px 6px; }
   .mx-api .hint { flex-basis: 100%; color: var(--muted); }
+  .mx-api .what { flex-basis: 100%; }
+  .mx-api .what code { font: 12px var(--mono); }
   body.role-reader .mx-api button.change { display: none !important; }
   /* charts of a model's results: categorical slots in fixed order, hairline chrome */
   .viz { --viz-grid: #e7e9ed; --viz-axis: #c2c7cf;
@@ -4165,10 +4167,14 @@
       });
     }
 
-    // The model's rows as JSON at a URL of their own: GET /api/models/<name>/rows?key=..., 50 a page.
+    // What's picked in the model window, as JSON at a URL of its own: GET /api/models/<name>/rows?key=...,
+    // 50 rows a page. The API returns the grouped, aggregated result, never the joined rows.
     function modelApi(m) {
       var a = m.api || { enabled: false, path: '/api/models/' + m.name + '/rows', page_size: 50 };
+      var picks = modelPicks[m.name] || (modelPicks[m.name] = { group: {}, agg: {}, system: false });
+      var sel = modelSelection(m, picks), picked = sel.dimensions.length || sel.measures.length;
       var box = el('div', { class: 'mx-api' }, [el('span', { class: 'lbl', text: 'API' })]);
+      picks.onChange = function () { if (box.isConnected) box.replaceWith(modelApi(m)); };
       var change = function (body, btn) {
         btn.disabled = true;
         api('/api/models/' + encodeURIComponent(m.name) + '/api', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) })
@@ -4176,10 +4182,22 @@
       };
       if (!a.enabled) {
         var on = el('button', { type: 'button', class: 'btn small change', text: 'Publish as API' });
-        on.addEventListener('click', function () { change({ enabled: true }, on); });
-        box.appendChild(el('span', { class: 'muted', text: 'Off. Publish it to get a URL that returns the model\u2019s rows as JSON, ' + a.page_size + ' a page.' }));
+        on.disabled = !picked;
+        on.addEventListener('click', function () { change(Object.assign({ enabled: true }, sel), on); });
+        box.appendChild(el('span', { class: 'muted', text: picked
+          ? 'Off. Publish it to get a URL that returns ' + describeSelection(sel) + ' as JSON, ' + a.page_size + ' rows a page.'
+          : 'Off. Tick columns to group by and pick aggregates below; Publish as API then gives a URL that returns that result as JSON.' }));
         box.appendChild(on);
         return box;
+      }
+      if (a.query) {
+        box.appendChild(el('span', { class: 'what' }, ['Returns ', el('code', { text: describeSelection(a.query) }), '.']));
+      }
+      if (a.key && picked && !sameSelection(sel, a.query)) {
+        var use = el('button', { type: 'button', class: 'btn small change primary', text: 'Use this selection',
+          title: 'Make the API return ' + describeSelection(sel) + ' (the URL stays the same)' });
+        use.addEventListener('click', function () { change(Object.assign({ enabled: true }, sel), use); });
+        box.appendChild(el('span', { class: 'what' }, [el('span', { class: 'muted', text: 'The columns picked below differ: ' + describeSelection(sel) + '. ' }), use]));
       }
       if (!a.key) {  // a reader: the API is on, but its key is for operators to hand out
         box.appendChild(el('span', { class: 'muted', text: 'On. Ask an operator or admin for its URL.' }));
@@ -4202,8 +4220,8 @@
       box.appendChild(field);
       [copy, open, rekey, off].forEach(function (b) { box.appendChild(b); });
       box.appendChild(el('span', { class: 'hint', text: 'GET returns JSON: rows (each an object of column: value), ' + a.page_size +
-        ' a page, and next, the URL of the next page (&page=2, &page=3, \u2026) while there is more. Anyone with this URL can read the model\u2019s rows; ' +
-        'it changes when the API\u2019s public address does (after a restart).' }));
+        ' a page, and next, the URL of the next page (&page=2, &page=3, \u2026) while there is more. Each table\u2019s row is counted once, as in Run model. ' +
+        'Anyone with this URL can read this result; it changes when the API\u2019s public address does (after a restart).' }));
       return box;
     }
 
@@ -4223,8 +4241,8 @@
           el('td', { class: 'f' }, [f.name, ' ', el('span', { class: 't', text: (f.type || '').toLowerCase() })]),
           el('td', null, [el('label', null, [g, ' Group by'])]),
           el('td', null, [a])]);
-        g.addEventListener('change', function () { if (g.checked) picks.group[f.name] = true; else delete picks.group[f.name]; tr.className = g.checked || a.value ? 'on' : ''; });
-        a.addEventListener('change', function () { if (a.value) picks.agg[f.name] = a.value; else delete picks.agg[f.name]; tr.className = g.checked || a.value ? 'on' : ''; });
+        g.addEventListener('change', function () { if (g.checked) picks.group[f.name] = true; else delete picks.group[f.name]; tr.className = g.checked || a.value ? 'on' : ''; if (picks.onChange) picks.onChange(); });
+        a.addEventListener('change', function () { if (a.value) picks.agg[f.name] = a.value; else delete picks.agg[f.name]; tr.className = g.checked || a.value ? 'on' : ''; if (picks.onChange) picks.onChange(); });
         rows.push(tr);
       });
       return el('div', { class: 'mx-fields' }, [el('table', null, [
@@ -4232,10 +4250,25 @@
         el('tbody', null, rows)])]);
     }
 
-    function runModel(m, picks, out, btn) {
+    function modelSelection(m, picks) {
       var order = m.fields.map(function (f) { return f.name; });
-      var dims = order.filter(function (n) { return picks.group[n]; });
-      var measures = order.filter(function (n) { return picks.agg[n]; }).map(function (n) { return { field: n, agg: picks.agg[n] }; });
+      return { dimensions: order.filter(function (n) { return picks.group[n]; }),
+               measures: order.filter(function (n) { return picks.agg[n]; }).map(function (n) { return { field: n, agg: picks.agg[n] }; }) };
+    }
+
+    function sameSelection(a, b) {
+      return !!a && !!b && JSON.stringify(a.dimensions) === JSON.stringify(b.dimensions) &&
+        JSON.stringify(a.measures.map(function (x) { return [x.field, x.agg]; })) === JSON.stringify(b.measures.map(function (x) { return [x.field, x.agg]; }));
+    }
+
+    function describeSelection(q) {
+      var label = {}; AGG_LABELS.forEach(function (x) { label[x[0]] = x[1].toLowerCase(); });
+      var parts = q.measures.map(function (x) { return label[x.agg] + ' of ' + x.field; });
+      return (parts.length ? parts.join(', ') : 'the distinct values') + (q.dimensions.length ? ', grouped by ' + q.dimensions.join(', ') : '');
+    }
+
+    function runModel(m, picks, out, btn) {
+      var sel = modelSelection(m, picks), dims = sel.dimensions, measures = sel.measures;
       clear(out);
       if (!dims.length && !measures.length) { out.appendChild(banner('warn', 'Tick a column to group by, or pick an aggregate.')); return; }
       btn.disabled = true;

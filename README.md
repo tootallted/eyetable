@@ -1383,24 +1383,29 @@ what you grouped by:
   readers in light and dark mode. Every line also has its name, in the legend
   or at its end.
 
-**A model's rows as an API.** **Publish as API** in a model's window gives
-the model a URL that returns its joined rows as JSON:
+**A model's result as an API.** In a model's window, tick the columns to
+group by and pick their aggregates, then press **Publish as API**. The model
+gets a URL that returns that result as JSON: the grouped, aggregated rows,
+each table's row counted once as in **Run model**, never the joined rows
+underneath.
 
 ```
 GET https://<the API's address>/api/models/invoices/rows?key=<its key>
 ```
 
 * **Copying it:** the window shows the whole URL, with **Copy** and **Open**,
-  so it can be pasted into a browser or a tool to test.
-* **50 rows a page,** in a fixed order (each table's row identity), so pages
-  don't shuffle.
-* **The answer:** `{"model", "page", "page_size": 50, "columns", "row_count",
-  "from_row", "to_row", "next", "previous", "rows": [{column: value, …}]}`.
-  `next` is the full URL of the next page (`…&page=2`) while there is more,
-  and `null` on the last page.
-* **Columns:** the model's own; `&all_columns=true` adds the `ET_` columns.
+  so it can be pasted into a browser or a tool to test. The window also says
+  what the URL returns.
+* **Changing the result:** pick other columns and the window offers **Use
+  this selection**; the URL stays the same.
+* **50 rows a page,** in a fixed order (the result's columns, grouped ones
+  first), so pages don't shuffle.
+* **The answer:** `{"model", "grouped_by", "aggregates", "page", "page_size":
+  50, "columns", "row_count", "from_row", "to_row", "next", "previous",
+  "rows": [{column: value, …}]}`. `next` is the full URL of the next page
+  (`…&page=2`) while there is more, and `null` on the last page.
 * **The key** is made when the API is published and kept encrypted. Anyone
-  with the URL can read the model's rows, so pass it on with care.
+  with the URL can read this result, so pass it on with care.
   * **New key** replaces it and **Turn off** ends it; either way the old URL
     stops working at once.
   * A wrong key counts toward the address's sign-in lockout.

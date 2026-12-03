@@ -176,9 +176,11 @@ def test_postgres_model():
         r = c.post("/api/models/invoices/query", headers=AUTH, json={
             "dimensions": ["invoiceline_linenumber"], "measures": [{"field": "invoiceheader_totalamount", "agg": "sum"}]}).json()
         assert [[float(v) for v in row] for row in r["rows"]] == [[1, 16000], [2, 15000], [3, 10000]], r
-        key = c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True}).json()["key"]
+        key = c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True, "dimensions": ["invoiceheader_invnumber"],
+                     "measures": [{"field": "invoiceheader_totalamount", "agg": "sum"}]}).json()["key"]
         page = c.get(f"/api/models/invoices/rows?key={key}").json()
-        assert page["row_count"] == 6 and page["next"] is None and page["rows"][0]["invoiceheader_invnumber"] in (1, "1")
+        assert page["row_count"] == 3 and page["next"] is None, page
+        assert [float(x["sum_invoiceheader_totalamount"]) for x in page["rows"]] == [10000, 5000, 1000]
     finally:
         store.db.dispose()
         with sa.create_engine(PG_URL).begin() as conn:
@@ -186,7 +188,8 @@ def test_postgres_model():
                 conn.execute(sa.text(f"DROP SCHEMA IF EXISTS {s} CASCADE"))
 
 
-def test_a_models_rows_as_a_paged_api(store):
+def test_a_models_selection_as_a_paged_api(store):
+    """The API returns what's picked in the model window (grouped, aggregated), never the joined rows."""
     engine = Engine(store, environ={"EYETABLE_SECRET_KEY": KEY})
     engine.ingest_upload("invoiceheader", "h.csv", HEADER, create=True)
     lines = "InvNumber,LineNumber,LineAmount\n" + "".join(f"{1 + i % 3},{i},{i * 10}\n" for i in range(1, 121))
@@ -197,31 +200,47 @@ def test_a_models_rows_as_a_paged_api(store):
     reader = {"Authorization": "Bearer " + signin.session_for(Person("rita@example.com", "google", None))["session"]}
     c = TestClient(app)
     m = c.post("/api/models", headers=AUTH, json={"name": "invoices", "sql": MODEL}).json()
-    assert m["api"] == {"enabled": False, "path": "/api/models/invoices/rows", "page_size": 50}
+    assert m["api"] == {"enabled": False, "path": "/api/models/invoices/rows", "page_size": 50, "query": None}
     assert c.get("/api/models/invoices/rows?key=guess").status_code == 401  # off: no key opens it
     assert c.get("/api/models/invoices/rows").status_code == 401  # nor nothing at all
+    nothing = c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True})
+    assert nothing.status_code == 400 and "pick what the API returns" in nothing.json()["detail"]
+    bad = c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True, "dimensions": ["nope"]})
+    assert bad.status_code == 400 and "no column nope" in bad.json()["detail"]
 
-    on = c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True}).json()
+    # by invoice: each header's total once (10000, 5000, 1000), and its lines added up
+    by_invoice = {"enabled": True, "dimensions": ["invoiceheader_invnumber"],
+                  "measures": [{"field": "invoiceheader_totalamount", "agg": "sum", "as": "total"},
+                               {"field": "invoiceline_lineamount", "agg": "sum"}]}
+    on = c.post("/api/models/invoices/api", headers=AUTH, json=by_invoice).json()
     key = on["key"]
-    assert on["enabled"] and len(key) >= 32
+    assert on["enabled"] and len(key) >= 32 and on["query"]["dimensions"] == ["invoiceheader_invnumber"]
     assert "key" not in c.get("/api/models/invoices", headers=reader).json()["api"]  # a reader doesn't see it
     assert c.post("/api/models/invoices/api", headers=reader, json={"enabled": False}).status_code == 403
+    r = c.get(f"/api/models/invoices/rows?key={key}").json()
+    assert r["columns"] == ["invoiceheader_invnumber", "total", "sum_invoiceline_lineamount"]
+    assert r["grouped_by"] == ["invoiceheader_invnumber"] and r["next"] is None and r["row_count"] == 3
+    assert [(x["invoiceheader_invnumber"], float(x["total"])) for x in r["rows"]] == [(1, 10000), (2, 5000), (3, 1000)]
+    assert sum(float(x["sum_invoiceline_lineamount"]) for x in r["rows"]) == sum(i * 10 for i in range(1, 121))
 
+    # 120 groups: pages of 50, each with a link to the next
+    per_line = {"enabled": True, "dimensions": ["invoiceline_linenumber"], "measures": [{"field": "invoiceheader_totalamount", "agg": "sum"}]}
+    assert c.post("/api/models/invoices/api", headers=AUTH, json=per_line).json()["key"] == key  # same key, new selection
     p1 = c.get(f"/api/models/invoices/rows?key={key}").json()
     assert (p1["page"], p1["row_count"], p1["from_row"], p1["to_row"], p1["previous"]) == (1, 50, 1, 50, None)
     assert p1["next"].endswith(f"/api/models/invoices/rows?key={key}&page=2") and p1["next"].startswith("http")
-    assert "invoiceheader_et_id" not in {c.lower() for c in p1["columns"]} and "invoiceline_lineamount" in p1["columns"]
-    assert set(p1["rows"][0]) == set(p1["columns"])  # each row an object of column: value
+    assert p1["columns"] == ["invoiceline_linenumber", "sum_invoiceheader_totalamount"]  # no joined-row columns
     p3 = c.get(p1["next"].replace("page=2", "page=3")).json()
     assert (p3["row_count"], p3["from_row"], p3["to_row"], p3["next"]) == (20, 101, 120, None)
     assert p3["previous"].endswith("page=2")
-    seen = [r["invoiceline_linenumber"] for p in (1, 2, 3) for r in c.get(f"/api/models/invoices/rows?key={key}&page={p}").json()["rows"]]
-    assert sorted(seen) == list(range(1, 121))  # every row once, across the pages
+    seen = [x["invoiceline_linenumber"] for p in (1, 2, 3) for x in c.get(f"/api/models/invoices/rows?key={key}&page={p}").json()["rows"]]
+    assert seen == list(range(1, 121))  # every group once, in order, across the pages
     assert c.get(f"/api/models/invoices/rows?key={key}&page=9").json()["rows"] == []
     assert c.get(f"/api/models/invoices/rows?key={key}&page=0").status_code == 400
-    everything = c.get(f"/api/models/invoices/rows?key={key}&all_columns=true").json()
-    assert any(col.lower() == "invoiceheader_et_id" for col in everything["columns"])
     assert c.get("/api/models/invoices/rows", headers=AUTH).json()["row_count"] == 50  # the API token works too
+    # a single number when nothing is grouped
+    c.post("/api/models/invoices/api", headers=AUTH, json={"enabled": True, "measures": [{"field": "invoiceheader_totalamount", "agg": "sum"}]})
+    assert [float(v) for v in c.get(f"/api/models/invoices/rows?key={key}").json()["rows"][0].values()] == [16000]
 
     # saving the model again keeps its API; a new key ends the old URL; off ends it too
     c.post("/api/models", headers=AUTH, json={"name": "invoices", "sql": MODEL, "replace": True})
@@ -233,6 +252,7 @@ def test_a_models_rows_as_a_paged_api(store):
 
 
 def test_pages_in_sql_servers_words():
-    sql, cols = modeling.page_sql(invoice_model(), "mssql", 3)
+    sql = modeling.query_page_sql(invoice_model(), "mssql", ["InvoiceHeader_InvNumber"],
+                                  [{"field": "InvoiceHeader_TotalAmount", "agg": "sum"}], 3)
     assert "ROW_NUMBER() OVER (ORDER BY" in sql and "[__row] > 100 AND [__row] <= 151" in sql and "FETCH" not in sql
-    assert cols[0] == "InvoiceHeader_InvNumber"
+    assert "GROUP BY [InvoiceHeader_InvNumber]" in sql

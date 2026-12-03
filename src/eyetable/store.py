@@ -400,6 +400,7 @@ class CoreStore:
             sa.Column("description", sa.Text),
             sa.Column("api_enabled", sa.Boolean),  # its rows at GET /api/models/<name>/rows?key=...
             sa.Column("api_key", sa.Text),  # that key, encrypted
+            sa.Column("api_query", JSONType),  # what it returns: {dimensions, measures}, as picked in the model window
             sa.Column("created_by", sa.String(254)),
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
@@ -963,12 +964,13 @@ class CoreStore:
             conn.execute(sa.insert(self.models).values(  # its API (switch and key) stays as it was
                 name=name, destination=destination, sql=sql, created_by=old.created_by if old else created_by,
                 api_enabled=old.api_enabled if old else False, api_key=old.api_key if old else None,
+                api_query=old.api_query if old else None,
                 created_at=old.created_at if old else now, updated_at=now))
 
-    def set_model_api(self, name: str, enabled: bool, key_encrypted: str | None) -> None:
+    def set_model_api(self, name: str, enabled: bool, key_encrypted: str | None, query: dict[str, Any] | None) -> None:
         with self.db.begin() as conn:
             conn.execute(sa.update(self.models).where(self.models.c.name == name)
-                         .values(api_enabled=enabled, api_key=key_encrypted, updated_at=_now()))
+                         .values(api_enabled=enabled, api_key=key_encrypted, api_query=query, updated_at=_now()))
 
     def delete_model(self, name: str) -> None:
         with self.db.begin() as conn:
