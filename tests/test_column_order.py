@@ -33,7 +33,7 @@ def test_a_column_first_seen_later_still_comes_before_the_et_ones(store):
     assert [r["ET_id"] for r in store.read_table("jobs__data")] == [1, 2, 3, 4]
 
 
-def test_an_existing_table_gets_the_new_order_on_its_next_replace(store):
+def test_an_existing_table_keeps_its_column_order_on_replace(store):
     # a table made the old way: the ET columns first
     t = sa.Table("old__data", sa.MetaData(), sa.Column("ET_id", sa.Integer, primary_key=True),
                  sa.Column("ET_timestamp", sa.Text), sa.Column("ET_source", sa.Text), sa.Column("ET_run_id", sa.Integer),
@@ -41,8 +41,10 @@ def test_an_existing_table_gets_the_new_order_on_its_next_replace(store):
     t.create(store.db)
     store.write("old__data", batches([{"name": "Grace", "city": "Arlington"}]), "append", 2, origin="old")
     assert columns(store, "old__data") == ["ET_id", "ET_timestamp", "ET_source", "ET_run_id", "name", "city"]  # append keeps it
-    store.write("old__data", batches([{"name": "Grace", "city": "Arlington"}]), "replace", 3, origin="old")
-    assert columns(store, "old__data") == FIRST + ["name", "city"] + LAST
+    # a full load truncates and refills the table rather than rebuilding it, so views built on it keep working
+    store.write("old__data", batches([{"name": "Grace", "city": "Arlington", "zip": "22201"}]), "replace", 3, origin="old")
+    assert columns(store, "old__data") == ["ET_id", "ET_timestamp", "ET_source", "ET_run_id", "name", "city", "zip"]
+    assert [(r["ET_id"], r["name"], r["zip"]) for r in store.read_table("old__data")] == [(1, "Grace", "22201")]
 
 
 def test_an_empty_load_still_makes_the_table(store):

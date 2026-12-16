@@ -73,10 +73,49 @@ def test_a_history_table_with_a_view_on_it_merges_and_keeps_the_view(pg):
     assert rows(store, f"SELECT id, colour FROM {views}.colours ORDER BY id") == [(1, None), (2, "blue"), (3, None)]
 
 
-def test_without_views_on_it_a_table_is_still_swapped(pg):
+def oid(store, table):
+    return rows(store, f"SELECT to_regclass('{table}')::oid")[0][0]
+
+
+def test_without_views_on_it_a_table_is_altered_not_swapped(pg):
     store, data, views = pg
     engine = Engine(store)
-    engine.ingest_upload("parts", "p.csv", b"name,colour\nbolt,red\n", create=True)
-    r = engine.ingest_upload("parts", "p.csv", b"name\nnut\n", mode="replace")
+    engine.ingest_upload("parts", "p.csv", b"name,colour,qty\nbolt,red,4\n", create=True)
+    before = oid(store, f"{data}.parts__data")
+    r = engine.ingest_upload("parts", "p.csv", b"name,qty\nnut,2.5\n", mode="replace")
     assert r.status == "succeeded" and not (r.note or "").count("warning")
-    assert [c["name"] for c in store.columns("parts__data") if not c["name"].startswith("ET_")] == ["name"]  # colour dropped
+    assert oid(store, f"{data}.parts__data") == before  # the same table: truncated and refilled, never dropped
+    assert [c["name"] for c in store.columns("parts__data") if not c["name"].startswith("ET_")] == ["name", "qty"]  # colour dropped
+    assert rows(store, f'SELECT "ET_id", name, qty FROM {data}.parts__data') == [(1, "nut", 2.5)]  # qty widened by ALTER
+
+
+def test_a_view_on_the_tables_row_type_doesnt_stop_a_reload(pg):
+    # as_of(NULL::<table>, ...) in a saved view depends only on the table's row type, not on the table
+    store, data, views = pg
+    engine = Engine(store)
+    engine.ingest_upload("app", "a.csv", b"setting,value\nrate,1\n", create=True)
+    with store.db.begin() as conn:
+        conn.execute(sa.text(f"CREATE VIEW {views}.pct WITH (security_invoker = true) AS "
+                             f"SELECT pg_typeof(NULL::{data}.app__data)::text AS t"))
+    assert store.dependent_views("app__data") == [f"{views}.pct"]
+    r = engine.ingest_upload("app", "a.csv", b"setting,value\nrate,2\nfee,3\n", mode="replace")
+    assert r.status == "succeeded", r.error
+    assert rows(store, f"SELECT setting, value FROM {data}.app__data ORDER BY 1") == [("fee", 3), ("rate", 2)]
+    assert rows(store, f"SELECT t FROM {views}.pct") == [(f"{data}.app__data",)]
+
+
+def test_a_view_eyetable_doesnt_spot_still_survives_a_reload(pg, monkeypatch):
+    store, data, views = pg
+    engine = Engine(store)
+    engine.ingest_upload("app", "a.csv", b"setting,value,note\nrate,1,x\n", create=True)
+    with store.db.begin() as conn:
+        conn.execute(sa.text(f"CREATE VIEW {views}.notes AS SELECT setting, note, value FROM {data}.app__data"))
+    monkeypatch.setattr(type(store), "dependent_views", lambda self, table: [])
+    # note is gone and value now has decimals, but the view needs both as they are: kept and cast, with warnings
+    r = engine.ingest_upload("app", "a.csv", b"setting,value\nrate,2\n", mode="replace")
+    assert r.status == "succeeded", r.error
+    assert "note is no longer in the source" in r.note
+    assert rows(store, f"SELECT setting, note, value FROM {views}.notes") == [("rate", None, 2)]
+    r = engine.ingest_upload("app", "a.csv", b"setting,value\nrate,2.4\n", mode="replace")
+    assert r.status == "succeeded", r.error
+    assert "value in" in r.note and "couldn't be changed" in r.note

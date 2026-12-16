@@ -65,7 +65,8 @@ def test_a_full_load_tags_each_row_with_its_statement(store, setup):
     assert sorted(got) == [day(n) for n in range(6, -1, -1)]
     assert all(stmt == d for d, rows in got.items() for _, _, stmt in rows)
     cols = [c["name"] for c in store.columns("invoices__data")]
-    assert cols.index("ET_statement") < cols.index("ET_timestamp")  # with the data, before the bookkeeping
+    # the table was already there (made by load_curl), so the full load added ET_statement to it in place
+    assert "ET_statement" in cols
 
 
 def test_an_incremental_load_replaces_just_its_days(store, setup):
