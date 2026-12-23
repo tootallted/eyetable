@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from typing import Annotated, Any
 
 import sqlglot
-from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
@@ -41,7 +41,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import audit, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, targets
+from eyetable import audit, billing, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -331,6 +331,13 @@ class TenantChangeIn(BaseModel):
     allow: list[str] | None = Field(default=None, max_length=50)
 
 
+class BillingIn(BaseModel):
+    base: decimal.Decimal | None = Field(default=None, ge=0, le=1_000_000, decimal_places=2)
+    included: int | None = Field(default=None, ge=0, le=10_000)
+    extra: decimal.Decimal | None = Field(default=None, ge=0, le=1_000_000, decimal_places=2)
+    notice_days: int | None = Field(default=None, ge=0, le=730)
+
+
 class TenantMoveIn(BaseModel):
     tenant_id: int
 
@@ -506,7 +513,8 @@ def create_app(
     def logged(who: str | None, change: dict[str, Any]) -> None:
         """Add a change to the log. If that fails, the change itself still stands, and the server's log says so."""
         try:
-            store.add_audit(who or "API token", change["action"], change.get("was"), change.get("sql"))
+            # what's done to tenants is in the home log, whichever one is on screen: a tenant reads its own log
+            (tenant.server.home.state.store if change.get("home") and tenant else store).add_audit(who or "API token", change["action"], change.get("was"), change.get("sql"))
         except Exception:
             log.exception("couldn't add to the change log: %s", change["action"])
 
@@ -804,6 +812,7 @@ def create_app(
             log.exception("couldn't describe %s %s", request.method, route)
             change = {"action": f"{request.method} {request.url.path}"}
         if change:
+            change["home"] = route.startswith("/api/admin/tenants") or route == "/api/admin/users/{email}/tenant"
             change["was"] = await run_in_threadpool(audit.before, store, directory, request.method, route, request.path_params)
             request.state.change = change
 
@@ -891,6 +900,76 @@ def create_app(
     def admin_remove_tenant(tenant_id: int) -> dict[str, Any]:
         """Take a tenant that has no eyetable and no people off the list. Never deletes data."""
         return tenants_call(lambda: {"removed": tenant.server.control.remove_tenant(tenant_id)})
+
+    @app.put("/api/admin/tenants/{tenant_id}/billing", dependencies=auth)
+    def admin_change_billing(tenant_id: int, body: BillingIn) -> dict[str, Any]:
+        """Change what a tenant is billed (billing.py): the monthly base, how many sources it includes, the price of
+        each one more, and the days of notice to cancel. What's left out stays as it is."""
+        values = {"base_cents": body.base, "included": body.included, "extra_cents": body.extra, "notice_days": body.notice_days}
+        return tenants_call(lambda: tenant.server.change_billing(
+            tenant_id, **{k: int(v * 100) if k.endswith("cents") else v for k, v in values.items() if v is not None}))
+
+    # -- a tenant's own bill, for its power users ----------------------------------------------------
+
+    def billed_systems() -> dict[str, str]:
+        """{key: name} of the systems the sources here come from: what a bill counts."""
+        out = {}
+        for src in store.list_sources():
+            if src.type == "file":
+                key, name = "files", "Uploaded files"
+            elif src.type == "gsheet":
+                key, name = ("excel", "Excel online") if src.config.get("provider") == "microsoft" else ("sheets", "Google Sheets")
+            else:
+                at = connection_of(src) or {"key": f"source:{src.name}", "label": src.name}
+                key, name = at["key"], at["label"]
+            out[key] = name
+        return out
+
+    app.state.billed_systems = billed_systems
+
+    def billed(request: Request) -> None:
+        power_only(request, "the bill")
+        if tenant is None or tenant.home:
+            raise HTTPException(409, "this eyetable isn't billed")
+
+    def own_power_user(request: Request, what: str) -> str:
+        """The customer decides this for themselves: not a super admin for them, nor a script."""
+        billed(request)
+        who = user_of(request) or ""
+        if "@" not in who or request.state.role != "power":
+            raise HTTPException(403, f"only one of {tenant.describe()['name']}'s own power users, signed in, can {what}")
+        return who
+
+    def tell_admins(who: str, last_day: dt.date | None) -> None:
+        for email in tenant.server.admins():
+            try:
+                send_mail(email, billing.cancel_email(tenant.describe()["name"], who, last_day))
+            except HTTPException as exc:  # the admin page says it too
+                log.warning("couldn't tell a super admin about a cancellation: %s", exc.detail)
+
+    @app.get("/api/billing", dependencies=auth)
+    def own_bill(request: Request) -> dict[str, Any]:
+        """What this tenant is billed: its plan, the sources counted now, each month so far, and any cancellation."""
+        billed(request)
+        systems = tenant.server.count(tenant.id)
+        return jsonable_encoder({"name": tenant.describe()["name"], "systems": sorted(systems.values(), key=str.lower),
+                                 "yours": request.state.role == "power" and "@" in (user_of(request) or ""), **tenant.server.billing(tenant.id)})
+
+    @app.post("/api/billing/cancel", dependencies=auth)
+    def cancel_account(request: Request, after: BackgroundTasks) -> dict[str, Any]:
+        """Cancel the account. It works until the notice period is over, then it's paused with its data kept."""
+        who = own_power_user(request, "cancel the account")
+        last_day = users_call(lambda: tenant.server.cancel(tenant.id, who))
+        after.add_task(tell_admins, who, dt.date.fromisoformat(last_day))
+        return {"last_day": last_day}
+
+    @app.post("/api/billing/keep", dependencies=auth)
+    def keep_account(request: Request, after: BackgroundTasks) -> dict[str, Any]:
+        """Take the cancellation back, while the notice period runs."""
+        who = own_power_user(request, "keep the account")
+        users_call(lambda: tenant.server.keep(tenant.id))
+        after.add_task(tell_admins, who, None)
+        return {"kept": True}
 
     @app.put("/api/admin/users/{email}/tenant", dependencies=auth)
     def admin_move_user(email: str, body: TenantMoveIn) -> dict[str, Any]:

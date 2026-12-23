@@ -17,21 +17,25 @@ mistake at the door ends in "you're not signed in", not in somebody else's data.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import re
 import secrets
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
-from eyetable import provision
+from eyetable import billing, provision
 from eyetable.control import ACTIVE, PAUSED, PENDING, TOKEN_PREFIX, Control, TenantPeople
 from eyetable.signin import SignIn
 from eyetable.users import Directory, UsersError
 
 log = logging.getLogger(__name__)
+
+COUNT_EVERY_S = 300  # how often each tenant's sources are counted, for its bill
 
 BY_KEY = re.compile(r"^/t/([0-9a-f]{12})(/api/(?:models/[^/]+/rows|mcp|odata(?:/.*)?))$")
 # Before anyone is signed in there's no tenant to go to; the home eyetable answers from the whole directory
@@ -81,6 +85,7 @@ class Tenants:
         self._build = build
         self._provision_url = provision_url
         self._apps: dict[int, Any] = {}
+        self._counted: dict[int, float] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
         home = control.home()
@@ -108,6 +113,9 @@ class Tenants:
                 app = self._apps.get(t["id"])
                 if t["home"]:
                     continue
+                if t["status"] == ACTIVE and self._ended(t["id"]):
+                    log.info("tenant %s cancelled and its notice is over: pausing it", t["id"])
+                    t = self.control.pause_tenant(t["id"], True)
                 if t["status"] != ACTIVE:
                     if app is not None:
                         self._halt(self._apps.pop(t["id"]))
@@ -123,6 +131,58 @@ class Tenants:
                         continue
                     self._apps[t["id"]] = app
                 app.state.store.network.guard.allow = set(t["allow"])
+                if time.monotonic() - self._counted.get(t["id"], -1e9) >= COUNT_EVERY_S:
+                    try:
+                        self.count(t["id"])
+                    except Exception:
+                        log.exception("couldn't count tenant %s's sources", t["id"])
+
+    # -- billing (billing.py) --------------------------------------------------------
+
+    def _ended(self, tenant_id: int) -> bool:
+        last_day = self.control.billing_plan(tenant_id)["last_day"]
+        return last_day is not None and billing.today() > last_day
+
+    def count(self, tenant_id: int) -> dict[str, str]:
+        """The systems a running tenant has connected, noted for this month's bill."""
+        with self._lock:
+            app = self._apps.get(tenant_id)
+            if app is None:
+                return {}
+            systems = app.state.billed_systems()
+            self.control.count_sources(tenant_id, len(systems))
+            self._counted[tenant_id] = time.monotonic()
+            return systems
+
+    def billing(self, tenant_id: int) -> dict[str, Any] | None:
+        if tenant_id == self.home_id:
+            return None
+        return billing.shown(self.control.billing_plan(tenant_id), self.control.billing_history(tenant_id))
+
+    def change_billing(self, tenant_id: int, **values: int) -> dict[str, Any]:
+        with self._lock:
+            self.control.save_billing_plan(tenant_id, **values)
+        return self._one(tenant_id)
+
+    def cancel(self, tenant_id: int, who: str) -> dt.date:
+        """A tenant cancels: its last day is after the notice it has to give. A second time changes nothing."""
+        with self._lock:
+            plan = self.control.billing_plan(tenant_id)
+            if plan["last_day"]:
+                raise UsersError("the account is already cancelled", 409)
+            last_day = billing.today() + dt.timedelta(days=plan["notice_days"])
+            self.control.save_billing_plan(tenant_id, cancelled_at=dt.datetime.now(dt.timezone.utc), cancelled_by=who, last_day=last_day)
+            return last_day
+
+    def keep(self, tenant_id: int) -> None:
+        """Take a cancellation back."""
+        with self._lock:
+            if not self.control.billing_plan(tenant_id)["last_day"]:
+                raise UsersError("the account isn't cancelled", 409)
+            self.control.save_billing_plan(tenant_id, cancelled_at=None, cancelled_by=None, last_day=None)
+
+    def admins(self) -> "list[str]":
+        return [u["email"] for u in self.control.list_users() if u["role"] == "admin" and not u["disabled"]]
 
     def start(self, interval: float = 30) -> None:
         self.sync()
@@ -157,7 +217,7 @@ class Tenants:
         return bool(self._provision_url)
 
     def list(self) -> list[dict[str, Any]]:
-        return [{**t, "running": t["id"] in self._apps} for t in self.control.list_tenants()]
+        return [{**t, "running": t["id"] in self._apps, "billing": self.billing(t["id"])} for t in self.control.list_tenants()]
 
     def _one(self, tenant_id: int) -> dict[str, Any]:
         return next(t for t in self.list() if t["id"] == tenant_id)
@@ -180,6 +240,8 @@ class Tenants:
             self.control.allow_addresses(tenant_id, allow)
         if paused is not None:
             self.control.pause_tenant(tenant_id, paused)
+            if not paused and tenant_id != self.home_id and self._ended(tenant_id):  # they came back
+                self.keep(tenant_id)
         self.sync()
         return self._one(tenant_id)
 
