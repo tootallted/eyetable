@@ -1646,6 +1646,45 @@ are read-only. Make anyone who still needs an operator's old rights a power user
 The API and the database keep the short names `admin`, `power`, `operator` and
 `reader`; `eyetable users add --role` takes either.
 
+**What each person sees.** Developers and read-only users see the data an admin
+chose for them. Super admins and power users always see everything. When you add
+someone, the admin page asks, and says how many tables each choice shows:
+
+| Choice | They see |
+|---|---|
+| **Everything** (`#all`) | every table, and any added later |
+| **Everything except…** | all tags but the ones you pick, and any tag added later |
+| **Only specific tags** | tables with any of the tags you pick |
+| **Nothing yet** (already selected) | nothing, until you choose |
+
+* **A tag you leave out always wins.** With everything except `#finance`, a table
+  tagged both `#toys` and `#finance` is hidden.
+* **Untagged tables** are seen only by people who see everything, so one that
+  someone forgot to tag doesn't leak. The admin page lists the untagged sources.
+* **It covers everything built on a table:** its views, models, groups, loads and
+  logs. A saved view or model shows only to people who see every table under it.
+  A model published with a key is open to anyone with that key.
+* **A limited developer** can load, key and schedule the sources they see, and
+  save models over them. Adding or renaming sources, changing tags or a
+  database source's tables, and saving views stay with people who see
+  everything.
+* **Tables on another destination** can be loaded and used in models, but not
+  queried directly by someone limited.
+* **Names aren't secret.** Someone who runs queries can find the names of hidden
+  tables and their columns in Postgres's own catalog, but never their rows.
+* Users from before this keep seeing everything. A change applies at once.
+* From the command line: `eyetable users add ann@example.com --role read-only
+  --see "all,-finance"` (or `all`, `"toys,sales"`, `nothing`).
+
+**Queries by people who see only some data** need a database role of their own,
+so that Postgres itself refuses a hidden table. Until it's set up, they can use
+the page but not the query window or models:
+
+1. Add `EYETABLE_LIMITED_DATABASE_URL` to `.env`, like the one in
+   `.env.example`, with a password of its own.
+2. Run `scripts/setup-postgres.ps1` as an administrator.
+3. Restart eyetable.
+
 **Customers.** These live in `eyetable.customers`, and
 `eyetable.user_customers` says which customers each user belongs to. An admin
 belongs to every customer without being listed. Sources aren't tied to

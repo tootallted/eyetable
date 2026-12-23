@@ -101,6 +101,11 @@ def _tables(tree: exp.Select) -> list[tuple[exp.Table, str, str]]:
     return out
 
 
+def table_refs(sql: str, dialect: str) -> set[str]:
+    """Every table the model's SQL names, also inside its calculations and conditions."""
+    return {".".join(p for p in (t.catalog, t.db, t.name) if p) for t in _parse(sql, dialect).find_all(exp.Table)}
+
+
 def compile_model(sql: str, dialect: str, columns_of: Callable[[str], list[dict[str, Any]]],
                   key_of: Callable[[str, list[str]], tuple[list[str], str]]) -> dict[str, Any]:
     """The model's tables, its fields (named <table>_<column>) and its flat SQL: one row per joined row."""

@@ -64,8 +64,8 @@ def client(store):
     app = create_app(engine, TOKEN, signin=signin)
     directory = signin.directory
     directory.save_user("boss@example.com", "admin")
-    directory.save_user("op@example.com", "operator")
-    directory.save_user("read@example.com", "reader")
+    directory.save_user("op@example.com", "operator", access={"all": True})
+    directory.save_user("read@example.com", "reader", access={"all": True})
 
     def as_(email):
         session = signin.session_for(Person(email, "google", None))["session"]
@@ -231,7 +231,7 @@ def test_a_developer_cant_add_or_change_a_saved_secret(store):
     c = TestClient(create_app(engine, TOKEN, signin=signin, curl_client=mock))
     who = {}
     for role in ("power", "operator"):
-        signin.directory.save_user(f"{role}@example.com", role)
+        signin.directory.save_user(f"{role}@example.com", role, access={"all": True})
         who[role] = {"Authorization": f"Bearer {signin.session_for(Person(f'{role}@example.com', 'google', None))['session']}"}
     dev, power = who["operator"], who["power"]
     secret = "curl https://api.test/y -H 'Authorization: Bearer new'"
@@ -256,7 +256,7 @@ def test_a_developer_adds_tables_but_doesnt_take_them_out(store, source_db):
     engine.load_db_objects(source_db, [{"schema": "main", "name": "customers", "kind": "table", "source": "crm"}])
     signin = SignIn(TOKEN, allowed=None)
     c = TestClient(create_app(engine, TOKEN, signin=signin))
-    signin.directory.save_user("op@example.com", "operator")
+    signin.directory.save_user("op@example.com", "operator", access={"all": True})
     dev = {"Authorization": f"Bearer {signin.session_for(Person('op@example.com', 'google', None))['session']}"}
     both = [{"schema": "main", "name": n, "kind": "table"} for n in ("customers", "orders")]
     assert c.put("/api/sources/crm/tables", headers=dev, json={"tables": both[1:]}).status_code == 403
