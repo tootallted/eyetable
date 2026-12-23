@@ -42,7 +42,7 @@ TIMESTAMP_COLUMN = "ET_timestamp"
 SOURCE_COLUMN = "ET_source"
 RUN_ID_COLUMN = "ET_run_id"
 # 0 for every row a load brings; 1 when a full load of a history table no longer has the row's key,
-# so it's gone from the source (see CoreStore._merge). The row itself is kept.
+# so it's gone from the source (see CoreStore._merge). The row is kept, but is no longer current.
 TOMBSTONE_COLUMN = "ET_TOMBSTONE"
 # Data columns may not take these names (compared case-insensitively, as SQLite does).
 # A history table's columns (see CoreStore._merge): which version of a row is current, and when
@@ -1250,8 +1250,8 @@ class CoreStore:
         (ET_isCurrent 1, ET_fromdate now, ET_todate 9999-12-31); a key whose other columns changed gets a
         new version the same way and its current version is closed (ET_isCurrent 0, ET_todate now); an
         unchanged row is left as it is. Nothing is ever deleted: with `full` (the batches are the whole
-        source), a current row whose key didn't come in gets ET_TOMBSTONE 1. A key that comes in again,
-        in any load, is back to 0. Returns the rows read."""
+        source), a current row whose key didn't come in is closed and gets ET_TOMBSTONE 1. A key that comes
+        in again, in any load, gets a new current version, and its flag goes back to 0. Returns the rows read."""
         from eyetable import loadlog
 
         schema, name = self.split(table)
@@ -1333,8 +1333,8 @@ class CoreStore:
             returned = conn.execute(sa.text(
                 f"UPDATE {self.qualified(table)} SET {tomb} = 0 WHERE {tomb} = 1 AND {came_in}")).rowcount or 0
             deleted = conn.execute(sa.text(
-                f"UPDATE {self.qualified(table)} SET {tomb} = 1 WHERE {tomb} = 0 AND {q(ACTIVE_COLUMN)} = 1 "
-                f"AND NOT {came_in}")).rowcount or 0 if full else 0
+                f"UPDATE {self.qualified(table)} SET {tomb} = 1, {q(ACTIVE_COLUMN)} = 0, {q(TO_COLUMN)} = :now "
+                f"WHERE {q(ACTIVE_COLUMN)} = 1 AND NOT {came_in}"), {"now": now}).rowcount or 0 if full else 0
             closed = conn.execute(sa.text(
                 f"UPDATE {self.qualified(table)} SET {q(ACTIVE_COLUMN)} = 0, {q(TO_COLUMN)} = :now "
                 f"WHERE {q(ACTIVE_COLUMN)} = 1 AND EXISTS (SELECT 1 FROM {qi} {i} WHERE "
@@ -1356,7 +1356,7 @@ class CoreStore:
                 f"SELECT {', '.join(select)} FROM {qi} {i} WHERE NOT EXISTS (SELECT 1 FROM {self.qualified(table)} h "
                 f"WHERE h.{q(ACTIVE_COLUMN)} = 1 AND {same_key.replace('{T}', 'h')})"),
                 {"now": now, "forever": FOREVER}).rowcount or 0
-        return {"new": inserted - closed, "changed": closed, "unchanged": rows - inserted, "deleted": deleted,
+        return {"new": inserted - closed - returned, "changed": closed, "unchanged": rows - inserted, "deleted": deleted,
                 "returned": returned}
 
     def _add_tombstone(self, conn: sa.Connection, table: str) -> None:

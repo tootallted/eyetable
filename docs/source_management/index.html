@@ -3243,7 +3243,7 @@
             ' is added with ET_isCurrent 1, ET_fromdate now and ET_todate 9999-12-31. When a row’s other columns change, ' +
             'its current version is closed (ET_isCurrent 0, ET_todate now) and the new version is added the same way. Unchanged rows, ' +
             'and rows missing from an incremental load, are left as they are. A row missing from a full load is gone from the source: it is kept, ' +
-            'with ET_TOMBSTONE 1 (every other row has 0). Clearing the natural key stops it.'
+            'but closed (ET_isCurrent 0, ET_todate now) with ET_TOMBSTONE 1. Every other row has 0. Clearing the natural key stops it.'
           : 'Every table with a natural key keeps history, but this key doesn’t hold right now, so loads would be refused. ' +
             'Fix the data, or choose another key, and history starts from the next load.' })
       ]);

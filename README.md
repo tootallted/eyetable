@@ -755,8 +755,9 @@ What a load does to each row:
   way. Its current version is closed: ET_isCurrent 0, ET_todate now (the same
   time as the new version's ET_fromdate).
 * **An unchanged row** is left as it is.
-* **A row that's missing from the load** is never removed or closed. If the
-  load was a full one, the row is flagged as deleted (see *Deleted rows*).
+* **A row that's missing from the load** is never removed. If the load was
+  a full one, the row is closed and flagged as deleted (see *Deleted rows*);
+  after an incremental load it's left as it is.
 * A column first seen in a load is added to the table.
 
 The first load after the key is saved makes the table's rows their first
@@ -766,14 +767,17 @@ changed and unchanged, and how many were deleted in the source.
 
 **Deleted rows: `ET_TOMBSTONE`.** Every row a load brings in has
 `ET_TOMBSTONE` 0. When a **full load** of a history table finishes and a key
-isn't in it, that key is gone from the source, so its current row gets
-`ET_TOMBSTONE` 1. The row stays in the table, with its values as they were.
+isn't in it, that key is gone from the source. Its current row gets
+`ET_TOMBSTONE` 1 and is closed: `ET_isCurrent` 0, `ET_todate` now. The row stays
+in the table, with its values as they were.
 
-* **To leave deleted rows out**, add `"ET_TOMBSTONE" = 0`:
-  `SELECT * FROM parts__data_current WHERE "ET_TOMBSTONE" = 0`. The `_current`
-  view and `as_of` still include them: `ET_isCurrent` stays 1 on a deleted row,
-  because it's the last version there was.
-* **A key that comes back**, in a full or incremental load, goes back to 0.
+* **A deleted row isn't current**, so the `_current` view leaves it out, and
+  `as_of` shows it only for times before it was found deleted.
+* **To list what was deleted, and when:**
+  `SELECT * FROM parts__data WHERE "ET_TOMBSTONE" = 1`. The time is
+  that of the full load that first missed the row.
+* **A key that comes back**, in a full or incremental load, gets a new current
+  version, even if nothing in it changed, and its old row's flag goes back to 0.
 * **Incremental loads never flag a row.** They read only new rows, so a missing
   one means nothing. Neither does reloading a table built from several uploaded
   files, or a load that fails: a failed load changes nothing.
