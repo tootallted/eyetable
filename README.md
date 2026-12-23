@@ -48,7 +48,7 @@ ones you want into a core Postgres database where every run is logged.
 ### Columns on every ingested row
 
 However a table is ingested, every row gets these columns. `ET_id` comes first,
-then the source's own columns, then `ET_timestamp`, `ET_source` and `ET_run_id`
+then the source's own columns, then `ET_timestamp`, `ET_source`, `ET_run_id` and `ET_TOMBSTONE`
 (a column that first turns up partway through a load is still put before them).
 Tables made before this order take it on their next replace (a **Reload**); an
 append adds new columns at the end until then.
@@ -59,6 +59,7 @@ append adds new columns at the end until then.
 | `ET_timestamp` | `timestamptz` | when the row was written                                            |
 | `ET_source`    | `varchar`     | `<source> - <schema.table>` for databases, `<source> - <endpoint URL>` for APIs |
 | `ET_run_id`    | `bigint`      | the ingestion run in `eyetable.runs` that wrote the row             |
+| `ET_TOMBSTONE` | `bigint`      | 0; 1 once a full load no longer has the row (see *Deleted rows*)    |
 
 `replace` builds a new table, so `ET_id` starts again at 1; `append` continues
 the sequence. API endpoints are recorded without their query string, which can
@@ -754,14 +755,40 @@ What a load does to each row:
   way. Its current version is closed: ET_isCurrent 0, ET_todate now (the same
   time as the new version's ET_fromdate).
 * **An unchanged row** is left as it is.
-* **A row that's missing from the load** is left as it is. Nothing is deleted
-  or closed because a row is gone from the source.
+* **A row that's missing from the load** is never removed. If the load was
+  a full one, the row is closed and flagged as deleted (see *Deleted rows*);
+  after an incremental load it's left as it is.
 * A column first seen in a load is added to the table.
 
 The first load after the key is saved makes the table's rows their first
 versions. A load whose rows repeat a key, or have no value in it, is refused
 and changes nothing. Each load's queue item says how many rows were new,
-changed and unchanged.
+changed and unchanged, and how many were deleted in the source.
+
+**Deleted rows: `ET_TOMBSTONE`.** Every row a load brings in has
+`ET_TOMBSTONE` 0. When a **full load** of a history table finishes and a key
+isn't in it, that key is gone from the source. Its current row gets
+`ET_TOMBSTONE` 1 and is closed: `ET_isCurrent` 0, `ET_todate` now. The row stays
+in the table, with its values as they were.
+
+* **A deleted row isn't current**, so the `_current` view leaves it out, and
+  `as_of` shows it only for times before it was found deleted.
+* **To list what was deleted, and when:**
+  `SELECT * FROM parts__data WHERE "ET_TOMBSTONE" = 1`. The time is
+  that of the full load that first missed the row.
+* **A key that comes back**, in a full or incremental load, gets a new current
+  version, even if nothing in it changed, and its old row's flag goes back to 0.
+* **Incremental loads never flag a row.** They read only new rows, so a missing
+  one means nothing. Neither does reloading a table built from several uploaded
+  files, or a load that fails: a failed load changes nothing.
+* **A full load that returns no rows at all is refused** for a history table, so
+  an empty reply can't flag every row.
+* **A source that reads a moving window**, such as the last 30 days, flags rows
+  once they fall out of the window, since a full load no longer has them.
+* **A table without a natural key** has the column, always 0. Its full loads
+  replace the whole table, so a deleted row is simply gone; there's no key to
+  notice it by. Choose a natural key to have deletes flagged.
+* Tables loaded before this column existed get it on their next load.
 
 Key checks and scans look only at the current versions (`ET_isCurrent = 1`).
 To see a key as it was at time `t`, query the table with
