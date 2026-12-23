@@ -40,6 +40,7 @@ from eyetable import dbconnect, entra, filesets, hooks, jumpbox, keys, modeling,
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
+from eyetable.dynamics import DynamicsConnector, describe as describe_dynamics
 from eyetable.google_auth import GoogleAuthError, GoogleConnection
 from eyetable import notify
 from eyetable.groups import KEEP, GroupRunner
@@ -1043,7 +1044,8 @@ def create_app(
         c = src.config
         out: dict[str, Any] = {"type": src.type}
         if src.type == "dbtable":
-            out.update(format="odbc" if "odbc" in c else "url", connection=c.get("odbc") or c.get("url"),
+            out.update(format="odbc" if "odbc" in c else "dynamics" if "dynamics" in c else "url",
+                       connection=describe_dynamics(c) if "dynamics" in c else c.get("odbc") or c.get("url"),
                        has_password=bool(c.get("password")), schema=c.get("schema"), table=c.get("table"),
                        kind=c.get("kind"), label=c.get("label"), tables=len(dbconnect.db_tables(c)))
             if c.get("entra"):
@@ -2071,7 +2073,7 @@ def create_app(
         columns = catalog[item["key"]].columns if item["key"] in catalog else []
         split = item.get("split") or {}
         return {"table": table, "source": src.name, "column": split.get("column"), "auto": bool(split.get("auto")),
-                "candidates": split_candidates(columns)}
+                "candidates": [] if "dynamics" in src.config else split_candidates(columns)}  # Dynamics comes in pages anyway
 
     @app.get("/api/tables/{table}/split", dependencies=auth)
     def get_split(table: str) -> dict[str, Any]:
@@ -2177,13 +2179,19 @@ def create_app(
         try:
             prepared = dbconnect.prepare(body.connection, engine.secret_key)
             if body.jump:
+                if "dynamics" in prepared.config:
+                    raise ValueError("Dynamics is in Microsoft's cloud: reach it directly, not through a jump box")
                 jumps.jump(body.jump)  # it exists
                 prepared.config["jump"] = body.jump
-            db_engine, warnings = dbconnect.make_engine(prepared.config, prepared.password, network=store.network)
-            try:
-                objects = dbconnect.list_objects(db_engine)
-            finally:
-                db_engine.dispose()
+            if "dynamics" in prepared.config:
+                with DynamicsConnector({**prepared.config, "password": prepared.password}, network=store.network) as conn:
+                    objects, warnings = conn.objects(), conn.warnings
+            else:
+                db_engine, warnings = dbconnect.make_engine(prepared.config, prepared.password, network=store.network)
+                try:
+                    objects = dbconnect.list_objects(db_engine)
+                finally:
+                    db_engine.dispose()
         except ValueError as exc:
             raise problem(exc) from None
         except KeyError as exc:
@@ -2193,7 +2201,7 @@ def create_app(
             for s in store.list_sources() if s.type == "dbtable" for item in dbconnect.db_tables(s.config)
         }
         for obj in objects:
-            obj["suggested_name"] = dbconnect.suggested_name(prepared.database, obj["schema"], obj["name"])
+            obj["suggested_name"] = dbconnect.suggested_name(prepared.database or prepared.config.get("dynamics", {}).get("host", "").split(".")[0], obj["schema"], obj["name"])
             obj["loaded_as"] = loaded.get((prepared.label, obj["schema"], obj["name"]))
         return jsonable_encoder({
             "label": prepared.label, "server": prepared.server, "database": prepared.database,

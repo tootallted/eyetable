@@ -313,6 +313,49 @@ shows what's *loaded as* what; picking those again replaces or appends.
 API: `POST /api/db/inspect` (lists, saves nothing), `POST /api/db/load`
 (returns a job id).
 
+### Business Central and Dynamics 365
+
+Both load like a database: under **Connection string**, press **Business Central**
+or **Dynamics 365**, fill in the parts in angle brackets, **Connect**, and pick
+the tables. Incremental loads, natural keys, groups and schedules work as they do
+for any database table. eyetable only ever reads.
+
+```
+Dynamics=BusinessCentral;Tenant=contoso.com;Environment=Production;Company=CRONUS;ClientId=…;ClientSecret=…
+Dynamics=365;Url=https://contoso.crm.dynamics.com;Tenant=contoso.com;ClientId=…;ClientSecret=…
+```
+
+**What the customer's Microsoft administrator does first**, once:
+
+1. In the Microsoft Entra admin center, make an app registration for eyetable, and
+   a client secret. Send you the tenant, the application (client) ID and the
+   secret's **Value**. Secrets expire, so note the date.
+2. For **Business Central**: give the app the application permission
+   `API.ReadWrite.All` (Dynamics 365 Business Central) and grant admin consent.
+   Then in Business Central, open **Microsoft Entra Applications**, add the client
+   ID, enable it, and give it permission sets that can only read.
+3. For **Dynamics 365**: in the Power Platform admin center, open the environment,
+   add the app as an **application user**, and give it a security role that can
+   read the tables you need.
+
+Good to know:
+
+* **Incremental column:** `lastModifiedDateTime` in Business Central, `modifiedon`
+  in Dynamics 365. With a natural key (`id`, or the table's own ID), changed rows
+  replace the old ones. Neither says what was deleted; a full load finds that.
+* **One company per source.** For a second Business Central company, connect again.
+* **Custom APIs** in Business Central: add `Api=publisher/group/version`, several
+  separated by commas. Include `v2.0` to keep the standard tables too.
+* **Invoice and order lines:** Business Central only gives these with their
+  documents, so eyetable reads the documents to get them. Their incremental loads
+  still read every document, and keep only the newer lines.
+* **Choices and lookups** in Dynamics 365 get a second column with the label:
+  `statuscode` and `statuscodename`, `ownerid` and `owneridname`.
+* **Busy times:** Microsoft limits how fast anyone may read. eyetable waits as
+  long as it's told and carries on; the load's log says so.
+* Dynamics 365 can also be read through its SQL endpoint with your own Microsoft
+  sign-in; see [Microsoft Entra sign-in](#microsoft-entra-sign-in-mfa).
+
 ### API requests from a curl command
 
 Paste a curl command into **curl command** (copied from your browser's dev
