@@ -99,6 +99,7 @@ class Engine:
         connector_factory: ConnectorFactory = build_connector,
         environ: Mapping[str, str] | None = None,
         scan_keys: str = "inline",
+        server_files: bool = True,
     ):
         """`scan_keys`: after each load, scan the table for key candidates "inline" (before
         the load returns), in the "background" (the API server, so a load isn't held up), or "off"."""
@@ -107,6 +108,7 @@ class Engine:
         self.store = store
         self._factory = connector_factory
         self._environ = environ
+        self.server_files = server_files  # whether sources may read folders on the server (filesets.py)
         if self.secret_key and not store.secret_key:
             store.secret_key = self.secret_key  # to open destinations' stored connections
         self._scan_keys = scan_keys
@@ -173,7 +175,10 @@ class Engine:
         return resolve_env(config, self._environ, self.store.approved_env() | set(also))
 
     def _open(self, type_: str, config: dict[str, Any], also: Collection[str] = ()) -> Connector:
-        return self._factory(type_, decrypt_secrets(self._resolve(config, also), self.secret_key))
+        opened = decrypt_secrets(self._resolve(config, also), self.secret_key)
+        if self._factory is build_connector:
+            return build_connector(type_, opened, self.store.network)
+        return self._factory(type_, opened)
 
     def connector(self, source: str) -> Connector:
         src = self.store.get_source(source)
@@ -368,7 +373,7 @@ class Engine:
         if existing and existing.type != "curl":
             raise ValueError(f"{name!r} is already a {existing.type} source; pick another name")
         req, config, secrets = curl.prepare(text, self.secret_key, certificate)
-        response, payload, _ = curl.probe(req, config, secrets, client, certificate)
+        response, payload, _ = curl.probe(req, config, secrets, client, certificate, self.store.network)
         curl.settle(req, config, response, payload, all_pages=all_pages, page_size=page_size,
                     next_field=next_field, records_field=records_field)
         self.store.save_source(name, "curl", config)
@@ -712,7 +717,7 @@ class Engine:
         A column in any file becomes a column; rows from files without it are NULL. Each row's
         ET_source names its file."""
         table = targets.table_for(self.store.get_source(source))
-        files = filesets.matching_files(config.get("folder", ""), config["pattern"])
+        files = filesets.matching_files(config.get("folder", ""), config["pattern"], server_files=self.server_files)
         loadlog.step(f"{len(files):,} file{'s' if len(files) != 1 else ''} in {config.get('folder')} match {config['pattern']}")
         if not files:
             raise filesets.FileSetProblem(f"no file in {config.get('folder')} matches {config['pattern']}")
@@ -767,7 +772,7 @@ class Engine:
         warnings: list[str] = []
         if pattern is not None:
             if pattern.strip():
-                files = filesets.matching_files(folder or config.get("folder", ""), pattern)
+                files = filesets.matching_files(folder or config.get("folder", ""), pattern, server_files=self.server_files)
                 if test:
                     if not files:
                         raise filesets.FileSetProblem(f"no file in {folder or config.get('folder')} matches {pattern.strip()}")
@@ -778,13 +783,13 @@ class Engine:
                         raise ValueError(f"{first.name} can't be read: {exc}") from None
                 elif not files:
                     warnings.append("No file matches yet; the next load fails until one does.")
-                config.update(folder=str(filesets.check_folder(folder or config.get("folder", ""))), pattern=pattern.strip())
+                config.update(folder=str(filesets.check_folder(folder or config.get("folder", ""), server_files=self.server_files)), pattern=pattern.strip())
             else:
                 config.pop("pattern", None)
                 config.pop("folder", None)
         elif folder is not None and config.get("pattern"):
-            config["folder"] = str(filesets.check_folder(folder))
-            if test and not filesets.matching_files(config["folder"], config["pattern"]):
+            config["folder"] = str(filesets.check_folder(folder, server_files=self.server_files))
+            if test and not filesets.matching_files(config["folder"], config["pattern"], server_files=self.server_files):
                 raise filesets.FileSetProblem(f"no file in {config['folder']} matches {config['pattern']}")
         if config != src.config:
             self.store.save_source(name, "file", config)

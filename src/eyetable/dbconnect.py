@@ -33,6 +33,7 @@ from sqlalchemy.engine import make_url
 from eyetable import entra
 from eyetable.credentials import encrypt_secret
 from eyetable.identifiers import shorten, sanitize, source_name
+from eyetable.network import BlockedAddress, Guard, Network
 
 DATASET_KEY = "data"
 _PASSWORD_KEYS = {"pwd", "password"}
@@ -227,10 +228,8 @@ _DEFAULT_PORTS = {"postgresql": 5432, "mysql": 3306, "mariadb": 3306, "mssql": 1
 _SERVER_KEYS = ("server", "address", "addr", "data source")
 
 
-def _odbc_through_jump(pairs: list[tuple[str, str]], jump: str, driver: str) -> list[tuple[str, str]]:
+def _odbc_through_jump(pairs: list[tuple[str, str]], jump: str, driver: str, network: Network) -> list[tuple[str, str]]:
     """An ODBC string's server swapped for a tunnel through the jump box (jumpbox.py)."""
-    from eyetable import jumpbox
-
     server = _get(pairs, *_SERVER_KEYS)
     if not server:
         raise ConnectionError_("the connection string has no Server=, so there's nothing to reach through the jump box")
@@ -242,7 +241,7 @@ def _odbc_through_jump(pairs: list[tuple[str, str]], jump: str, driver: str) -> 
                                "(Server=host,1433): the instance lookup can't go through the tunnel")
     if not port.strip().isdigit() and port:
         raise ConnectionError_(f"the server's port {port!r} isn't a number")
-    local = jumpbox.forward(jump, host.strip(), int(port or 1433))
+    local = network.forward(jump, host.strip(), int(port or 1433))
     out = [(k, f"tcp:127.0.0.1,{local}" if k.lower() in _SERVER_KEYS else v) for k, v in pairs]
     # the certificate is still checked against the server's own name (ODBC Driver 18 and later)
     family = _DRIVER_FAMILY.match(driver or "")
@@ -251,29 +250,96 @@ def _odbc_through_jump(pairs: list[tuple[str, str]], jump: str, driver: str) -> 
     return out
 
 
-def _url_through_jump(url, jump: str):
+def _url_through_jump(url, jump: str, network: Network):
     """A URL's host swapped for a tunnel through the jump box. Postgres keeps the host name (for its
     certificate check) and connects to hostaddr instead."""
-    from eyetable import jumpbox
-
     if not url.host:
         raise ConnectionError_("the URL has no host, so there's nothing to reach through the jump box")
     port = url.port or _DEFAULT_PORTS.get(url.get_backend_name())
     if not port:
         raise ConnectionError_(f"give the port in the URL ({url.drivername}://host:port/...) to go through a jump box")
-    local = jumpbox.forward(jump, url.host, int(port))
+    local = network.forward(jump, url.host, int(port))
     if url.get_backend_name() == "postgresql":
         return url.set(port=local).update_query_dict({"hostaddr": "127.0.0.1"})
     return url.set(host="127.0.0.1", port=local)
 
 
+# -- a tenant's connections (network.py): only settings known to do no more than connect to their host ------
+
+_TENANT_URLS = {"postgresql+psycopg", "mysql+pymysql", "mariadb+pymysql"}
+_TENANT_URL_SETTINGS = {"sslmode", "connect_timeout", "application_name", "charset"}
+_TENANT_ODBC_SETTINGS = {
+    "driver", "server", "database", "initial catalog", "uid", "user id", "user", "encrypt", "trustservercertificate",
+    "hostnameincertificate", "applicationintent", "multisubnetfailover", "app", "application name", "language",
+    "connection timeout", "connect timeout", "timeout", "mars_connection", "authentication", "columnencryption"}
+_PLAIN_HOST = re.compile(r"[A-Za-z0-9._:\-]+")
+
+
+def tenant_address(config: dict[str, Any]) -> tuple[str, int]:
+    """The host and port a tenant's connection goes to; refuses one that could do anything but connect
+    there (open a file on the server, sign in as the server, name a second address)."""
+    if "odbc" in config:
+        pairs = parse_odbc(config["odbc"])
+        names = [k.strip().lower() for k, _ in pairs]
+        bad = sorted({n for n in names if n not in _TENANT_ODBC_SETTINGS})
+        if bad or len(set(names)) != len(names):
+            raise ConnectionError_("the connection string has settings that can't be used here"
+                                   + (f": {', '.join(bad)}" if bad else " (one is given twice)"))
+        if not _DRIVER_FAMILY.match(_get(pairs, "driver") or ""):
+            raise ConnectionError_("use Driver={ODBC Driver 18 for SQL Server} here")
+        auth = (_get(pairs, "authentication") or "").lower()
+        if auth not in ("", "sqlpassword", "activedirectorypassword", "activedirectoryserviceprincipal"):
+            raise ConnectionError_(f"Authentication={auth} can't be used here")
+        address = re.sub(r"^tcp:", "", (_get(pairs, "server") or "").strip(), flags=re.I)
+        host, _, port = address.partition(",")
+        if "\\" in host:
+            raise ConnectionError_("give the server's port instead of an instance name (Server=host,1433)")
+        port = port.strip() or "1433"
+    else:
+        url = make_url(config["url"])
+        if url.drivername not in _TENANT_URLS:
+            raise ConnectionError_(f"{url.drivername}:// connections can't be used here: use postgresql://, mysql:// or a "
+                                   "SQL Server connection string")
+        bad = sorted(set(url.query) - _TENANT_URL_SETTINGS)
+        if bad:
+            raise ConnectionError_(f"the URL has settings that can't be used here: {', '.join(bad)}")
+        host, port = url.host or "", str(url.port or _DEFAULT_PORTS[url.get_backend_name()])
+    if not _PLAIN_HOST.fullmatch(host.strip()) or not port.isdigit():
+        raise ConnectionError_("the connection needs one plain host name (and port)")
+    return host.strip(), int(port)
+
+
+def _allowed(guard: Guard, where: tuple[str, int]) -> list[str]:
+    try:
+        return guard.check(*where)
+    except BlockedAddress as exc:
+        raise ConnectionError_(str(exc)) from None
+
+
+def _guard_url(engine: sa.Engine, guard: Guard, where: tuple[str, int] | None) -> None:
+    """Check each new connection's address as it's made, and for Postgres connect to the one checked."""
+    postgres = engine.dialect.name == "postgresql"
+
+    @sa.event.listens_for(engine, "do_connect")
+    def _checked(dialect, record, cargs, cparams):
+        found = _allowed(guard, where) if where else None
+        if postgres:
+            if found:
+                cparams["hostaddr"] = found[0]
+            # a server that asks who we are gets the password given for it, never the server's own sign-in
+            cparams.update(gssencmode="disable", require_auth="password,md5,scram-sha-256,none")
+
+
 def make_engine(config: dict[str, Any], password: str | None = None, login_timeout: int = 20,
-                fast: bool = False) -> tuple[sa.Engine, list[str]]:
+                fast: bool = False, network: Network | None = None) -> tuple[sa.Engine, list[str]]:
     """An engine for a (decrypted) connection config, and any warnings. `fast`: send many rows in one
     round trip on SQL Server (for loading into a destination). With config["jump"], the database is
     reached through that jump box (jumpbox.py)."""
     password = password if password is not None else config.get("password")
     warnings: list[str] = []
+    network = network or Network()
+    guard = network.guard
+    where = tenant_address(config) if guard else None
     if "odbc" in config:
         pairs = parse_odbc(config["odbc"])
         driver = _get(pairs, "driver")
@@ -282,7 +348,7 @@ def make_engine(config: dict[str, Any], password: str | None = None, login_timeo
             warnings.append(warning)
         pairs = [(k, use if k.lower() == "driver" else v) for k, v in pairs]
         if config.get("jump"):
-            pairs = _odbc_through_jump(pairs, config["jump"], use)
+            pairs = _odbc_through_jump(pairs, config["jump"], use, network)
         if password:
             pairs.append(("PWD", password))
         odbc = build_odbc(pairs)
@@ -292,20 +358,25 @@ def make_engine(config: dict[str, Any], password: str | None = None, login_timeo
             **({"fast_executemany": True} if fast else {}),
         )
         if config.get("entra"):
-            tokens, sign_in = entra.provider(), config["entra"]
+            tokens, sign_in = network.sign_ins(), config["entra"]
 
             @sa.event.listens_for(engine, "do_connect")
             def _with_token(dialect, record, cargs, cparams):  # a fresh token for every new connection
                 cparams["attrs_before"] = {entra.SQL_COPT_SS_ACCESS_TOKEN: entra.token_struct(tokens.token(**sign_in))}
                 return entra.connect_with_retry(dialect.loaded_dbapi, cargs, cparams)
+        if guard and not config.get("jump"):
+            sa.event.listen(engine, "do_connect", lambda *_: _allowed(guard, where) and None, insert=True)
         return engine, warnings
     url = make_url(config["url"])
     if password:
         url = url.set(password=password)
     if config.get("jump"):
-        url = _url_through_jump(url, config["jump"])
+        url = _url_through_jump(url, config["jump"], network)
     try:
-        return sa.create_engine(url, pool_pre_ping=True), warnings
+        engine = sa.create_engine(url, pool_pre_ping=True)
+        if guard:
+            _guard_url(engine, guard, None if config.get("jump") else where)
+        return engine, warnings
     except sa.exc.NoSuchModuleError:
         raise ConnectionError_(f"eyetable doesn't know {url.drivername}:// connections. {_FORMATS}") from None
     except ImportError as exc:

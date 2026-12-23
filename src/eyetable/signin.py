@@ -108,6 +108,8 @@ class SignIn:
         role = self.directory.role_of(email) if self.directory else None
         if role:
             return role
+        if self.directory and self.directory.people.knows(email):
+            return None  # disabled, or (with tenants) someone else's: the list doesn't let them back in
         domain = "@" + email.rsplit("@", 1)[-1] if "@" in email else None
         return "operator" if any(a == email or (a.startswith("@") and a == domain) for a in self.allowed) else None
 
@@ -198,7 +200,7 @@ class SignIn:
         if role is None:
             raise SignInError(f"{person.email} isn't a user of eyetable; ask an admin to add you", 403)
         if self.directory:
-            self.directory.store.touch_sign_in(person.email, person.provider, person.name)
+            self.directory.people.touch_sign_in(person.email, person.provider, person.name)
         return {**self.session_for(person), "role": role}
 
     def sign_in_password(self, email: str, password: str, new_password: str | None = None) -> dict[str, Any]:
@@ -209,7 +211,7 @@ class SignIn:
         if not self.directory:
             raise SignInError("signing in with a password isn't available on this server", 400)
         email = (email or "").strip().lower()
-        row = self.directory.store.get_password(email) if email else None
+        row = self.directory.people.get_password(email) if email else None
         role = self.role_of(email) if row else None
         stored = row["password_hash"] if row else None
         ok = pw.check_password(password or "", stored or _DUMMY_HASH)  # the same work whether or not they're a user
@@ -226,9 +228,9 @@ class SignIn:
                 pw.check_rules(new_password, email)
             except pw.PasswordError as exc:
                 raise SignInError(str(exc), 400) from None
-            self.directory.store.set_password(email, pw.hash_password(new_password), False)
+            self.directory.people.set_password(email, pw.hash_password(new_password), False)
         person = Person(email, "password", row.get("name"))
-        self.directory.store.touch_sign_in(email, "password", None)
+        self.directory.people.touch_sign_in(email, "password", None)
         return {**self.session_for(person), "role": role}
 
     # -- sessions -----------------------------------------------------------------

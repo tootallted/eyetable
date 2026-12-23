@@ -16,6 +16,9 @@ Creates eyetable's roles and database in a local Postgres, using .env:
                                   (EYETABLE_VIEWS_SCHEMA, default eyetable_views), may
                                   read the data schema, and nothing else: none of
                                   eyetable's own tables.
+  * EYETABLE_PROVISION_DATABASE_URL optional; the role that makes each tenant's database and
+                                  logins (see Tenants in the README). Use /postgres as its
+                                  database. It can open none of the databases it makes.
 Safe to re-run: existing roles get their passwords reset to match .env, an
 existing database is left alone, and grants are re-applied. Then run
 `eyetable init`.
@@ -56,6 +59,8 @@ $authorUrl = Get-EnvValue "EYETABLE_AUTHOR_DATABASE_URL" -Optional
 $author = if ($authorUrl) { Split-Url "EYETABLE_AUTHOR_DATABASE_URL" $authorUrl } else { $null }
 $limitedUrl = Get-EnvValue "EYETABLE_LIMITED_DATABASE_URL" -Optional
 $limited = if ($limitedUrl) { Split-Url "EYETABLE_LIMITED_DATABASE_URL" $limitedUrl } else { $null }
+$provisionUrl = Get-EnvValue "EYETABLE_PROVISION_DATABASE_URL" -Optional
+$provision = if ($provisionUrl) { Split-Url "EYETABLE_PROVISION_DATABASE_URL" $provisionUrl } else { $null }
 $viewsSchema = Get-EnvValue "EYETABLE_VIEWS_SCHEMA" -Optional
 if (-not $viewsSchema) { $viewsSchema = "eyetable_views" }
 if ($viewsSchema -notmatch '^[a-z_][a-z0-9_]*$') { throw "EYETABLE_VIEWS_SCHEMA must be lowercase letters, digits and _" }
@@ -148,6 +153,15 @@ try {
         }
         foreach ($sql in $sqls) { Invoke-Sql $main.Db $sql | Out-Null }
         Write-Host "role $a owns $viewsSchema and may read $schema; it can't reach eyetable's own tables"
+    }
+
+    if ($provision) {
+        foreach ($other in @($main, $reader, $limited, $author)) {
+            if ($other -and $other.User -eq $provision.User) { throw "EYETABLE_PROVISION_DATABASE_URL must use a role of its own" }
+        }
+        Set-Role $provision
+        Invoke-Sql "postgres" "ALTER ROLE $($provision.User) WITH CREATEDB CREATEROLE NOSUPERUSER" | Out-Null
+        Write-Host "role $($provision.User) may make databases and logins, for tenants"
     }
 } finally {
     Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue

@@ -581,9 +581,9 @@ def http_problem(exc: httpx.HTTPError) -> str:
 
 
 def probe(req: CurlRequest, config: dict[str, Any], secrets: dict[str, str], client: httpx.Client | None = None,
-          certificate: dict[str, Any] | None = None) -> tuple[httpx.Response, Any, list[dict[str, Any]]]:
+          certificate: dict[str, Any] | None = None, network: Any = None) -> tuple[httpx.Response, Any, list[dict[str, Any]]]:
     """Send the request once: (response, parsed body, records)."""
-    connector = CurlConnector({**config, "variables": dict(secrets), "client_cert": certificate}, client=client)
+    connector = CurlConnector({**config, "variables": dict(secrets), "client_cert": certificate}, client=client, network=network)
     try:
         request = connector.requests[REQUEST_NAME]
         response = connector._send(connector._build(request))
@@ -598,10 +598,10 @@ def probe(req: CurlRequest, config: dict[str, Any], secrets: dict[str, str], cli
 
 def plan(text: str, secret_key: str | None, client: httpx.Client | None = None, *, all_pages: bool = True,
          page_size: int | None = None, next_field: str | None = None, records_field: str | None = None,
-         certificate: dict[str, Any] | None = None) -> tuple[CurlPlan, dict[str, Any]]:
+         certificate: dict[str, Any] | None = None, network: Any = None) -> tuple[CurlPlan, dict[str, Any]]:
     """Check a command: what it requests, how it pages, and what its first page holds."""
     req, config, secrets = prepare(text, secret_key, certificate)
-    response, payload, _ = probe(req, config, secrets, client, certificate)
+    response, payload, _ = probe(req, config, secrets, client, certificate, network)
     paging = settle(req, config, response, payload, all_pages=all_pages, page_size=page_size,
                     next_field=next_field, records_field=records_field)
     records = paging.records

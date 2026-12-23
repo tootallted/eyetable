@@ -105,6 +105,9 @@ as a password manager: without it, those secrets can't be read. To replace it:
 4. Delete the `EYETABLE_SECRET_KEY_OLD` line. Keep a copy of the old key for as long
    as you keep database backups made before the change: they still need it.
 
+With [tenants](#tenants), this also covers the tenants' logins and keys. What a
+tenant's own eyetable stores is encrypted with that tenant's key, which stays as it is.
+
 `eyetable secrets status` shows how many secrets each key opens, and which settings
 sources may use. None of these commands shows a key or a secret.
 
@@ -1606,7 +1609,9 @@ password. Once you're in, the header shows:
 * the address you signed in with, and **with Google**, **with Microsoft** or
   **with password**
 * your role
-* **Users & customers**, for super admins, which opens the admin page
+* **Admin**, for super admins, which opens the admin page
+* the tenant, if the server has several (see [Tenants](#tenants)). A super admin
+  picks which one the tab shows
 * **Sign out**
 
 **Administrator: use the API token**, tucked under the sign-in buttons, connects
@@ -1619,7 +1624,7 @@ removed user's session stops working straight away.
 
 | Role | May |
 |---|---|
-| **Super admin** | everything, including the admin page (users and customers) |
+| **Super admin** | everything, including the admin page (tenants and users) |
 | **Power user** | everything else, including the things only they and super admins may do (below) |
 | **Developer** | load data, set natural keys and schedules, write models and views |
 | **Read-only** | look and query only. The page hides Load data and the load buttons, and the API refuses anything that would change something. |
@@ -1685,7 +1690,8 @@ the page but not the query window or models:
 2. Run `scripts/setup-postgres.ps1` as an administrator.
 3. Restart eyetable.
 
-**Customers.** These live in `eyetable.customers`, and
+**Customers.** For a server without tenants. With [tenants](#tenants), each
+customer is a tenant instead. Otherwise these live in `eyetable.customers`, and
 `eyetable.user_customers` says which customers each user belongs to. An admin
 belongs to every customer without being listed. Sources aren't tied to
 customers yet.
@@ -1825,6 +1831,71 @@ or a Microsoft ID token), and `GET /api/session` (who you are).
 `/api/gsheets`, `/api/gsheets/inspect`, reloads, the queue and group runs take
 `microsoft_token` next to `google_token`.
 
+### Tenants
+
+One server can serve several organizations. Each tenant gets an eyetable of its
+own: its own database, database logins, encryption key, sources, schedules, load
+queue, jump boxes and people. Your own organization is the **home** tenant, and
+its data stays exactly where it is.
+
+**Who gets where.** A person belongs to one tenant and always lands there,
+whatever they ask for. A super admin belongs to none: they pick a tenant in the
+header, and each browser tab can show a different one. People see only their own
+tenant's name, never who else is on the server.
+
+**Turning it on**, once, on the server:
+
+1. Add `EYETABLE_PROVISION_DATABASE_URL` to `.env`, as in `.env.example`, with a
+   password of its own. Back up `.env` and the database.
+2. Run `scripts/setup-postgres.ps1` as an administrator, and stop eyetable.
+3. Run `eyetable tenants setup --name "Your organization"`. It lists what will
+   change and asks first. Then it makes the shared directory (a small database of
+   tenants and people), copies your users there, and turns each customer into a
+   tenant that isn't set up yet.
+4. Start eyetable.
+
+Someone who was in one customer moves to that tenant, and can't use eyetable
+until it's set up. Someone in several stays in the home tenant, and is listed so
+you can choose: `eyetable tenants move ann@example.com "Acme"`.
+
+**Adding a tenant.** On the admin page, **Add tenant** (or **Set up**, for one on
+the list) makes everything in one step and starts it. **Show** it, then add its
+people below, each with a role and the tags they see. From the command line it's
+`eyetable tenants add "Acme"`, and `eyetable users add … --tenant "Acme"`.
+
+**Pausing a tenant** stops its sign-ins, webhooks and schedules at once. A load
+that's already running finishes. Its data stays, and **Resume** brings it back.
+eyetable never deletes a tenant's data.
+
+**API tokens.** A tenant's scripts and webhooks use a token from the admin page,
+which opens only that tenant with the role you give it. It's shown once and kept
+only as a hash. `EYETABLE_API_TOKEN` and `EYETABLE_HOOK_KEY` still work, for the
+home tenant; with the first, the header `X-Eyetable-Tenant: <id>` picks another.
+A tenant's published models have `/t/<code>` before their address.
+
+**What a tenant's eyetable can't do**, that the home one can:
+
+* load from folders on the server
+* use `${NAME}` settings from `.env`; its passwords are entered on the page
+* reach private addresses, such as the server itself or its network. A super
+  admin can allow one, as `host:port`, under **Addresses**. A tenant's own jump
+  box is reached the same way: its address must be public or allowed. What the
+  jump box connects to on its own network isn't restricted.
+* connect to anything but Postgres, MySQL and SQL Server
+
+**How it's kept apart.** No tenant's database logins may connect to another's
+database, the home one or the directory; Postgres refuses. Databases are named by
+number, not by customer. A front door sends each request to its tenant, and that
+tenant's eyetable then checks the caller again, against its own people only.
+`tests/test_tenants.py` signs in to one tenant and tries every API address there
+is, plainly and claiming to be another; `tests/test_tenants_pg.py` does the same
+to Postgres. Run both before changing anything here.
+
+**What they share.** The computer, the Postgres server, the server's email
+settings and one `EYETABLE_API_TOKEN`, which opens every tenant, so guard it. The
+tenants' logins and keys are in the directory, encrypted with
+`EYETABLE_SECRET_KEY`. Back up every `eyetable…` database, not just the first.
+
 ### Public access from the GitHub Pages page
 
 `scripts/run-public.ps1` makes the API on this PC reachable from the published
@@ -1926,7 +1997,9 @@ eyetable source add-postman shop .\shop.postman_collection.json `
 ```
 
 Tests run against SQLite and a mocked HTTP transport, so they need no Postgres
-server or network.
+server or network. A few check what Postgres itself refuses; they run only when
+`EYETABLE_TEST_PG_URL` is a superuser's URL on a **throwaway** server, since they
+drop databases named `eyetable_t<number>`, `eyetable_control` and `et_…`.
 
 ## Not built yet
 

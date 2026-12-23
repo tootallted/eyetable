@@ -56,7 +56,7 @@ class Microsoft:
 @pytest.fixture
 def microsoft(store):
     ms = Microsoft()
-    entra.set_provider(entra.EntraTokens(store, KEY, app_factory=ms.app))
+    store.network.entra = entra.EntraTokens(store, KEY, app_factory=ms.app)
     return ms
 
 
@@ -92,11 +92,11 @@ def test_an_interactive_string_becomes_a_sign_in(microsoft):
     assert dbconnect.prepare("Driver={ODBC Driver 18 for SQL Server};Server=x;Uid=u;Pwd=p;", KEY).config.get("entra") is None
 
 
-def test_every_connection_gets_a_fresh_token(microsoft, monkeypatch):
+def test_every_connection_gets_a_fresh_token(store, microsoft, monkeypatch):
     import pyodbc
     monkeypatch.setattr(pyodbc, "drivers", lambda: ["ODBC Driver 17 for SQL Server"])
     p = dbconnect.prepare(DATAVERSE, KEY)
-    engine, _ = dbconnect.make_engine(p.config)
+    engine, _ = dbconnect.make_engine(p.config, network=store.network)
     cparams: dict = {}
     dialect = type("Dialect", (), {"loaded_dbapi": FakeDbapi([])})()  # stands in for pyodbc
     with pytest.raises(entra.EntraSignInNeeded, match="sign in with Microsoft as ted.clark"):
@@ -114,7 +114,7 @@ def test_every_connection_gets_a_fresh_token(microsoft, monkeypatch):
 
 
 def test_signing_in(store, microsoft):
-    tokens = entra.provider()
+    tokens = store.network.entra
     request = entra.sign_in_request("ted.clark@healthhub.signetic.com", "tcp:signetic-healthhub-prod.crm.dynamics.com,5558")
     assert not tokens.signed_in(request["username"], request["authority"])
     started = tokens.start(**request)
@@ -142,7 +142,7 @@ def test_without_a_secret_key_nothing_is_kept(store, microsoft):
 
 def test_endpoints(store, microsoft):
     web = TestClient(create_app(Engine(store, environ={"EYETABLE_SECRET_KEY": KEY}), TOKEN))
-    entra.provider()._app_factory = microsoft.app  # create_app made a fresh one
+    store.network.entra._app_factory = microsoft.app  # create_app made a fresh one
     r = web.post("/api/db/inspect", headers=AUTH, json={"connection": DATAVERSE})
     assert r.status_code == 409
     detail = r.json()["detail"]

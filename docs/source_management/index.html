@@ -1354,7 +1354,7 @@
     'use strict';
     var SOURCE_NAME = /^[a-z][a-z0-9_]{0,62}$/;
     var ET_COLUMNS = ['ET_id', 'ET_timestamp', 'ET_source', 'ET_run_id', 'ET_isCurrent', 'ET_fromdate', 'ET_todate', 'ET_statement'];
-    var KEY_BASE = 'eyetable.apiBase', KEY_TOKEN = 'eyetable.apiToken';
+    var KEY_BASE = 'eyetable.apiBase', KEY_TOKEN = 'eyetable.apiToken', KEY_TENANT = 'eyetable.tenant';
 
     var state = { base: '', token: '', connected: false, sources: [], file: null, dest: 'new', selected: null, expanded: {} };
     var $ = function (id) { return document.getElementById(id); };
@@ -1440,6 +1440,8 @@
     // One call to the API. Network failures are marked so api() can retry them.
     function request(path, options) {
       var headers = Object.assign({ Authorization: 'Bearer ' + state.token }, options.headers || {});
+      var tenant = read('sessionStorage', KEY_TENANT);  // a super admin's choice; everyone else has just their own
+      if (tenant) headers['X-Eyetable-Tenant'] = tenant;
       return fetch(state.base.replace(/\/+$/, '') + path, Object.assign({}, options, { headers: headers }))
         .catch(function () {
           var err = new Error("Can't reach the eyetable API at " + state.base +
@@ -1451,6 +1453,10 @@
           return res.text().then(function (text) {
             var body = null;
             try { body = text ? JSON.parse(text) : null; } catch (e) {}
+            if (tenant && (res.status === 403 || res.status === 404 || res.status === 503) && body && /tenant|eyetable (is paused|isn.t)/.test(String(body.detail))) {
+              write('sessionStorage', KEY_TENANT, '');  // the tenant chosen before is paused or gone: back to the home one
+              return request(path, options);
+            }
             if (!res.ok) {
               var detail = body && body.detail, info = null;
               if (detail && typeof detail === 'object' && detail.message) { info = detail; detail = detail.message; }
@@ -5328,6 +5334,7 @@
     function forgetSession() {
       write('sessionStorage', KEY_SESSION, '');
       write('localStorage', KEY_SESSION, '');
+      write('sessionStorage', KEY_TENANT, '');  // the next person signing in here starts in their own
       renderSession();
     }
 
@@ -5346,7 +5353,7 @@
 
     var ROLE_NAMES = { admin: 'Super admin', power: 'Power user', operator: 'Developer', reader: 'Read-only' };
     var ROLE_WHAT = {
-      admin: 'Everything, including users and customers',
+      admin: 'Everything, including tenants and users',
       power: 'Everything but users: also saved passwords and keys, destinations, and deleting tables',
       operator: 'Load data, set keys and schedules, write models and views',
       reader: 'Look and query, but not change anything'
@@ -5373,10 +5380,26 @@
       } else {
         top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
       }
+      if (me.tenants && me.tenants.length > 1) {  // a super admin: which tenant's eyetable this tab shows
+        var pick = el('select', { 'aria-label': 'Tenant', title: 'Which tenant\u2019s eyetable this tab shows' });
+        me.tenants.forEach(function (t) {
+          var o = el('option', { value: String(t.id), text: t.name + (t.status === 'active' ? '' : t.status === 'paused' ? ' (paused)' : ' (not set up)') });
+          o.disabled = t.status !== 'active';
+          o.selected = !!(me.tenant && me.tenant.id === t.id);
+          pick.appendChild(o);
+        });
+        pick.addEventListener('change', function () {
+          write('sessionStorage', KEY_TENANT, pick.value);
+          location.reload();  // nothing of the tenant shown before stays on the page
+        });
+        top.appendChild(pick);
+      } else if (me.tenant) {
+        top.appendChild(el('span', { class: 'role', text: me.tenant.name, title: 'The organization you belong to' }));
+      }
       if (role) top.appendChild(el('span', { class: 'role', text: ROLE_NAMES[role] || role,
         title: (ROLE_WHAT[role] || '') + (me.limited ? '. You see ' + me.sees : '') }));
-      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Users & customers',
-        title: 'The admin page: who may sign in, their roles and customers' }));
+      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Admin',
+        title: 'The admin page: tenants, who may sign in, and their roles' }));
       if (me.email) {
         var out = el('button', { type: 'button', class: 'link', text: 'Sign out' });
         out.addEventListener('click', signOutSession);

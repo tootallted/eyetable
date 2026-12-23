@@ -315,6 +315,25 @@ class CustomerIn(BaseModel):
     name: str = Field(max_length=80)
 
 
+class TenantIn(BaseModel):
+    name: str = Field(max_length=80)
+
+
+class TenantChangeIn(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    paused: bool | None = None
+    allow: list[str] | None = Field(default=None, max_length=50)
+
+
+class TenantMoveIn(BaseModel):
+    tenant_id: int
+
+
+class TokenIn(BaseModel):
+    name: str = Field(max_length=80)
+    role: str = Field(default="power", max_length=16)
+
+
 class RouteIn(BaseModel):
     destination: str = Field(max_length=40)
 
@@ -408,16 +427,22 @@ def create_app(
     hook_key: str | None = None,
     signin: SignIn | None = None,
     author: Any = None,
+    tenant: Any = None,
 ) -> FastAPI:
+    """One eyetable: its API and pages, over `engine`'s store. `tenant` (tenants.TenantLink) makes it one of
+    several in this server: its people are its part of the shared directory, and the front door
+    (tenants.FrontDoor) sends it only the requests that are its own."""
     if not token:
         raise ValueError("an API token is required")
     store = engine.store
     queries = query_runner or QueryRunner(store)
     google = google or GoogleConnection(store, None, None, None)
     signin = signin or SignIn(token)  # with no users yet, only the API token gets in
-    directory = users_mod.Directory(store)
+    directory = users_mod.Directory(store, tenant.people if tenant else None)
     if signin.directory is None:
         signin.directory = directory  # who may sign in, and their role: the users table
+    # Signing in happens before anyone knows which tenant it's for, so it asks the whole directory
+    front = tenant.front if tenant else signin
     if sheet_fetch is None:
         def sheet_fetch(url: str, google_token: Any = None):
             # `google_token`: the caller's Google token, or {"google": ..., "microsoft": ...} (sign_ins)
@@ -456,6 +481,7 @@ def create_app(
     @app.middleware("http")
     async def limit_and_harden(request: Request, call_next):
         ip = client_ip(request)
+        refused = getattr(request.state, "refused", None)  # by the front door; answered here, with CORS headers
         if request.url.path.startswith("/api/") or request.url.path == "/hook":
             wait = auth_failures.blocked(ip)
             if wait and request.method != "OPTIONS":
@@ -469,7 +495,8 @@ def create_app(
                 if wait:
                     return too_many(wait, "uploads")
         try:
-            response = await call_next(request)
+            response = JSONResponse({"detail": refused[1]}, status_code=refused[0]) if refused and request.method != "OPTIONS" \
+                else await call_next(request)
         except Exception as exc:
             # Answered here, inside CORS: a crash that reaches the server's own 500
             # has no CORS headers, and the page can only say the API is unreachable.
@@ -486,7 +513,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=cors_origins if cors_origins is not None else DEFAULT_CORS_ORIGINS,
         allow_methods=["GET", "POST", "PUT", "DELETE"],
-        allow_headers=["Authorization", "Content-Type", "X-Hook-Key"],
+        allow_headers=["Authorization", "Content-Type", "X-Hook-Key", "X-Eyetable-Tenant"],
         allow_private_network=True,  # Chrome asks before a public https page may call http://localhost
     )
 
@@ -500,6 +527,13 @@ def create_app(
             request.state.user = None  # the API token: no one in particular, with an admin's rights
             request.state.role = "admin"
             request.state.scope = None
+            return
+        own = tenant.token(given) if tenant and given else None
+        if own:  # one of this tenant's API tokens, with the role it was made for
+            request.state.user, request.state.role, request.state.scope = f"API token: {own['name']}", own["role"], None
+            refused = users_mod.allowed_for(own["role"], request.method, request.url.path)
+            if refused:
+                raise HTTPException(403, refused)
             return
         person = signin.check_session(given) if given else None
         if person is None:
@@ -595,7 +629,7 @@ def create_app(
     @app.get("/api/signin")
     def signin_options() -> dict[str, Any]:
         """Whether the page may offer signing in with Google or Microsoft (nothing here is secret)."""
-        return signin.options()
+        return front.options()
 
     @app.post("/api/session")
     def start_session(body: SessionIn, request: Request) -> dict[str, Any]:
@@ -603,10 +637,10 @@ def create_app(
         session token to use in place of the API token."""
         try:
             if body.provider == "password":
-                return signin.sign_in_password(body.email or "", body.password or "", body.new_password)
+                return front.sign_in_password(body.email or "", body.password or "", body.new_password)
             if not body.token:
                 raise SignInError("no sign-in token was sent", 400)
-            return signin.sign_in(body.provider, body.token)
+            return front.sign_in(body.provider, body.token)
         except SignInError as exc:
             if exc.status in (401, 403):
                 auth_failures.hit(client_ip(request))
@@ -642,17 +676,19 @@ def create_app(
         if _time.monotonic() - recent_resets.get(email, -1e9) < 60:  # at most one a minute per address
             return reply
         recent_resets[email] = _time.monotonic()
-        if store.get_user_role(email) is None:  # not a user, or disabled: nothing is sent
+        people = front.directory.people
+        if people.get_user_role(email) is None:  # not a user, or disabled: nothing is sent
             return reply
         token_, hashed = passwords.new_reset_token()
-        store.add_password_reset(hashed, email, dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=passwords.RESET_MINUTES))
+        people.add_password_reset(hashed, email, dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=passwords.RESET_MINUTES))
         send_mail(email, passwords.reset_email(page_url_of(request, body.page_url), token_, email))
         return reply
 
     @app.post("/api/password/reset")
     def reset_password(body: ResetIn, request: Request) -> dict[str, Any]:
         """Choose a new password with a reset link's token, and sign in."""
-        email = store.use_password_reset(passwords.token_hash(body.token))
+        people = front.directory.people
+        email = people.use_password_reset(passwords.token_hash(body.token))
         if email is None:
             auth_failures.hit(client_ip(request))
             raise HTTPException(400, "this link has expired or was already used; ask for a new one with Forgot password")
@@ -660,16 +696,16 @@ def create_app(
             passwords.check_rules(body.new_password, email)
         except passwords.PasswordError as exc:
             raise HTTPException(400, str(exc)) from None
-        if store.get_user_role(email) is None:
+        if people.get_user_role(email) is None:
             raise HTTPException(403, f"{email} can't sign in at the moment; ask an admin")
-        store.set_password(email, passwords.hash_password(body.new_password), False)
-        return signin.sign_in_password(email, body.new_password)
+        people.set_password(email, passwords.hash_password(body.new_password), False)
+        return front.sign_in_password(email, body.new_password)
 
     def give_temporary_password(email: str, request: Request, page_url: str | None, reset: bool) -> dict[str, Any]:
         """A new temporary password for the user, emailed to them; if email can't be sent, the admin
         is given it to pass on."""
         temp = passwords.temporary_password()
-        store.set_password(email, passwords.hash_password(temp), True)
+        directory.people.set_password(email, passwords.hash_password(temp), True)
         try:
             send_mail(email, passwords.welcome_email(email, temp, page_url_of(request, page_url), reset=reset))
             return {"emailed": True}
@@ -690,7 +726,9 @@ def create_app(
                 "sees": scope_of(request).access.describe() if scope_of(request) else "everything",
                 "sees_nothing": bool(scope_of(request) and scope_of(request).access.nothing),
                 "customers": [c for c in directory.customers() if me is None or c["id"] in me["customers"]]
-                if (me or not person) else []}
+                if (me or not person) else [],
+                "tenant": tenant.describe() if tenant else None,
+                "tenants": tenant.all() if tenant and request.state.role == "admin" else []}
 
     auth = [Depends(authorized)]
 
@@ -710,6 +748,7 @@ def create_app(
                                    # each loaded table's tags, so the page can say how many tables a choice shows
                                    "table_tags": [sorted(t) for t in loaded], "tags": [t for t, _ in store.all_tags()],
                                    "untagged": sorted(s.name for s in store.list_sources() if s.name not in store.tags_by_source()),
+                                   "tenant": tenant.describe() if tenant else None,
                                    "roles": list(users_mod.ROLES),
                                    "role_names": users_mod.ROLE_NAMES, "role_what": users_mod.ROLE_WHAT})
 
@@ -741,6 +780,57 @@ def create_app(
     @app.delete("/api/admin/users/{email}", dependencies=auth)
     def admin_remove_user(email: str) -> dict[str, Any]:
         return users_call(lambda: {"removed": directory.remove_user(email)})
+
+    # -- tenants (tenants.py): super admins only, like everything under /api/admin ------------------
+
+    def tenants_call(fn: Callable[[], Any]) -> Any:
+        if tenant is None:
+            raise HTTPException(409, "this eyetable serves one organization; on the server, eyetable tenants setup makes it serve several")
+        return users_call(fn)
+
+    @app.get("/api/admin/tenants", dependencies=auth)
+    def admin_tenants() -> dict[str, Any]:
+        return tenants_call(lambda: {"tenants": tenant.server.list(), "can_create": tenant.server.can_create})
+
+    @app.post("/api/admin/tenants", dependencies=auth)
+    def admin_add_tenant(body: TenantIn) -> dict[str, Any]:
+        """Add a tenant, and make its eyetable: a database, logins and encryption key of its own."""
+        return tenants_call(lambda: tenant.server.add(body.name))
+
+    @app.post("/api/admin/tenants/{tenant_id}/create", dependencies=auth)
+    def admin_create_tenant(tenant_id: int) -> dict[str, Any]:
+        """Make the eyetable of a tenant that has none yet."""
+        return tenants_call(lambda: tenant.server.create(tenant_id))
+
+    @app.put("/api/admin/tenants/{tenant_id}", dependencies=auth)
+    def admin_change_tenant(tenant_id: int, body: TenantChangeIn) -> dict[str, Any]:
+        """Rename a tenant, pause it (nobody signs in, nothing loads, its data stays) or resume it, or say
+        which private addresses its sources may reach."""
+        return tenants_call(lambda: tenant.server.change(tenant_id, body.name, body.paused, body.allow))
+
+    @app.delete("/api/admin/tenants/{tenant_id}", dependencies=auth)
+    def admin_remove_tenant(tenant_id: int) -> dict[str, Any]:
+        """Take a tenant that has no eyetable and no people off the list. Never deletes data."""
+        return tenants_call(lambda: {"removed": tenant.server.control.remove_tenant(tenant_id)})
+
+    @app.put("/api/admin/users/{email}/tenant", dependencies=auth)
+    def admin_move_user(email: str, body: TenantMoveIn) -> dict[str, Any]:
+        """Put someone in another tenant; what they see there starts from nothing."""
+        return tenants_call(lambda: tenant.server.control.move_user(email, body.tenant_id) or {"moved": email})
+
+    @app.get("/api/admin/tokens", dependencies=auth)
+    def admin_tokens() -> list[dict[str, Any]]:
+        """This tenant's API tokens, for scripts and webhooks (the tokens themselves aren't kept)."""
+        return tenants_call(lambda: tenant.server.control.list_tokens(tenant.id))
+
+    @app.post("/api/admin/tokens", dependencies=auth)
+    def admin_add_token(body: TokenIn, request: Request) -> dict[str, Any]:
+        return tenants_call(lambda: {"token": tenant.server.control.add_token(
+            tenant.id, body.name, users_mod.parse_role(body.role), user_of(request))})
+
+    @app.delete("/api/admin/tokens/{token_id}", dependencies=auth)
+    def admin_remove_token(token_id: int) -> dict[str, Any]:
+        return tenants_call(lambda: tenant.server.control.remove_token(tenant.id, token_id) or {"removed": token_id})
 
     @app.post("/api/admin/customers", dependencies=auth)
     def admin_add_customer(body: CustomerIn) -> dict[str, Any]:
@@ -958,7 +1048,7 @@ def create_app(
                        kind=c.get("kind"), label=c.get("label"), tables=len(dbconnect.db_tables(c)))
             if c.get("entra"):
                 sign_in = c["entra"]
-                out["entra"] = {**sign_in, "signed_in": entra.provider().signed_in(sign_in["username"], sign_in["authority"])}
+                out["entra"] = {**sign_in, "signed_in": entra_tokens.signed_in(sign_in["username"], sign_in["authority"])}
         elif src.type == "curl":
             cert = c.get("client_cert")
             identity = None
@@ -985,7 +1075,7 @@ def create_app(
                        filename=uploads[0].filename if uploads else None)
             if c.get("pattern"):
                 try:
-                    files = filesets.matching_files(c.get("folder", ""), c["pattern"])
+                    files = filesets.matching_files(c.get("folder", ""), c["pattern"], engine.server_files)
                     out.update(files=filesets.describe_files(files), file_count=len(files), files_error=None)
                 except filesets.FileSetProblem as exc:
                     out.update(files=[], file_count=0, files_error=str(exc))
@@ -1192,8 +1282,10 @@ def create_app(
     from eyetable.destinations import Destinations, DestinationError
 
     dests = Destinations(store, engine.secret_key)
-    jumps = jumpbox.JumpHosts(store, engine.secret_key)
-    jumpbox.use(jumps)  # database connections (dbconnect.make_engine) ask it for tunnels
+    # What this eyetable's connections go through (network.py). They're its own: a server holds one for each tenant.
+    jumps = jumpbox.JumpHosts(store, engine.secret_key, store.network.guard)
+    entra_tokens = entra.EntraTokens(store, engine.secret_key, os.environ.get("EYETABLE_ENTRA_CLIENT_ID"))
+    store.network.jumps, store.network.entra = jumps, entra_tokens
 
     def dest_call(fn: Callable[[], Any]) -> Any:
         try:
@@ -1285,9 +1377,11 @@ def create_app(
         except QueryError as exc:
             raise HTTPException(400, str(exc)) from None
 
+    prefix = tenant.prefix if tenant else ""  # before a published model's address, which has no sign-in to say whose it is
+
     def model_api(row, role: str | None) -> dict[str, Any]:
         """The model's API: on or off, its path, and (for power users) its key."""
-        out: dict[str, Any] = {"enabled": bool(row.api_enabled), "path": f"/api/models/{row.name}/rows",
+        out: dict[str, Any] = {"enabled": bool(row.api_enabled), "path": f"{prefix}/api/models/{row.name}/rows",
                                "page_size": modeling.PAGE_SIZE, "query": row.api_query}
         if row.api_enabled and row.api_key and users_mod.is_power(role):
             out["key"] = decrypt_secrets({"k": row.api_key}, engine.secret_key)["k"]
@@ -1366,6 +1460,8 @@ def create_app(
         if not query:
             raise HTTPException(409, "this model's API has nothing picked to return; publish it again from the model window")
 
+        here = request.url.replace(path=prefix + request.url.path)
+
         def go() -> dict[str, Any]:
             model = compile_model(row.sql, row.destination)
             sql = modeling.query_page_sql(model, model["dialect"], query["dimensions"], query["measures"], page)
@@ -1377,8 +1473,8 @@ def create_app(
                 "model": row.name, "grouped_by": query["dimensions"], "aggregates": query["measures"],
                 "page": page, "page_size": modeling.PAGE_SIZE, "columns": result.columns,
                 "row_count": len(rows), "from_row": first + 1 if rows else None, "to_row": first + len(rows) if rows else None,
-                "next": str(request.url.include_query_params(page=page + 1)) if more else None,
-                "previous": str(request.url.include_query_params(page=page - 1)) if page > 1 else None,
+                "next": str(here.include_query_params(page=page + 1)) if more else None,
+                "previous": str(here.include_query_params(page=page - 1)) if page > 1 else None,
                 "rows": rows,
             }
         return model_call(go)
@@ -1601,8 +1697,6 @@ def create_app(
             raise sheet_error(exc) from None
         return jsonable_encoder(load)
 
-    entra.set_provider(entra.EntraTokens(store, engine.secret_key, os.environ.get("EYETABLE_ENTRA_CLIENT_ID")))
-
     def problem(exc: ValueError) -> HTTPException:
         """A refusal for the page: a needed Microsoft sign-in says for whom, so the page can offer it."""
         if isinstance(exc, entra.EntraSignInNeeded):
@@ -1618,14 +1712,14 @@ def create_app(
                 or not re.fullmatch(r"https://[A-Za-z0-9.\-]+/\.default", body.scope):
             raise HTTPException(400, "that isn't a Microsoft sign-in eyetable makes")
         try:
-            return jsonable_encoder(entra.provider().start(body.username, body.scope, body.authority))
+            return jsonable_encoder(entra_tokens.start(body.username, body.scope, body.authority))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.get("/api/entra/sign-in/{flow_id}", dependencies=auth)
     def entra_sign_in_status(flow_id: str) -> dict[str, Any]:
         try:
-            return jsonable_encoder(entra.provider().status(flow_id))
+            return jsonable_encoder(entra_tokens.status(flow_id))
         except KeyError as exc:
             raise HTTPException(404, str(exc).strip("'\"")) from None
 
@@ -1798,6 +1892,9 @@ def create_app(
         header = request.headers.get("authorization", "")
         if not given and header.lower().startswith("bearer "):
             given = header[7:].strip()
+        own = tenant.token(given) if tenant and given else None
+        if own and own["role"] != "reader":
+            return
         keys = [k for k in (hook_key, token) if k]
         if not given or not any(secrets.compare_digest(given.encode(), k.encode()) for k in keys):
             auth_failures.hit(client_ip(request))
@@ -1920,7 +2017,7 @@ def create_app(
     def match_files(body: FilesIn) -> dict[str, Any]:
         """The files in a folder on the server that match a pattern (before saving it to a source)."""
         try:
-            files = filesets.matching_files(body.folder, body.pattern)
+            files = filesets.matching_files(body.folder, body.pattern, engine.server_files)
         except filesets.FileSetProblem as exc:
             raise HTTPException(400, str(exc)) from None
         return jsonable_encoder({"files": filesets.describe_files(files), "count": len(files),
@@ -1939,6 +2036,8 @@ def create_app(
         if not uploads:
             return {"folder": None, "pattern": None, "found": False, "searched": []}
         up = uploads[0]
+        if not engine.server_files:  # a tenant's: the server's own folders aren't looked through
+            return {"folder": None, "pattern": up.filename, "found": False, "searched": []}
         path = filesets.find_upload(up.filename, up.size_bytes, up.sha256)
         return {"folder": str(path.parent) if path else None, "pattern": path.name if path else up.filename,
                 "found": bool(path), "searched": [str(r) for r in filesets.search_roots()]}
@@ -2036,7 +2135,7 @@ def create_app(
             power_only(request, users_mod._CONNECT)
         try:
             result, _ = curl_plan(body.curl, engine.secret_key, client=curl_client,
-                                  certificate=body.client_certificate(), **body.paging())
+                                  certificate=body.client_certificate(), network=store.network, **body.paging())
         except (ValueError, KeyError) as exc:
             raise HTTPException(400, str(exc).strip("'\"")) from None
         out = jsonable_encoder(result)
@@ -2080,7 +2179,7 @@ def create_app(
             if body.jump:
                 jumps.jump(body.jump)  # it exists
                 prepared.config["jump"] = body.jump
-            db_engine, warnings = dbconnect.make_engine(prepared.config, prepared.password)
+            db_engine, warnings = dbconnect.make_engine(prepared.config, prepared.password, network=store.network)
             try:
                 objects = dbconnect.list_objects(db_engine)
             finally:
@@ -2277,4 +2376,5 @@ def create_app(
             return FileResponse(page.parent / "msal-redirect.html")
 
     app.state.group_runner = groups
+    app.state.store = store
     return app
