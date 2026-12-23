@@ -23,6 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
+import sqlglot
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,7 +38,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import audit, dbconnect, entra, filesets, hooks, jumpbox, keys, lineage, modeling, targets
+from eyetable import audit, cubes, dbconnect, entra, filesets, hooks, jumpbox, keys, lineage, modeling, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -372,6 +373,21 @@ class ModelApiIn(BaseModel):
     measures: list["ModelMeasureIn"] | None = Field(default=None, max_length=50)
 
 
+class ModelFastIn(BaseModel):
+    enabled: bool | None = None
+    keep: list[str] | None = Field(default=None, max_length=20)  # columns to keep totals by, besides those eyetable picks
+
+
+class ModelLimitsIn(BaseModel):
+    fields: list[str] = Field(default_factory=list, max_length=8)  # the columns people's row limits go by; none: no limits
+
+
+class ModelRulesIn(BaseModel):
+    # each: a column -> the values they see (null among them: blank), or null for every value. A row is seen
+    # if any one of these lets it through
+    rules: list[dict[str, list[str | int | float | bool | None] | None]] = Field(default_factory=list, max_length=50)
+
+
 class ModelQueryIn(BaseModel):
     dimensions: list[str] = Field(default_factory=list, max_length=50)
     measures: list[ModelMeasureIn] = Field(default_factory=list, max_length=50)
@@ -610,7 +626,8 @@ def create_app(
             return any(i["id"] == value and scope.source(i["source"]) for i in load_queue.list())
         if about == "model":
             row = store.get_model(value.strip().lower())
-            return row is not None and sees_model(scope, row.sql, row.destination)
+            return row is not None and (sees_model(scope, row.sql, row.destination)
+                                        or request.method != "DELETE" and bool(limits_of(request, row)))
         if about == "object":
             return f"{queries.views_schema}.{value}" in queries.readable(scope.tables())
         return False
@@ -630,6 +647,18 @@ def create_app(
         if destination != "eyetable":
             return bool(refs) and all(scope.table(r, destination) for r in refs)
         return bool(refs) and set(refs) <= queries.readable(scope.tables())
+
+    def limits_of(request: Request, row: Any) -> list[dict[str, Any]] | None:
+        """The rows of a model someone sees (modeling.conditions): None for all of them. A model with row limits
+        shows nothing to anyone but power users until they're given some."""
+        if not row.limit_by or users_mod.is_power(getattr(request.state, "role", None)):
+            return None
+        given = store.model_rules(row.name).get((user_of(request) or "").lower()) or []
+        return [{f: rule[f] for f in row.limit_by} for rule in given if set(row.limit_by) <= set(rule)]
+
+    def sees_all_tables(request: Request, row: Any) -> bool:
+        """Whether someone sees a model's tables themselves, not just the rows they were given of it."""
+        return scope_of(request) is None or sees_model(scope_of(request), row.sql, row.destination)
 
     def power_only(request: Request, what: str) -> None:
         """Refuse a developer, for what depends on more than the address (users.POWER_ONLY has the rest)."""
@@ -820,7 +849,9 @@ def create_app(
 
     @app.delete("/api/admin/users/{email}", dependencies=auth)
     def admin_remove_user(email: str) -> dict[str, Any]:
-        return users_call(lambda: {"removed": directory.remove_user(email)})
+        out = users_call(lambda: {"removed": directory.remove_user(email)})
+        store.forget_person(email)
+        return out
 
     # -- tenants (tenants.py): super admins only, like everything under /api/admin ------------------
 
@@ -1413,6 +1444,62 @@ def create_app(
             return queries.run(sql, limit, file_aliases(scope), scope.tables() if scope else None)
         return destquery.run(store, destination, sql, limit, queries.timeout_ms / 1000)
 
+    def model_sources(row: Any) -> set[str] | None:
+        """The sources that load a model's tables; None if one is a view or something else no source loads."""
+        try:
+            dialect, real, db_store = model_db(row.destination)
+            refs = {real(r) for r in modeling.table_refs(row.sql, dialect)}
+        except (HTTPException, modeling.ModelError):
+            return None
+        out: set[str] = set()
+        refs_left = set(refs)
+        for src in store.list_sources():
+            if ((src.config or {}).get("destination") or "eyetable") == row.destination:
+                for table in access_mod._tables(store, src):
+                    found = refs & {table, db_store.current_view(table)}
+                    if found:
+                        out.add(src.name)
+                        refs_left.difference_update(found)
+        return out if not refs_left else None
+
+    def model_run(sql: str, destination: str, limit: int, seconds: float) -> Any:
+        from eyetable import destquery
+
+        if destination == "eyetable":
+            return queries.run(sql, limit, file_aliases(), most=cubes.MOST_ROWS, timeout_s=seconds)
+        return destquery.run(store, destination, sql, limit, seconds, most=cubes.MOST_ROWS)
+
+    fast = cubes.FastModels(store, lambda row: compile_model(row.sql, row.destination), model_run, model_sources,
+                            lambda: any(i["status"] in ("queued", "running") for i in load_queue.list()))
+    app.state.fast_models = fast
+
+    def ask_model(request: Request, row: Any, dimensions: list[str], measures: list[dict[str, Any]],
+                  filters: list[dict[str, Any]] | None = None, order: list[dict[str, str]] | None = None, limit: int = 1000,
+                  page: int | None = None) -> dict[str, Any]:
+        """What anyone asks of a model, whichever way they ask it: only the rows they may see, each table's row
+        counted once, from the kept totals when those can answer (cubes.py)."""
+        limits = limits_of(request, row)
+
+        def kept(cube: dict[str, Any], dialect: str) -> Any:
+            tree = cubes.answer(cube, dialect, dimensions, measures, filters, order, limits,
+                                lambda name: store.qualified(store.ref(store.meta_schema, name)))
+            return modeling.page_of(tree, page, limit) if tree is not None and page else tree
+
+        found = fast.ask(row, kept, limit)
+        sql = None
+        if found is None:
+            model = compile_model(row.sql, row.destination)
+            if page:
+                tree = sqlglot.parse_one(modeling.query_sql(model, model["dialect"], dimensions, measures, filters, order, limits),
+                                         read=modeling.SQLGLOT_DIALECT.get(model["dialect"], model["dialect"]))
+                sql = modeling.page_of(tree, page, limit).sql(dialect=modeling.SQLGLOT_DIALECT.get(model["dialect"], model["dialect"]))
+            else:
+                sql = modeling.query_sql(model, model["dialect"], dimensions, measures, filters, order, limits)
+            # someone given rows of a model needn't see its tables; the model's own SQL and their limits hold them to those rows
+            scope = scope_of(request) if sees_all_tables(request, row) else None
+            found = fast.remembered(row, sql, limit, lambda: run_model_sql(sql, row.destination, limit, scope))
+        return {"result": found[0], "as_of": found[1], "sql": sql if sees_all_tables(request, row) else None}
+
     def model_call(fn: Callable[[], Any]) -> Any:
         try:
             return jsonable_encoder(fn())
@@ -1431,9 +1518,20 @@ def create_app(
             out["key"] = decrypt_secrets({"k": row.api_key}, engine.secret_key)["k"]
         return out
 
+    def fast_view(row: Any) -> dict[str, Any]:
+        """Whether a model's totals are kept, since when, and by which columns."""
+        k = store.get_model_fast(row.name)
+        if k is None:
+            return {"enabled": True, "state": "waiting", "keep": [], "built_at": None, "problem": None, "by": [], "left_out": []}
+        cube = k.cube if k.sql == row.sql else None
+        return {"enabled": k.enabled, "state": "waiting" if k.enabled and k.stale else k.state or "waiting", "problem": k.problem,
+                "keep": k.keep or [], "built_at": k.built_at if cube else None, "took_ms": k.took_ms,
+                "by": [{"table": (cube.get("labels") or {}).get(p["table"], p["table"]), "columns": list(p["dims"]), "rows": p["rows"]}
+                       for p in (cube or {}).get("parts", [])], "left_out": (cube or {}).get("left_out", [])}
+
     def model_view(row, role: str | None = None) -> dict[str, Any]:
         out = {"name": row.name, "destination": row.destination, "sql": row.sql, "created_by": row.created_by,
-               "created_at": row.created_at, "updated_at": row.updated_at, "api": model_api(row, role)}
+               "created_at": row.created_at, "updated_at": row.updated_at, "api": model_api(row, role), "limit_by": row.limit_by or [], "fast": fast_view(row)}
         try:
             out.update(compile_model(row.sql, row.destination), problem=None)
         except (modeling.ModelError, HTTPException) as exc:  # e.g. a table it joins was dropped
@@ -1449,14 +1547,105 @@ def create_app(
     @app.get("/api/models", dependencies=auth)
     def list_models(request: Request) -> list[dict[str, Any]]:
         """Every model: its name, the database it's on, and its SQL."""
-        return jsonable_encoder([{"name": r.name, "destination": r.destination, "sql": r.sql, "created_by": r.created_by,
-                                  "updated_at": r.updated_at} for r in store.list_models()
-                                 if scope_of(request) is None or sees_model(scope_of(request), r.sql, r.destination)])
+        out = []
+        for r in store.list_models():
+            whole = sees_all_tables(request, r)
+            if whole or limits_of(request, r):
+                out.append({"name": r.name, "destination": r.destination, "sql": r.sql if whole else None, "created_by": r.created_by,
+                            "updated_at": r.updated_at, "limit_by": r.limit_by or []})
+        return jsonable_encoder(out)
 
     @app.get("/api/models/{name}", dependencies=auth)
     def get_model(name: str, request: Request) -> dict[str, Any]:
         """A model's tables (each with its row identity) and its fields, named <table>_<column>."""
-        return model_view(get_model_row(name), getattr(request.state, "role", None))
+        row = get_model_row(name)
+        return shown_model(request, row, model_view(row, getattr(request.state, "role", None)))
+
+    def shown_model(request: Request, row: Any, out: dict[str, Any]) -> dict[str, Any]:
+        """A model as someone may see it: for someone given some of its rows, its columns, not what it's made of."""
+        limits = limits_of(request, row)
+        out["sees"] = "every row" if limits is None else audit.rows_said(limits)
+        if not sees_all_tables(request, row):
+            out.update(sql=None, flat_sql=None, tables=[{**t, "ref": t["label"]} for t in out["tables"]],
+                       fast={**out["fast"], "problem": None})
+        return out
+
+    @app.post("/api/models/{name}/fast", dependencies=auth)
+    def model_fast(name: str, body: ModelFastIn) -> dict[str, Any]:
+        """Refresh a model's kept totals now (it's done in the background, in a moment), turn them on or off, or
+        say which columns to keep them by besides those eyetable picks."""
+        row = get_model_row(name)
+        values: dict[str, Any] = {"stale": True}
+        if body.enabled is not None:
+            values["enabled"] = body.enabled
+        if body.keep is not None:
+            known = {f["name"].lower(): f["name"] for f in model_call(lambda: compile_model(row.sql, row.destination))["fields"]}
+            wrong = [k for k in body.keep if k.lower() not in known]
+            if wrong:
+                raise HTTPException(400, f"the model has no column {', '.join(wrong)}")
+            values["keep"] = [known[k.lower()] for k in dict.fromkeys(body.keep)]
+        store.save_model_fast(row.name, **values)
+        return jsonable_encoder(fast_view(row))
+
+    @app.get("/api/models/{name}/limits", dependencies=auth)
+    def model_limits(name: str, request: Request) -> dict[str, Any]:
+        """The columns a model's row limits go by, the combinations of their values there are, and the rows each
+        person sees. Power users and super admins see every row."""
+        power_only(request, "seeing which rows of a model people see")
+        row = get_model_row(name)
+        rules = store.model_rules(row.name)
+        people = [{"email": u["email"], "name": u.get("name"), "role": u["role"], "rules": rules.get(u["email"], []),
+                   "sees_tables": tables_seen(u, row)}
+                  for u in directory.users() if not users_mod.is_power(u["role"])]
+        out: dict[str, Any] = {"fields": row.limit_by or [], "people": people, "values": [], "more": False, "problem": None}
+        if row.limit_by:
+            try:
+                got = ask_model(request, row, row.limit_by, [], limit=MAX_LIMIT)["result"]
+                out.update(values=[[_json_safe(v) for v in r] for r in got.rows], more=got.truncated)
+            except (modeling.ModelError, QueryError, HTTPException) as exc:
+                out["problem"] = str(getattr(exc, "detail", None) or exc)
+        return jsonable_encoder(out)
+
+    def tables_seen(user: dict[str, Any], row: Any) -> bool:
+        """Whether someone could look past a model's row limits, at its tables themselves."""
+        access = directory.access_of(user["email"], user["role"])
+        return not access.limited or sees_model(access_mod.Scope(store, access), row.sql, row.destination)
+
+    @app.put("/api/models/{name}/limits", dependencies=auth)
+    def set_model_limits(name: str, body: ModelLimitsIn, request: Request) -> dict[str, Any]:
+        """Choose the columns a model's row limits go by. Taking one away, or adding one, clears what people were
+        given: a rule made for other columns could show too much."""
+        row = get_model_row(name)
+        known = {f["name"].lower(): f for f in model_call(lambda: compile_model(row.sql, row.destination))["fields"]}
+        wrong = [f for f in body.fields if f.lower() not in known]
+        if wrong:
+            raise HTTPException(400, f"the model has no column {', '.join(wrong)}")
+        fields = [known[f.lower()]["name"] for f in dict.fromkeys(body.fields)]
+        if [f for f in fields if not cubes.groupable(known[f.lower()])]:
+            raise HTTPException(400, "row limits go by columns of text, numbers, dates or yes/no")
+        if set(fields) != set(row.limit_by or []):
+            for email in store.model_rules(row.name):
+                store.save_model_rules(row.name, email, [])
+            store.set_model_limits(row.name, fields)
+            store.save_model_fast(row.name, stale=True)
+        return model_limits(name, request)
+
+    @app.put("/api/models/{name}/limits/{email}", dependencies=auth)
+    def set_model_rules(name: str, email: str, body: ModelRulesIn) -> dict[str, Any]:
+        """The rows one person sees of a model; no rules: none."""
+        row = get_model_row(name)
+        if not row.limit_by:
+            raise HTTPException(409, "choose the columns the model's row limits go by first")
+        if directory.user(email) is None:
+            raise HTTPException(404, f"{email} isn't a user")
+        rules = []
+        for rule in body.rules:
+            if set(rule) != set(row.limit_by):
+                raise HTTPException(400, f"each rule says what is seen of {' and '.join(row.limit_by)}")
+            if all(v is None or v for v in rule.values()):  # a column with no value ticked lets nothing through
+                rules.append({f: rule[f] for f in row.limit_by})
+        store.save_model_rules(row.name, email, rules)
+        return {"email": email.strip().lower(), "rules": rules}
 
     @app.post("/api/models/{name}/api", dependencies=auth)
     def model_api_switch(name: str, body: ModelApiIn, request: Request) -> dict[str, Any]:
@@ -1493,6 +1682,8 @@ def create_app(
             if not real or not secrets.compare_digest(key.encode(), real.encode()):
                 auth_failures.hit(client_ip(request))
                 raise HTTPException(401, "that key doesn't open this model's API (it may be turned off, or have a new key)")
+            if row.limit_by:  # a key says nothing about who is asking
+                raise HTTPException(403, "this model shows each person their own rows, so a shared key doesn't open it")
         else:
             authorized(request, credentials)
             if row is None:
@@ -1507,15 +1698,14 @@ def create_app(
         here = request.url.replace(path=prefix + request.url.path)
 
         def go() -> dict[str, Any]:
-            model = compile_model(row.sql, row.destination)
-            sql = modeling.query_page_sql(model, model["dialect"], query["dimensions"], query["measures"], page)
-            result = run_model_sql(sql, row.destination, modeling.PAGE_SIZE, scope_of(request))
+            asked = ask_model(request, row, query["dimensions"], query["measures"], limit=modeling.PAGE_SIZE, page=page)
+            result = asked["result"]
             rows = [dict(zip(result.columns, [_json_safe(v) for v in r])) for r in result.rows[:modeling.PAGE_SIZE]]
             first = (page - 1) * modeling.PAGE_SIZE
             more = result.truncated or len(result.rows) > modeling.PAGE_SIZE
             return {
                 "model": row.name, "grouped_by": query["dimensions"], "aggregates": query["measures"],
-                "page": page, "page_size": modeling.PAGE_SIZE, "columns": result.columns,
+                "page": page, "page_size": modeling.PAGE_SIZE, "columns": result.columns, "as_of": asked["as_of"],
                 "row_count": len(rows), "from_row": first + 1 if rows else None, "to_row": first + len(rows) if rows else None,
                 "next": str(here.include_query_params(page=page + 1)) if more else None,
                 "previous": str(here.include_query_params(page=page - 1)) if page > 1 else None,
@@ -1532,6 +1722,8 @@ def create_app(
         existing = store.get_model(name)
         if existing and not body.replace:
             raise HTTPException(409, f"there's already a model named {name}; save again to replace it")
+        if existing and existing.limit_by:  # its SQL decides what its row limits mean
+            power_only(request, "changing a model that has row limits")
         destination = (body.destination or "eyetable").strip() or "eyetable"
         scope = scope_of(request)
         if scope is not None:
@@ -1550,8 +1742,10 @@ def create_app(
         return model_call(go)
 
     @app.delete("/api/models/{name}", dependencies=auth)
-    def remove_model(name: str) -> dict[str, Any]:
+    def remove_model(name: str, request: Request) -> dict[str, Any]:
         row = get_model_row(name)
+        if row.limit_by:
+            power_only(request, "removing a model that has row limits")
         store.delete_model(row.name)
         return {"removed": row.name}
 
@@ -1562,14 +1756,12 @@ def create_app(
         row = get_model_row(name)
 
         def go() -> dict[str, Any]:
-            model = compile_model(row.sql, row.destination)
-            sql = modeling.query_sql(model, model["dialect"], body.dimensions,
-                                     [{"field": m.field, "agg": m.agg, "as": m.as_} for m in body.measures],
-                                     [f.model_dump() for f in body.filters], [o.model_dump() for o in body.order])
-            result = run_model_sql(sql, row.destination, body.limit, scope_of(request))
+            asked = ask_model(request, row, body.dimensions, [{"field": m.field, "agg": m.agg, "as": m.as_} for m in body.measures],
+                              [f.model_dump() for f in body.filters], [o.model_dump() for o in body.order], max(1, min(body.limit, MAX_LIMIT)))
+            result = asked["result"]
             return {"columns": result.columns, "rows": [[_json_safe(v) for v in r] for r in result.rows],
                     "row_count": len(result.rows), "truncated": result.truncated, "limit": body.limit,
-                    "elapsed_ms": result.elapsed_ms, "sql": sql}
+                    "elapsed_ms": result.elapsed_ms, "sql": asked["sql"], "as_of": asked["as_of"]}
         return model_call(go)
 
     # -- jump boxes: SSH hosts database sources can be reached through (see jumpbox.py) --------
@@ -1722,7 +1914,9 @@ def create_app(
     @app.post("/api/objects/{name}/call", dependencies=auth)
     def call_object(name: str) -> dict[str, Any]:
         """Run a saved procedure."""
-        return authored(lambda: author.call(name))
+        out = authored(lambda: author.call(name))
+        store.stale_models()  # it may have changed a table a model is made of
+        return out
 
     @app.delete("/api/objects/{name}", dependencies=auth)
     def drop_object(name: str) -> dict[str, Any]:

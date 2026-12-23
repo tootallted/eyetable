@@ -163,7 +163,8 @@ def test_the_routes_are_all_accounted_for(world):
         "/api/curl", "/api/curl/inspect", "/api/db/inspect", "/api/db/load", "/api/entra/sign-in", "/api/entra/sign-in/{flow_id}",
         "/api/objects/deploy", "/api/objects/{name}/call", "/api/google/connect", "/api/models/{name}/api",
         "/api/destinations/test", "/api/destinations/{dest_id}", "/api/jumps/{name}", "/api/jumps/{name}/test",
-        "/api/jumps/{name}/trust", "/api/jumps/{name}/new-key", "/api/tables/{table}/key", "/api/audit"}
+        "/api/jumps/{name}/trust", "/api/jumps/{name}/new-key", "/api/tables/{table}/key", "/api/audit",
+        "/api/models/{name}/fast", "/api/models/{name}/limits", "/api/models/{name}/limits/{email}"}
     also = {("PUT", "/api/sources/{name}/settings"), ("POST", "/api/objects"), ("DELETE", "/api/objects/{name}"),
             ("POST", "/api/destinations"), ("POST", "/api/jumps"), ("DELETE", "/api/google")}
     no_sign_in = {"/api/health", "/api/signin", "/api/password/forgot", "/api/password/reset", "/api/hook", "/api/docs", "/api/openapi.json"}

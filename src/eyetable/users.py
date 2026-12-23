@@ -71,6 +71,7 @@ POWER_ONLY = tuple((re.compile(p), methods, what) for p, methods, what in (
     (r"^/api/entra/sign-in$", None, _CONNECT),
     (r"^/api/google(/|$)", None, "changing the saved Google sign-in"),
     (r"^/api/models/[^/]+/api$", None, "publishing a model, which makes a key that opens it"),
+    (r"^/api/models/[^/]+/limits(/|$)", None, "choosing which rows of a model people see"),
     (r"^/api/tables/[^/]+/key$", ("DELETE",), "clearing a natural key, which ends the table's history,"),
 ))
 

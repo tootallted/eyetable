@@ -41,7 +41,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
 
-from eyetable.store import CoreStore
+from eyetable.store import CUBE_PREFIX, CoreStore
 
 log = logging.getLogger(__name__)
 
@@ -262,7 +262,7 @@ class QueryRunner:
         for schema in [self.store.data_schema, *self.store.other_schemas()]:
             views = set(insp.get_view_names(schema=schema))
             for name in sorted(insp.get_table_names(schema=schema)):
-                if name.endswith("__stg") or name.startswith("et_reorder_") or name in hidden:
+                if name.endswith("__stg") or name.startswith(("et_reorder_", CUBE_PREFIX)) or name in hidden:
                     continue
                 cols = insp.get_columns(name, schema=schema)
                 # tables outside the data schema are queried by schema.table
@@ -282,8 +282,9 @@ class QueryRunner:
         return out
 
     def run(self, sql: str, limit: int = 1000, aliases: dict[str, str] | None = None,
-            only: set[str] | None = None) -> QueryResult:
-        """`only`: the tables the person may see (access.py); None for someone who sees everything."""
+            only: set[str] | None = None, *, most: int = MAX_LIMIT, timeout_s: float | None = None) -> QueryResult:
+        """`only`: the tables the person may see (access.py); None for someone who sees everything.
+        `most` and `timeout_s`: for eyetable's own questions, which may be bigger and slower (cubes.py)."""
         sql = clean(sql)
         if not sql:
             raise QueryError("write a query first")
@@ -293,10 +294,10 @@ class QueryRunner:
                 "only read-only queries can run here: start with SELECT, WITH, VALUES or TABLE"
                 + (f" (this one starts with {keyword.upper()})" if keyword else "")
             )
-        limit = max(1, min(int(limit), MAX_LIMIT))
+        limit = max(1, min(int(limit), most))
         aliases = aliases or {}
         if only is None:
-            return self._run(self.db, self.dedicated, sql, limit, aliases)
+            return self._run(self.db, self.dedicated, sql, limit, aliases, timeout_ms=int(timeout_s * 1000) if timeout_s else None)
         only = self.readable(only)
         if self.db.dialect.name == "sqlite":
             return self._run(self.db, self.dedicated, sql, limit, aliases, only)
@@ -307,15 +308,16 @@ class QueryRunner:
             return self._run(self.limited.db, True, sql, limit, aliases, only)
 
     def _run(self, db: sa.Engine, dedicated: bool, sql: str, limit: int, aliases: dict[str, str],
-             only: set[str] | None = None) -> QueryResult:
+             only: set[str] | None = None, timeout_ms: int | None = None) -> QueryResult:
+        timeout_ms = timeout_ms or self.timeout_ms
         start = time.perf_counter()
         conn = db.connect()
         raw = conn.connection.dbapi_connection
         try:
             if self.db.dialect.name == "postgresql":
-                columns, rows = self._postgres(raw, sql, limit, aliases)
+                columns, rows = self._postgres(raw, sql, limit, aliases, timeout_ms)
             elif self.db.dialect.name == "sqlite":
-                columns, rows = self._sqlite(raw, sql, limit, aliases, only)
+                columns, rows = self._sqlite(raw, sql, limit, aliases, only, timeout_ms)
             else:
                 raise QueryError(f"queries are not supported on {self.db.dialect.name}")
         except QueryError:
@@ -342,14 +344,14 @@ class QueryRunner:
             and alias not in existing  # never shadow a real table
         ]
 
-    def _postgres(self, raw, sql: str, limit: int, aliases: dict[str, str]):
+    def _postgres(self, raw, sql: str, limit: int, aliases: dict[str, str], timeout_ms: int):
         schema = self.store.data_schema
         prep = self.db.dialect.identifier_preparer
         # The reader role defaults to read-only sessions, which would refuse even the
         # temp views below; they are harmless (session-only, over SELECT-only tables).
         raw.read_only = False
         with raw.cursor() as cur:
-            cur.execute(f"SET statement_timeout = {self.timeout_ms}")
+            cur.execute(f"SET statement_timeout = {timeout_ms}")
             if schema:
                 path = [schema] + ([self.views_schema] if self.views_schema else [])
                 cur.execute(f"SET search_path TO {', '.join(prep.quote_schema(s) for s in path)}")
@@ -365,7 +367,7 @@ class QueryRunner:
             rows = cur.fetchmany(limit + 1)
         return columns, rows
 
-    def _sqlite(self, raw, sql: str, limit: int, aliases: dict[str, str], only: set[str] | None = None):
+    def _sqlite(self, raw, sql: str, limit: int, aliases: dict[str, str], only: set[str] | None, timeout_ms: int):
         cur = raw.cursor()
         try:
             existing = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -373,9 +375,9 @@ class QueryRunner:
                 cur.execute(statement)
             raw.commit()
             cur.execute("PRAGMA query_only = ON")
-            deadline = time.perf_counter() + self.timeout_ms / 1000
+            deadline = time.perf_counter() + timeout_ms / 1000
             raw.set_progress_handler(lambda: time.perf_counter() > deadline, 10_000)
-            hidden = self._meta_tables()
+            hidden = self._meta_tables() | {t for t in existing if t.startswith(CUBE_PREFIX)}
             if only is not None:  # a view is read through its tables, so refusing those is enough
                 hidden = (existing | set(RUN_LOGS) | {"sqlite_master", "sqlite_temp_master", "sqlite_schema",
                                                       "sqlite_temp_schema"}) - only

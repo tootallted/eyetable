@@ -298,6 +298,7 @@ def serve(
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     console.print(f"group run emails: {'via ' + mailer.host + ':' + str(mailer.port) if mailer else 'off (no EYETABLE_SMTP_HOST)'}")
     app_.state.group_runner.start()  # scheduled group runs happen inside this process
+    app_.state.fast_models.start()  # models' totals, after each load
     console.print("scheduler: running (checks for due groups every 30 s)")
     if hasattr(app_, "tenants"):  # after the home eyetable: its schedules don't wait for the others to start
         app_.tenants.start()

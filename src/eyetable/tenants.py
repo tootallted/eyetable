@@ -113,6 +113,7 @@ class Tenants:
                         logins, key = self.control.open_tenant(t["id"])
                         app = self._build(t, TenantLink(self, t), logins, key)
                         app.state.group_runner.start()
+                        app.state.fast_models.start()
                     except Exception:  # one tenant's trouble doesn't stop the others
                         log.exception("tenant %s's eyetable couldn't start", t["id"])
                         continue
@@ -140,6 +141,7 @@ class Tenants:
     @staticmethod
     def _halt(app: Any) -> None:
         app.state.group_runner.stop()
+        app.state.fast_models.stop()
         app.state.load_queue.stop()
         if app.state.store.network.jumps:
             app.state.store.network.jumps.close()
