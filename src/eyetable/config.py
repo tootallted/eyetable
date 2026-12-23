@@ -1,9 +1,10 @@
 """Runtime settings, read from the environment (and a local .env file)."""
 
 import os
+from pathlib import Path
 from dataclasses import dataclass
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv, set_key
 
 DEFAULT_DATABASE_URL = "postgresql+psycopg://eyetable:eyetable@localhost:5432/eyetable"
 
@@ -22,3 +23,18 @@ def load_settings() -> Settings:
         meta_schema=os.environ.get("EYETABLE_META_SCHEMA", "eyetable"),
         data_schema=os.environ.get("EYETABLE_DATA_SCHEMA", "eyetable_raw"),
     )
+
+
+def env_file() -> Path | None:
+    """The .env file load_settings reads, if there is one."""
+    found = find_dotenv()
+    return Path(found) if found else None
+
+
+def replace_in_env(path: Path, name: str, expected: str, changes: dict[str, str]) -> None:
+    """Write settings into the .env file, once `name` is found there with the value in use."""
+    held = dotenv_values(path).get(name)
+    if held != expected:
+        raise ValueError(f"{name} isn't set in {path}, or a different value is in use")
+    for key, value in changes.items():
+        set_key(path, key, value, quote_mode="never", encoding="utf-8")

@@ -76,6 +76,38 @@ only when the engine connects. Put the values in your shell or a `.env` file.
 * Postman environment values marked **secret** are replaced on import with
   `${EYETABLE_<SOURCE>_<KEY>}`; the command tells you which to set.
 
+**Which settings a source may use.** A source sends what it holds to wherever it
+points, so it can only use settings that were allowed for sources:
+
+* The two commands above allow the settings they name. For any other, run
+  `eyetable secrets allow CRM_DB_PASSWORD` on the server
+  (`eyetable secrets disallow` takes it back). It can't be done from the page.
+* eyetable's own settings, such as `EYETABLE_SECRET_KEY` or
+  `EYETABLE_DATABASE_URL`, can never be used by a source or allowed for one.
+* When eyetable is updated to have this list, it starts with the settings your
+  sources already use, so they keep loading.
+
+A source that names any other setting fails with a message saying which one.
+`eyetable serve` lists such sources when it starts.
+
+### Replacing the encryption key
+
+Secrets entered on the page (passwords, tokens, API keys, certificates, Google and
+Microsoft sign-ins, jump box keys) are kept in the core database, encrypted with
+`EYETABLE_SECRET_KEY` from `.env`. **Keep a copy of that key somewhere safe**, such
+as a password manager: without it, those secrets can't be read. To replace it:
+
+1. `eyetable secrets new-key` puts a new key in `.env` and keeps the present one as
+   `EYETABLE_SECRET_KEY_OLD`. Both open what's stored. Save a copy of the new key.
+2. Restart eyetable, so it knows the new key.
+3. `eyetable secrets rotate` encrypts everything again with the new key. It does all
+   of it or none, and refuses if eyetable hasn't been restarted yet.
+4. Delete the `EYETABLE_SECRET_KEY_OLD` line. Keep a copy of the old key for as long
+   as you keep database backups made before the change: they still need it.
+
+`eyetable secrets status` shows how many secrets each key opens, and which settings
+sources may use. None of these commands shows a key or a secret.
+
 ## Quickstart (Windows)
 
 1. Get Postgres running, either:
