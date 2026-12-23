@@ -2121,6 +2121,28 @@ only as a hash. `EYETABLE_API_TOKEN` and `EYETABLE_HOOK_KEY` still work, for the
 home tenant; with the first, the header `X-Eyetable-Tenant: <id>` picks another.
 A tenant's published models have `/t/<code>` before their address.
 
+**Billing.** Each tenant but the home one has a monthly base price that includes
+some sources, and a price for each source over that: $2,500, 3 and $100 unless you
+change them. On the admin page, **Billing** changes any of them for one customer,
+at any time.
+
+* **A source is a system**, however many tables come from it: each database and
+  each API is one, all their Google Sheets together are one, and so are their Excel
+  files online and the files they upload.
+* **A month counts the most sources connected at once** during it, and is billed
+  whole. New prices count for all of the current month; months that are over keep
+  the prices they had.
+* The tenant's power users see their plan, what's counted and each month's total
+  under **Billing and your account**, in Load queue. Nobody else there does.
+* eyetable works out the figures. It doesn't send invoices or take payments.
+
+**Cancelling.** The customer does it: one of their own power users, signed in,
+presses **Cancel the account**. A super admin or a script can't do it for them. It
+keeps working for the notice period (30 days unless you change it for them), and
+they can take it back until the last day. Then it's paused, with its data kept.
+Super admins are emailed, if email is set up, and the admin page shows the last
+day. To end one sooner, pause it; to bring one back, resume it.
+
 **What a tenant's eyetable can't do**, that the home one can:
 
 * load from folders on the server
