@@ -23,8 +23,7 @@ from typing import Any
 
 import sqlalchemy as sa
 
-from eyetable import dbconnect
-from eyetable.credentials import decrypt_secrets
+from eyetable import dbconnect, saved
 from eyetable.store import CoreStore
 
 BUILTIN = "eyetable"
@@ -179,7 +178,7 @@ class Destinations:
         kind = kind_of(config)
         schema = (schema or "").strip() or ("dbo" if kind == "SQL Server" else "public")
         try:
-            engine, warnings = dbconnect.make_engine(decrypt_secrets(config, self.secret_key), login_timeout=10, network=self.store.network)
+            engine, warnings = dbconnect.make_engine(saved.open_config(self.store, config, self.secret_key), login_timeout=10, network=self.store.network)
         except dbconnect.ConnectionError_ as exc:
             return {"ok": False, "message": str(exc)}
         result = self._test_engine(engine, kind, schema)
