@@ -1,12 +1,13 @@
 """Users, roles and customers (users.py), and the API enforcing the roles."""
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from eyetable.api import create_app
 from eyetable.engine import Engine
 from eyetable.signin import Person, SignIn
-from eyetable.users import Directory, UsersError, allowed_for
+from eyetable.users import Directory, UsersError, allowed_for, parse_role
 
 TOKEN = "test-token-0123456789"
 
@@ -33,9 +34,9 @@ def test_users_roles_and_customers(directory):
         directory.save_user("x@example.com", "owner")
     with pytest.raises(UsersError, match="no customer"):
         directory.save_user("x@example.com", "reader", [999])
-    with pytest.raises(UsersError, match="only admin"):
+    with pytest.raises(UsersError, match="only super admin"):
         directory.save_user("boss@example.com", "reader")
-    with pytest.raises(UsersError, match="only admin"):
+    with pytest.raises(UsersError, match="only super admin"):
         directory.remove_user("boss@example.com")
     with pytest.raises(UsersError, match="already a customer"):
         directory.save_customer("acme")
@@ -49,9 +50,9 @@ def test_users_roles_and_customers(directory):
 def test_what_each_role_may_do():
     assert allowed_for("reader", "GET", "/api/sources") is None
     assert allowed_for("reader", "POST", "/api/query") is None
-    assert "reader" in allowed_for("reader", "POST", "/api/sources/x/reload")
+    assert "read-only" in allowed_for("reader", "POST", "/api/sources/x/reload")
     assert allowed_for("operator", "POST", "/api/sources/x/reload") is None
-    assert "only admins" in allowed_for("operator", "GET", "/api/admin/users")
+    assert "only super admins" in allowed_for("operator", "GET", "/api/admin/users")
     assert allowed_for("admin", "DELETE", "/api/admin/users/x@example.com") is None
 
 
@@ -79,7 +80,7 @@ def test_the_api_enforces_the_roles(client):
     assert c.get("/api/sources", headers=reader).status_code == 200
     assert c.post("/api/query", headers=reader, json={"sql": "SELECT 1"}).status_code == 200
     r = c.post("/api/sources/parts/reload", headers=reader, json={})
-    assert r.status_code == 403 and "reader" in r.json()["detail"]
+    assert r.status_code == 403 and "read-only" in r.json()["detail"]
     assert c.post("/api/sources/parts/reload", headers=operator, json={}).status_code == 200
     assert c.get("/api/admin/users", headers=operator).status_code == 403
     assert c.get("/api/admin/users", headers=admin).status_code == 200
@@ -154,3 +155,110 @@ def test_older_users_tables_get_the_column(tmp_path):
     assert Directory(store).users()[0]["disabled"] is False
     assert Directory(store).users()[0]["password"] == "none"  # and gets the password columns, empty
     assert store.get_password("a@example.com")["password_hash"] is None
+
+
+# -- the four roles ------------------------------------------------------------------
+
+
+def test_roles_go_by_either_name(directory):
+    for text, role in (("Power user", "power"), ("power-user", "power"), ("super_admin", "admin"), ("Developer", "operator"),
+                       ("read-only", "reader"), ("operator", "operator")):
+        assert parse_role(text) == role
+    assert directory.save_user("pat@example.com", "Power user")["role"] == "power"
+
+
+@pytest.fixture
+def four(client):
+    c, as_, directory = client
+    directory.save_user("pow@example.com", "power")
+    return c, {"admin": as_("boss@example.com"), "power": as_("pow@example.com"), "operator": as_("op@example.com"),
+               "reader": as_("read@example.com")}
+
+
+POWER_CALLS = [
+    ("POST", "/api/destinations", {"name": "wh", "connection": ""}),
+    ("POST", "/api/destinations/test", {}),
+    ("PUT", "/api/destinations/wh", {"name": "wh", "connection": ""}),
+    ("DELETE", "/api/destinations/wh", None),
+    ("PUT", "/api/sources/parts/destination", {"destination": "nowhere"}),
+    ("POST", "/api/jumps", {"name": "!", "host": "h", "username": "u"}),
+    ("DELETE", "/api/jumps/vpn", None),
+    ("POST", "/api/jumps/vpn/new-key", {}),
+    ("PUT", "/api/sources/parts/jump", {"jump": "vpn"}),
+    ("POST", "/api/db/inspect", {"connection": "nonsense"}),
+    ("POST", "/api/db/load", {"connection": "nonsense", "items": []}),
+    ("POST", "/api/entra/sign-in", {"username": "u", "scope": "s", "authority": "a"}),
+    ("POST", "/api/models/none/api", {"enabled": True}),
+    ("DELETE", "/api/tables/parts__data/key", None),
+]
+
+
+@pytest.mark.parametrize("method,path,body", POWER_CALLS)
+def test_what_affects_everyone_is_for_power_users(four, method, path, body):
+    c, who = four
+    status = {role: c.request(method, path, headers=h, json=body).status_code for role, h in who.items()}
+    assert status["reader"] == status["operator"] == 403, status
+    assert status["power"] != 403 and status["power"] == c.request(method, path, headers=who["admin"], json=body).status_code
+
+
+def test_a_power_user_cant_manage_users(four):
+    c, who = four
+    assert c.get("/api/admin/users", headers=who["power"]).status_code == 403
+    r = c.put("/api/admin/users/pow@example.com", headers=who["power"], json={"role": "admin"})
+    assert r.status_code == 403
+    d = c.get("/api/admin/users", headers=who["admin"]).json()
+    assert d["role_names"]["operator"] == "Developer" and set(d["role_what"]) == set(d["roles"])
+
+
+def test_a_developer_cant_add_or_change_a_saved_secret(store):
+    from cryptography.fernet import Fernet
+
+    from eyetable.connectors.curl_source import CurlConnector
+    from eyetable.engine import build_connector
+
+    class Open(httpx.Client):  # shared by every request here, so nothing may close it
+        def close(self):
+            pass
+
+        __exit__ = lambda self, *a: None  # noqa: E731
+
+    mock = Open(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[{"id": 1}])))
+    engine = Engine(store, lambda t, c: CurlConnector(c, client=mock) if t == "curl" else build_connector(t, c),
+                    environ={"EYETABLE_SECRET_KEY": Fernet.generate_key().decode()})
+    engine.load_curl("curl https://api.test/x -H 'Authorization: Bearer tok'", "private", client=mock)
+    engine.load_curl("curl https://api.test/x", "open", client=mock)
+    signin = SignIn(TOKEN, allowed=None)
+    c = TestClient(create_app(engine, TOKEN, signin=signin, curl_client=mock))
+    who = {}
+    for role in ("power", "operator"):
+        signin.directory.save_user(f"{role}@example.com", role)
+        who[role] = {"Authorization": f"Bearer {signin.session_for(Person(f'{role}@example.com', 'google', None))['session']}"}
+    dev, power = who["operator"], who["power"]
+    secret = "curl https://api.test/y -H 'Authorization: Bearer new'"
+    for path, body in (("/api/curl/inspect", {"curl": secret}), ("/api/curl", {"curl": secret, "name": "mine"}),
+                       ("/api/curl", {"curl": "curl https://api.test/y?k=${CRM_KEY}", "name": "mine"}),
+                       ("/api/curl", {"curl": "curl https://api.test/y", "name": "private"})):  # would drop its token
+        assert c.post(path, headers=dev, json=body).status_code == 403, (path, body)
+    assert c.post("/api/curl/inspect", headers=power, json={"curl": secret}).status_code == 200
+    assert c.post("/api/curl/inspect", headers=dev, json={"curl": "curl https://api.test/y"}).status_code == 200
+
+    # pointing a saved token at another server would show it to them
+    r = c.put("/api/sources/private/settings", headers=dev, json={"command": "curl https://elsewhere.test/x"})
+    assert r.status_code == 403 and "power users" in r.json()["detail"]
+    assert c.put("/api/sources/open/settings", headers=dev, json={"command": secret}).status_code == 403
+    assert c.put("/api/sources/open/settings", headers=dev, json={"command": "curl https://api.test/z"}).status_code == 200
+    assert c.put("/api/sources/private/settings", headers=power, json={"command": secret}).status_code == 200
+    assert c.post("/api/sources/private/reload", headers=dev, json={}).status_code == 200  # using it is fine
+
+
+def test_a_developer_adds_tables_but_doesnt_take_them_out(store, source_db):
+    engine = Engine(store)
+    engine.load_db_objects(source_db, [{"schema": "main", "name": "customers", "kind": "table", "source": "crm"}])
+    signin = SignIn(TOKEN, allowed=None)
+    c = TestClient(create_app(engine, TOKEN, signin=signin))
+    signin.directory.save_user("op@example.com", "operator")
+    dev = {"Authorization": f"Bearer {signin.session_for(Person('op@example.com', 'google', None))['session']}"}
+    both = [{"schema": "main", "name": n, "kind": "table"} for n in ("customers", "orders")]
+    assert c.put("/api/sources/crm/tables", headers=dev, json={"tables": both[1:]}).status_code == 403
+    assert c.put("/api/sources/crm/tables", headers=dev, json={"tables": [both[0], {**both[1], "name": "${CRM_KEY}"}]}).status_code == 403
+    assert c.put("/api/sources/crm/tables", headers=dev, json={"tables": both}).status_code == 202

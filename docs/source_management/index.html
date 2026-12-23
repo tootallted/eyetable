@@ -86,6 +86,10 @@
   body.role-reader [data-fold="load"], body.role-reader #destination-add, body.role-reader #group-new,
   body.role-reader .load-btns, body.role-reader #q-save, body.role-reader .route-stat select + button,
   body.role-reader #jump-add, body.role-reader .jump-actions, body.role-reader .jump-check button { display: none !important; }
+  /* a developer uses the connections and keys power users set up, but doesn't change them */
+  body.role-operator [data-sub="db"], body.role-operator #destination-add, body.role-operator .route-stat select,
+  body.role-operator #jump-add, body.role-operator .jump-actions, body.role-operator .jump-check button,
+  body.role-operator .power { display: none !important; }
   .settings .signin .actions { gap: 10px; }
   .token-box { margin-top: 6px; font-size: 13px; }
   .token-box summary { cursor: pointer; color: var(--muted); }
@@ -617,7 +621,7 @@
   .mx-api .hint { flex-basis: 100%; color: var(--muted); }
   .mx-api .what { flex-basis: 100%; }
   .mx-api .what code { font: 12px var(--mono); }
-  body.role-reader .mx-api button.change { display: none !important; }
+  body.role-reader .mx-api button.change, body.role-operator .mx-api button.change { display: none !important; }
   /* charts of a model's results: categorical slots in fixed order, hairline chrome */
   .viz { --viz-grid: #e7e9ed; --viz-axis: #c2c7cf;
          --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
@@ -3344,7 +3348,7 @@
         bar.appendChild(save);
       }
       if (info.key) {
-        var drop = el('button', { type: 'button', class: 'btn danger', text: 'Clear the natural key' });
+        var drop = el('button', { type: 'button', class: 'btn danger power', text: 'Clear the natural key' });
         drop.addEventListener('click', function () {
           if (info.history && !confirm('Clear the natural key of ' + fullTable(table) + '? That also stops its history: the next full load ' +
                                        'replaces the table, and its old versions (ET_isCurrent 0) are dropped.')) return;
@@ -4199,8 +4203,8 @@
         use.addEventListener('click', function () { change(Object.assign({ enabled: true }, sel), use); });
         box.appendChild(el('span', { class: 'what' }, [el('span', { class: 'muted', text: 'The columns picked below differ: ' + describeSelection(sel) + '. ' }), use]));
       }
-      if (!a.key) {  // a reader: the API is on, but its key is for operators to hand out
-        box.appendChild(el('span', { class: 'muted', text: 'On. Ask an operator or admin for its URL.' }));
+      if (!a.key) {  // the API is on, but its key is for power users to hand out
+        box.appendChild(el('span', { class: 'muted', text: 'On. Ask a power user or admin for its URL.' }));
         return box;
       }
       var url = apiRoot() + a.path + '?key=' + encodeURIComponent(a.key);
@@ -5335,6 +5339,14 @@
       renderSession();
     }
 
+    var ROLE_NAMES = { admin: 'Super admin', power: 'Power user', operator: 'Developer', reader: 'Read-only' };
+    var ROLE_WHAT = {
+      admin: 'Everything, including users and customers',
+      power: 'Everything but users: also saved passwords and keys, destinations, and deleting tables',
+      operator: 'Load data, set keys and schedules, write models and views',
+      reader: 'Look and query, but not change anything'
+    };
+
     // Who is signed in, in the header.
     function renderSession() {
       var top = clear($('session-top'));
@@ -5344,6 +5356,7 @@
       var me = state.me || (isSession(state.token) && info && info.email ? info : null);
       var role = (me && me.role) || (info && info.role) || null;
       document.body.classList.toggle('role-reader', signedIn && role === 'reader');
+      document.body.classList.toggle('role-operator', signedIn && role === 'operator');
       if (!signedIn || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
       if (!signedIn || !me) return;
       if (me.email) {
@@ -5354,9 +5367,7 @@
       } else {
         top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
       }
-      if (role) top.appendChild(el('span', { class: 'role', text: role.charAt(0).toUpperCase() + role.slice(1),
-        title: role === 'admin' ? 'Admin: everything, including users and customers' : role === 'operator'
-          ? 'Operator: load data and change sources' : 'Reader: look and query, but not change anything' }));
+      if (role) top.appendChild(el('span', { class: 'role', text: ROLE_NAMES[role] || role, title: ROLE_WHAT[role] || '' }));
       if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Users & customers',
         title: 'The admin page: who may sign in, their roles and customers' }));
       if (me.email) {
@@ -6254,7 +6265,7 @@
       if (!st || !state.connected) return;
       box.appendChild(document.createTextNode('Private Google Sheets in scheduled runs:'));
       var button = function (label) {
-        var b = el('button', { type: 'button', class: 'btn small google' });
+        var b = el('button', { type: 'button', class: 'btn small google power' });
         b.innerHTML = GOOGLE_MARK;
         b.appendChild(document.createTextNode(gconn.busy ? 'Connecting…' : label));
         b.disabled = gconn.busy;
