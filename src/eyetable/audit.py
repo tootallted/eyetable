@@ -59,7 +59,7 @@ def _role(role: Any) -> str:
 def _settings(b: dict) -> str:
     said = {"connection": "its connection", "password": "its password", "schema": "the schema it reads", "table": "the table it reads",
             "command": "its curl command", "secrets": "its secrets", "certificate": "its certificate", "remove_certificate": "removed its certificate",
-            "folder": "its folder", "pattern": "its file pattern", "name": "its name"}
+            "use": "which saved secret it uses", "folder": "its folder", "pattern": "its file pattern", "name": "its name"}
     return _names(said[k] for k in said if b.get(k))
 
 
@@ -164,6 +164,10 @@ CHANGES: dict[tuple[str, str], Callable[[dict, dict], str]] = {
     ("POST", "/api/objects/deploy"): lambda p, b: f"Deployed {_deployed(b.get('sql'))}",
     ("POST", "/api/objects/{name}/call"): lambda p, b: f"Ran the procedure {p['name']}",
     ("DELETE", "/api/objects/{name}"): lambda p, b: f"Removed the view or procedure {p['name']}",
+    ("POST", "/api/saved-secrets"): lambda p, b: f"Saved the secret {b.get('name')}"
+        + (f", kept in {b['origin'].get('name')} until now" if isinstance(b.get("origin"), dict) else ""),
+    ("PUT", "/api/saved-secrets/{name}"): lambda p, b: f"{'Replaced' if b.get('value') else 'Changed the note or expiry date of'} the saved secret {p['name']}",
+    ("DELETE", "/api/saved-secrets/{name}"): lambda p, b: f"Removed the saved secret {p['name']}",
     ("POST", "/api/data-keys"): lambda p, b: f"Made the data key {b.get('name')}, which reads what they see",
     ("DELETE", "/api/data-keys/{key_id}"): lambda p, b: f"Removed their data key {p['key_id']}",
     ("POST", "/api/google/connect"): lambda p, b: "Saved a Google sign-in for scheduled loads",

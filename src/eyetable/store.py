@@ -394,6 +394,26 @@ class CoreStore(PeopleTables):
             sa.Column("rules", JSONType, nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
+        # Saved secrets (saved.py): one password or key, by name, for every source that uses it; encrypted
+        self.saved_secrets = sa.Table(
+            "saved_secrets",
+            self.metadata,
+            sa.Column("name", sa.String(64), primary_key=True),
+            sa.Column("value", sa.Text, nullable=False),
+            sa.Column("note", sa.String(200)),
+            sa.Column("expires_on", sa.Date),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("changed_at", UTCDateTime(), nullable=False),  # its value, not its note
+            sa.Column("changed_by", sa.String(254)),
+        )
+        # When each saved secret was last used, and by what ("source:erp")
+        self.saved_secret_uses = sa.Table(
+            "saved_secret_uses",
+            self.metadata,
+            sa.Column("name", sa.String(64), primary_key=True),
+            sa.Column("used_by", sa.String(80), primary_key=True),
+            sa.Column("last_used_at", UTCDateTime(), nullable=False),
+        )
         # Keys people make for Power BI, Excel or an AI assistant to read data as them; only their hashes.
         self.data_keys = sa.Table(
             "data_keys",
@@ -1007,6 +1027,62 @@ class CoreStore(PeopleTables):
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.model_access).where(self.model_access.c.email == email.strip().lower()))
             conn.execute(sa.delete(self.data_keys).where(self.data_keys.c.email == email.strip().lower()))
+
+    # -- saved secrets (saved.py) ----------------------------------------------------
+
+    def list_saved(self) -> list[dict[str, Any]]:
+        """The saved secrets, without their values."""
+        c = self.saved_secrets.c
+        with self.db.connect() as conn:
+            return [dict(r) for r in conn.execute(sa.select(c.name, c.note, c.expires_on, c.changed_at, c.changed_by).order_by(c.name)).mappings()]
+
+    def saved_value(self, name: str) -> str | None:
+        """A saved secret's value, still encrypted."""
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.saved_secrets.c.value).where(self.saved_secrets.c.name == name)).scalar()
+
+    def save_saved(self, name: str, value: str | None, note: str | None, expires_on: dt.date | None, who: str | None, new: bool = False) -> None:
+        now, values = _now(), {"note": note, "expires_on": expires_on}
+        if value is not None:
+            values.update(value=value, changed_at=now, changed_by=who)
+        with self.db.begin() as conn:
+            if new:
+                conn.execute(sa.insert(self.saved_secrets).values(name=name, created_at=now, **values))
+            else:
+                conn.execute(sa.update(self.saved_secrets).where(self.saved_secrets.c.name == name).values(**values))
+
+    def delete_saved(self, name: str) -> None:
+        with self.db.begin() as conn:
+            for table in (self.saved_secret_uses, self.saved_secrets):
+                conn.execute(sa.delete(table).where(table.c.name == name))
+
+    def note_saved_use(self, names: Iterable[str], used_by: str) -> None:
+        u, now = self.saved_secret_uses, _now()
+        with self.db.begin() as conn:
+            for name in sorted(set(names)):
+                this = sa.and_(u.c.name == name, u.c.used_by == used_by)
+                conn.execute(sa.delete(u).where(this))
+                conn.execute(sa.insert(u).values(name=name, used_by=used_by, last_used_at=now))
+
+    def saved_uses(self) -> dict[tuple[str, str], dt.datetime]:
+        with self.db.connect() as conn:
+            return {(r.name, r.used_by): r.last_used_at for r in conn.execute(sa.select(self.saved_secret_uses))}
+
+    def replace_config(self, kind: str, name: str, was: dict[str, Any], config: dict[str, Any]) -> None:
+        """Change a source's or destination's config, unless someone else just has."""
+        table, key = (self.sources, "name") if kind == "source" else (self.destinations, "id")
+        with self.db.begin() as conn:
+            row = conn.execute(sa.select(table.c.config).where(table.c[key] == name).with_for_update()).first()
+            if row is None or row.config != was:
+                raise ValueError(f"{name} was changed by someone else just now; try again")
+            conn.execute(sa.update(table).where(table.c[key] == name).values(config=config, updated_at=_now()))
+
+    def forget_connections(self, destinations: Iterable[str]) -> None:
+        """These destinations connect afresh next time, with a password that has changed."""
+        for dest_id in destinations:
+            self._dest_stores.pop(dest_id, None)
+            with self.db.begin() as conn:  # and in eyetable's other processes
+                conn.execute(sa.update(self.destinations).where(self.destinations.c.id == dest_id).values(updated_at=_now()))
 
     def add_data_key(self, email: str, name: str) -> str:
         """A new key for someone; it's shown once, and only its hash is kept."""
@@ -1878,9 +1954,9 @@ class CoreStore(PeopleTables):
         if cached and cached[0] == row.updated_at:
             return cached[1]
         from eyetable import dbconnect
-        from eyetable.credentials import decrypt_secrets
+        from eyetable import saved
 
-        engine, _ = dbconnect.make_engine(decrypt_secrets(row.config, self.secret_key), fast=True, network=self.network)
+        engine, _ = dbconnect.make_engine(saved.open_config(self, row.config, self.secret_key), fast=True, network=self.network)
         store = DataStore(self, engine, row.schema_name, dest_id)
         self._dest_stores[dest_id] = (row.updated_at, store)
         return store

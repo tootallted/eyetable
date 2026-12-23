@@ -208,7 +208,7 @@ def test_endpoints(store, api, tmp_path):
     people = web.get("/api/sources/people/settings", headers=AUTH).json()
     assert people["format"] == "url" and people["table"] == "people" and people["has_password"] is False
     assert web.get("/api/sources/plain/settings", headers=AUTH).json() == {
-        "type": "file", "name": "plain", "folder": None, "pattern": None, "filename": "p.csv"}
+        "type": "file", "name": "plain", "folder": None, "pattern": None, "filename": "p.csv", "uses": {}, "saved": []}
 
     api.token = "tok_new"
     r = web.put("/api/sources/jobs/settings", headers=AUTH, json={"secrets": {"secret_2": "Bearer nope"}})

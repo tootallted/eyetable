@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from eyetable import drift, filesets, gsheets, incremental, keys, loadlog, targets
+from eyetable import drift, filesets, gsheets, incremental, keys, loadlog, saved, targets
 from eyetable import resume as resuming
 from eyetable.connectors import Connector, build_connector
 from eyetable.connectors.file import DATASET_KEY, FileConnector
@@ -179,14 +179,36 @@ class Engine:
         return resolve_env(config, self._environ, self.store.approved_env() | set(also))
 
     def _open(self, type_: str, config: dict[str, Any], also: Collection[str] = ()) -> Connector:
-        opened = decrypt_secrets(self._resolve(config, also), self.secret_key)
+        opened = saved.open_config(self.store, self._resolve(config, also), self.secret_key)
         if self._factory is build_connector:
             return build_connector(type_, opened, self.store.network)
         return self._factory(type_, opened)
 
     def connector(self, source: str) -> Connector:
         src = self.store.get_source(source)
-        return self._open(src.type, src.config)
+        opened = self._open(src.type, src.config)
+        uses = saved.used_in(src.config)
+        if uses:
+            try:
+                self.store.note_saved_use(uses.values(), f"source:{source}")
+            except Exception:  # two loads at once; the other one wrote it
+                log.debug("couldn't note what %s used", source, exc_info=True)
+        return opened
+
+    def _use_saved(self, config: dict[str, Any], uses: dict[str, str] | None) -> dict[str, Any]:
+        """The config with these places ({place: name}) using saved secrets instead of their own."""
+        from eyetable.curl import auth_scheme
+
+        for place, name in (uses or {}).items():
+            if self.store.saved_value(name) is None:
+                raise ValueError(f"there's no saved secret named {name}")
+            held = config.get("password") if place == "password" else (config.get("variables") or {}).get(place)
+            if place != "password" and held is None:
+                raise ValueError(f"the request has no {place}")
+            now = saved.read(held)
+            scheme = now[1] if now else auth_scheme(decrypt_secrets(held, self.secret_key)) if place != "password" else None
+            config = saved.put(config, place, saved.ref(name, scheme))
+        return config
 
     def add_source(
         self, name: str, type_: str, config: dict[str, Any], replace: bool = False, verify: bool = True,
@@ -393,6 +415,7 @@ class Engine:
         schema: str | None = None,
         table: str | None = None,
         test: bool = True,
+        use: dict[str, str] | None = None,
     ) -> list[str]:
         """Change a database table source's connection (or schema/table), keeping its name and table.
 
@@ -415,6 +438,9 @@ class Engine:
             config = {**fresh, **kept, "label": prepared.label}
         if password:
             config["password"] = encrypt_secret(password, self.secret_key)
+        if set(use or {}) - {"password"}:
+            raise ValueError("a database's saved secret goes in its password")
+        config = self._use_saved(config, use)
         if (schema and schema.strip()) or (table and table.strip()):
             items = dbconnect.db_tables(config)
             if len(items) > 1:
@@ -474,6 +500,7 @@ class Engine:
         certificate: dict[str, Any] | None = None,
         remove_certificate: bool = False,
         test: bool = True,
+        use: dict[str, str] | None = None,
     ) -> list[str]:
         """Change a curl source's request, secrets or client certificate, keeping its name and table.
 
@@ -509,10 +536,14 @@ class Engine:
             if secret not in config["variables"]:
                 raise ValueError(f"the request has no {secret}")
             # "Bearer abc" was stored whole; a new token on its own keeps the "Bearer "
-            scheme = curl.auth_scheme(decrypt_secrets(config["variables"][secret], self.secret_key))
+            now = saved.read(config["variables"][secret])
+            scheme = now[1] if now else curl.auth_scheme(decrypt_secrets(config["variables"][secret], self.secret_key))
             if scheme and not curl.auth_scheme(value):
                 value = scheme + value.strip()
             config["variables"][secret] = encrypt_secret(value, self.secret_key)
+        if "password" in (use or {}):
+            raise ValueError("the request has no password")
+        config = self._use_saved(config, use)
         url = curl.stored_request(config)["url"]
         if remove_certificate:
             config.pop("client_cert", None)
