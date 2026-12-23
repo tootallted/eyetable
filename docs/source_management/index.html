@@ -89,7 +89,7 @@
   /* a developer uses the connections and keys power users set up, but doesn't change them */
   body.role-operator [data-sub="db"], body.role-operator #destination-add, body.role-operator .route-stat select,
   body.role-operator #jump-add, body.role-operator .jump-actions, body.role-operator .jump-check button,
-  body.role-operator .power { display: none !important; }
+  body.role-operator .power, body.role-operator .power-only, body.role-reader .power-only { display: none !important; }
   /* someone who sees only some of the data: what the API doesn't offer them */
   body.limited [data-sub="gs"], body.limited [data-sub="curl"], body.limited [data-sub="db"], body.limited #destination-add,
   body.limited .route-stat select, body.limited #jump-add, body.limited #q-save, body.limited .unlimited { display: none !important; }
@@ -694,6 +694,14 @@
   .tbl-cols { list-style: none; margin: 0 0 4px; padding: 0 8px 0 30px; }
   .tbl-cols button { display: flex; gap: 8px; width: 100%; background: none; border: 0; cursor: pointer; padding: 2px 6px; border-radius: 4px; text-align: left; color: inherit; font-family: var(--mono); font-size: 12px; }
   .tbl-cols button:hover { background: var(--surface-2); }
+  .tbl-cols li.col { display: flex; align-items: center; }
+  .tbl-cols li.col > button:first-child { flex: 1; min-width: 0; }
+  button.from, .tbl-cols button.from { flex: none; width: auto; background: none; border: 0; cursor: pointer; padding: 2px 6px; border-radius: 4px;
+    color: var(--accent); font: 11px var(--sans, inherit); text-decoration: underline; }
+  .from-box { padding: 10px 14px; }
+  .from-box .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  #audit-list { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
+  pre.plain-text { font: 12.5px/1.55 var(--mono); white-space: pre; overflow: auto; margin: 10px 0 0; }
   .tbl-cols .t { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
   .dock-tables .none { padding: 8px 14px; color: var(--muted); }
   @media (max-width: 760px) {
@@ -1285,6 +1293,17 @@
         </div>
         <div class="sf-note" id="runs-note" role="status"></div>
         <div class="table-wrap db-list" id="runs-list"></div>
+      </div>
+      <div class="power-only"><button class="btn small" id="audit-toggle" type="button" aria-expanded="false">Show who changed what</button></div>
+      <div id="audit-panel" class="power-only" hidden>
+        <div class="runs-filters">
+          <label class="field">Who or what <input type="search" id="audit-text" placeholder="A person, table or action" autocomplete="off" spellcheck="false"></label>
+          <label class="field">From <input type="datetime-local" id="audit-from"></label>
+          <label class="field">To <input type="datetime-local" id="audit-to"></label>
+          <button class="btn small" id="audit-copy" type="button">Copy</button>
+        </div>
+        <div class="sf-note" id="audit-note" role="status"></div>
+        <pre class="plain-text" id="audit-list"></pre>
       </div>
     </div>
   </section>
@@ -3980,13 +3999,39 @@
       });
     }
 
+    // -- where a column comes from (API: /api/lineage; lineage.py): indented text, to read or copy --------
+    function fromButton(what, label) {
+      var name = what.column || what.model || what.table;
+      var b = el('button', { type: 'button', class: label ? 'btn small' : 'from', text: label || 'from', title: 'Where ' + name + ' comes from',
+        'aria-label': 'Where ' + name + ' comes from' });
+      b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); showLineage(what); });
+      return b;
+    }
+
+    function showLineage(what) {
+      var params = Object.keys(what).map(function (k) { return k + '=' + encodeURIComponent(what[k]); });
+      if (!what.model) params.push('destination=' + encodeURIComponent(query.dest || 'eyetable'));
+      if (query.collapsed) setDock(query.height, false);
+      var status = clear($('q-status'));
+      status.textContent = 'Following ' + (what.column || what.model || what.table) + ' back to its source\u2026';
+      api('/api/lineage?' + params.join('&')).then(function (r) {
+        query.result = null;
+        clear(status).textContent = 'Where ' + (what.column ? what.column + ' comes' : 'the columns of ' + (what.model || what.table) + ' come') + ' from, source first.';
+        var copy = el('button', { type: 'button', class: 'btn small', text: 'Copy' });
+        copy.addEventListener('click', function () { copyText(r.text, copy); });
+        var box = clear($('q-results'));
+        box.appendChild(el('div', { class: 'from-box' }, [el('div', { class: 'actions' }, [copy,
+          el('span', { class: 'hint', text: 'What a view only filters, joins or sorts by isn\u2019t listed.' })]), el('pre', { class: 'plain-text', text: r.text })]));
+      }, function (err) { clear(status).appendChild(el('span', { class: 'err', text: err.message })); });
+    }
+
     function tableEntry(name, table, columns, owner) {
       var cols = el('ul', { class: 'tbl-cols', hidden: '' }, columns.map(function (c) {
         var b = el('button', { type: 'button', title: 'Insert ' + quoteIdent(c.name) }, [
           el('span', { text: c.name }), el('span', { class: 't', text: c.type.toLowerCase() })
         ]);
         b.addEventListener('click', function () { insertText(quoteIdent(c.name)); });
-        return el('li', null, [b]);
+        return el('li', { class: 'col' }, [b, fromButton({ table: table || name, column: c.name })]);
       }));
       var caret = el('button', { type: 'button', class: 'caret', 'aria-expanded': 'false', 'aria-label': 'Show columns of ' + name });
       caret.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
@@ -4190,7 +4235,7 @@
       var out = el('div', { class: 'mx-out' });
       box.appendChild(el('div', { class: 'mx' }, [
         el('div', { class: 'mx-head' }, [el('h3', { text: 'Model ' + m.name }), el('span', { class: 'muted', text: 'on ' + m.destination }),
-          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, edit, drop]),
+          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, fromButton({ model: m.name }, 'Where from'), edit, drop]),
         m.problem ? banner('err', 'This model can\u2019t be used now: ' + m.problem) : null,
         el('div', { class: 'mx-tables', text: m.tables.map(function (t) {
           return t.label + (t.alias !== t.label ? ' (' + t.alias + ')' : '') + ': each row counted once by ' + (t.key_kind === 'all columns' ? 'all its columns' : t.row_key.join(', '));
@@ -4292,7 +4337,7 @@
         }).map(function (x) { return el('option', { value: x[0], text: x[1] }); }));
         a.value = picks.agg[f.name] || '';
         var tr = el('tr', { class: g.checked || a.value ? 'on' : '' }, [
-          el('td', { class: 'f' }, [f.name, ' ', el('span', { class: 't', text: (f.type || '').toLowerCase() })]),
+          el('td', { class: 'f' }, [f.name, ' ', el('span', { class: 't', text: (f.type || '').toLowerCase() }), ' ', fromButton({ model: m.name, column: f.name })]),
           el('td', null, [el('label', null, [g, ' Group by'])]),
           el('td', null, [a])]);
         g.addEventListener('change', function () { if (g.checked) picks.group[f.name] = true; else delete picks.group[f.name]; tr.className = g.checked || a.value ? 'on' : ''; if (picks.onChange) picks.onChange(); });
@@ -4745,7 +4790,7 @@
         var open = el('button', { type: 'button', class: 'name', text: obj.name,
           title: obj.kind === 'table' ? 'Query ' + obj.ref + ' (a table a procedure made)' : 'Open ' + obj.ref + ' in the editor to change and deploy it' });
         open.addEventListener('click', function () { openObject(obj); });
-        var entry = el('div', { class: 'tbl' }, [el('div', { class: 'tbl-head' }, [open, el('span', { class: 'obj-kind ' + obj.kind, text: obj.kind })])]);
+        var entry = el('div', { class: 'tbl' }, [el('div', { class: 'tbl-head' }, [open, obj.kind === 'view' ? fromButton({ table: obj.ref }) : null, el('span', { class: 'obj-kind ' + obj.kind, text: obj.kind })])]);
         entry.searchText = (obj.name + ' ' + obj.ref).toLowerCase();
         entry.tags = [];
         box.appendChild(entry);
@@ -6914,6 +6959,32 @@
       clearTimeout(runsState.timer);
       runsState.timer = setTimeout(loadRuns, 350);
     }
+
+    // -- who changed what (API: /api/audit; audit.py), as text -----------------------------
+    var auditTimer = null;
+    function loadAudit() {
+      var params = ['limit=500'], from = $('audit-from').value, to = $('audit-to').value, text = $('audit-text').value.trim();
+      if (text) params.push('text=' + encodeURIComponent(text));
+      if (from) params.push('since=' + encodeURIComponent(new Date(from).toISOString()));
+      if (to) params.push('until=' + encodeURIComponent(new Date(to).toISOString()));
+      $('audit-note').textContent = 'Looking\u2026';
+      api('/api/audit?' + params.join('&')).then(function (r) {
+        $('audit-note').textContent = !r.entries.length ? 'No change matches.' : (r.more ? 'The latest ' + fmtInt(r.entries.length) + ' (there are more: narrow it down).'
+          : plural(r.entries.length, 'change') + ', newest first.');
+        $('audit-list').textContent = r.text;
+      }, function (err) { $('audit-list').textContent = ''; clear($('audit-note')).appendChild(banner('err', err.message)); });
+    }
+    $('audit-toggle').addEventListener('click', function () {
+      var open = $('audit-panel').hidden;
+      $('audit-panel').hidden = !open;
+      $('audit-toggle').setAttribute('aria-expanded', String(open));
+      $('audit-toggle').textContent = open ? 'Hide who changed what' : 'Show who changed what';
+      if (open) loadAudit();
+    });
+    ['audit-text', 'audit-from', 'audit-to'].forEach(function (id) {
+      $(id).addEventListener(id === 'audit-text' ? 'input' : 'change', function () { clearTimeout(auditTimer); auditTimer = setTimeout(loadAudit, 350); });
+    });
+    $('audit-copy').addEventListener('click', function () { copyText($('audit-list').textContent, $('audit-copy')); });
 
     $('runs-toggle').addEventListener('click', function () {
       var open = $('runs-panel').hidden;
