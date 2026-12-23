@@ -34,6 +34,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -75,6 +76,23 @@ def clean(sql: str) -> str:
     while sql.endswith(";"):
         sql = sql[:-1].rstrip()
     return sql
+
+
+Sink = Callable[[list[str], list[Any]], None]
+
+
+def fetch(cur: Any, columns: list[str], limit: int, sink: Sink | None) -> list[Any]:
+    """Up to limit + 1 rows; or, with a sink, up to `limit` handed to it in batches."""
+    if sink is None:
+        return cur.fetchmany(limit + 1)
+    sink(columns, [])
+    while limit > 0:
+        rows = cur.fetchmany(min(5000, limit))
+        if not rows:
+            break
+        sink(columns, rows)
+        limit -= len(rows)
+    return []
 
 
 def _message(exc: Exception) -> str:
@@ -282,9 +300,11 @@ class QueryRunner:
         return out
 
     def run(self, sql: str, limit: int = 1000, aliases: dict[str, str] | None = None,
-            only: set[str] | None = None, *, most: int = MAX_LIMIT, timeout_s: float | None = None) -> QueryResult:
+            only: set[str] | None = None, *, most: int = MAX_LIMIT, timeout_s: float | None = None,
+            sink: Sink | None = None) -> QueryResult:
         """`only`: the tables the person may see (access.py); None for someone who sees everything.
-        `most` and `timeout_s`: for eyetable's own questions, which may be bigger and slower (cubes.py)."""
+        `most` and `timeout_s`: for eyetable's own questions, which may be bigger and slower (cubes.py).
+        `sink`: gets the columns and rows a few thousand at a time, up to `most`, instead of the result."""
         sql = clean(sql)
         if not sql:
             raise QueryError("write a query first")
@@ -297,27 +317,27 @@ class QueryRunner:
         limit = max(1, min(int(limit), most))
         aliases = aliases or {}
         if only is None:
-            return self._run(self.db, self.dedicated, sql, limit, aliases, timeout_ms=int(timeout_s * 1000) if timeout_s else None)
+            return self._run(self.db, self.dedicated, sql, limit, aliases, timeout_ms=int(timeout_s * 1000) if timeout_s else None, sink=sink)
         only = self.readable(only)
         if self.db.dialect.name == "sqlite":
-            return self._run(self.db, self.dedicated, sql, limit, aliases, only)
+            return self._run(self.db, self.dedicated, sql, limit, aliases, only, int(timeout_s * 1000) if timeout_s else None, sink)
         if self.limited is None:
             raise QueryError("queries aren't set up yet for people who may see only some tables: an admin sets "
                              "EYETABLE_LIMITED_DATABASE_URL on the eyetable server (see the README)")
         with self.limited.reading(only):
-            return self._run(self.limited.db, True, sql, limit, aliases, only)
+            return self._run(self.limited.db, True, sql, limit, aliases, only, int(timeout_s * 1000) if timeout_s else None, sink)
 
     def _run(self, db: sa.Engine, dedicated: bool, sql: str, limit: int, aliases: dict[str, str],
-             only: set[str] | None = None, timeout_ms: int | None = None) -> QueryResult:
+             only: set[str] | None = None, timeout_ms: int | None = None, sink: Sink | None = None) -> QueryResult:
         timeout_ms = timeout_ms or self.timeout_ms
         start = time.perf_counter()
         conn = db.connect()
         raw = conn.connection.dbapi_connection
         try:
             if self.db.dialect.name == "postgresql":
-                columns, rows = self._postgres(raw, sql, limit, aliases, timeout_ms)
+                columns, rows = self._postgres(raw, sql, limit, aliases, timeout_ms, sink)
             elif self.db.dialect.name == "sqlite":
-                columns, rows = self._sqlite(raw, sql, limit, aliases, only, timeout_ms)
+                columns, rows = self._sqlite(raw, sql, limit, aliases, only, timeout_ms, sink)
             else:
                 raise QueryError(f"queries are not supported on {self.db.dialect.name}")
         except QueryError:
@@ -344,7 +364,7 @@ class QueryRunner:
             and alias not in existing  # never shadow a real table
         ]
 
-    def _postgres(self, raw, sql: str, limit: int, aliases: dict[str, str], timeout_ms: int):
+    def _postgres(self, raw, sql: str, limit: int, aliases: dict[str, str], timeout_ms: int, sink: Sink | None = None):
         schema = self.store.data_schema
         prep = self.db.dialect.identifier_preparer
         # The reader role defaults to read-only sessions, which would refuse even the
@@ -364,10 +384,11 @@ class QueryRunner:
         with raw.cursor(name="eyetable_query") as cur:  # DECLARE ... CURSOR FOR <one read-only query>
             cur.execute(sql)
             columns = [d.name for d in cur.description or []]
-            rows = cur.fetchmany(limit + 1)
+            rows = fetch(cur, columns, limit, sink)
         return columns, rows
 
-    def _sqlite(self, raw, sql: str, limit: int, aliases: dict[str, str], only: set[str] | None, timeout_ms: int):
+    def _sqlite(self, raw, sql: str, limit: int, aliases: dict[str, str], only: set[str] | None, timeout_ms: int,
+                sink: Sink | None = None):
         cur = raw.cursor()
         try:
             existing = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -393,7 +414,7 @@ class QueryRunner:
             try:
                 cur.execute(sql)
                 columns = [d[0] for d in cur.description or []]
-                rows = cur.fetchmany(limit + 1)
+                rows = fetch(cur, columns, limit, sink)
             finally:
                 raw.set_authorizer(None)
                 raw.set_progress_handler(None, 0)

@@ -17,6 +17,7 @@ user manual; read the section for the feature you are touching before changing i
     `CHANGES` (never quoting a secret) or `QUIET`
   - `modeling.py` — a model's SQL, each row counted once, and people's row limits (`conditions`); `cubes.py` — its kept totals.
     Every way of asking a model goes through `api.ask_model`, which applies the limits
+  - `odata.py`, `mcp.py`, `exports.py` — reading models and tables from Power BI and AI assistants, with a data key, as its owner
   - `dynamics.py` — Business Central and Dynamics 365 as a "dbtable" source, through their web APIs
   - `loadqueue.py`, `schedule.py`, `groups.py`, `incremental.py`, `resume.py` — queued, scheduled, incremental and resumable loads
   - `credentials.py`, `keys.py`, `signin.py`, `entra.py`, `google_auth.py` — secrets and sign-in

@@ -22,7 +22,7 @@ from typing import Any
 import sqlalchemy as sa
 
 from eyetable.authoring import kind_for, rewrite_aliases
-from eyetable.query import MAX_LIMIT, QueryError, QueryResult, _message, clean, first_keyword
+from eyetable.query import MAX_LIMIT, QueryError, QueryResult, Sink, _message, clean, fetch, first_keyword
 from eyetable.store import CoreStore
 
 
@@ -79,7 +79,7 @@ def schema(store: CoreStore, dest_id: str) -> dict[str, Any]:
 
 
 def run(store: CoreStore, dest_id: str, sql: str, limit: int = 1000, timeout_s: float = 30,
-        most: int = MAX_LIMIT) -> QueryResult:
+        most: int = MAX_LIMIT, sink: Sink | None = None) -> QueryResult:
     sql = clean(sql)
     if not sql:
         raise QueryError("write a query first")
@@ -103,7 +103,7 @@ def run(store: CoreStore, dest_id: str, sql: str, limit: int = 1000, timeout_s: 
             cur.execute(f"SET LOCAL statement_timeout = {int(timeout_s * 1000)}")
         cur.execute(sql)
         columns = [d[0] for d in cur.description or []]
-        rows = cur.fetchmany(limit + 1) if columns else []
+        rows = fetch(cur, columns, limit, sink) if columns else []
     except Exception as exc:
         raise QueryError(_message(exc)) from None
     finally:

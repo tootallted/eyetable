@@ -12,6 +12,8 @@ locked out for a while.
 
 import base64
 import datetime as dt
+import decimal
+import json
 import logging
 import os
 import re
@@ -21,14 +23,15 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 import sqlglot
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -38,7 +41,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import audit, cubes, dbconnect, entra, filesets, hooks, jumpbox, keys, lineage, modeling, targets
+from eyetable import audit, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -57,7 +60,7 @@ from eyetable.statements import count as statement_count
 from eyetable.credentials import ENC_PREFIX, decrypt_secrets, encrypt_secret, env_refs
 from eyetable.tls import client_cert, describe as describe_certificate
 from eyetable.store import TAG_RUN_GROUP, GroupNotFound
-from eyetable.store import SourceNotFound
+from eyetable.store import DATA_KEY_PREFIX, SourceNotFound
 
 DEFAULT_CORS_ORIGINS = ["https://tootallted.github.io"]
 DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -371,6 +374,10 @@ class ModelApiIn(BaseModel):
     # what the API returns, as picked in the model window: grouped by these, with these aggregates
     dimensions: list[str] | None = Field(default=None, max_length=50)
     measures: list["ModelMeasureIn"] | None = Field(default=None, max_length=50)
+
+
+class DataKeyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
 
 
 class ModelFastIn(BaseModel):
@@ -888,7 +895,13 @@ def create_app(
     @app.put("/api/admin/users/{email}/tenant", dependencies=auth)
     def admin_move_user(email: str, body: TenantMoveIn) -> dict[str, Any]:
         """Put someone in another tenant; what they see there starts from nothing."""
-        return tenants_call(lambda: tenant.server.control.move_user(email, body.tenant_id) or {"moved": email})
+        return tenants_call(lambda: move_user(email, body.tenant_id))
+
+    def move_user(email: str, tenant_id: int) -> dict[str, Any]:
+        tenant.server.control.move_user(email, tenant_id)
+        for app_ in tenant.server.apps():
+            app_.state.store.forget_person(email)
+        return {"moved": email}
 
     @app.get("/api/admin/tokens", dependencies=auth)
     def admin_tokens() -> list[dict[str, Any]]:
@@ -1763,6 +1776,239 @@ def create_app(
                     "row_count": len(result.rows), "truncated": result.truncated, "limit": body.limit,
                     "elapsed_ms": result.elapsed_ms, "sql": asked["sql"], "as_of": asked["as_of"]}
         return model_call(go)
+
+    # -- reading the data from elsewhere: Power BI and Excel (odata.py), AI assistants (mcp.py) ------------
+
+    def reader(request: Request, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)] = None) -> None:
+        """Whoever a data key was made by: as a password (Power BI's Basic sign-in), a bearer token or ?key=. A
+        sign-in or the API token works too. A key opens only this, and stops working when its owner may not sign in."""
+        scheme, _, rest = request.headers.get("authorization", "").partition(" ")
+        given = credentials.credentials if credentials else request.query_params.get("key", "")
+        if scheme.lower() == "basic":
+            try:
+                given = base64.b64decode(rest.strip(), validate=True).decode().partition(":")[2]
+            except ValueError:
+                given = "not a key"
+        ask_again = {"WWW-Authenticate": 'Basic realm="eyetable", charset="UTF-8"'}
+        if not given:
+            raise HTTPException(401, "sign in with your email and a data key", headers=ask_again)
+        if credentials and not given.startswith(DATA_KEY_PREFIX):
+            authorized(request, credentials)
+            return
+        email = store.whose_data_key(given) if given.startswith(DATA_KEY_PREFIX) else None
+        role = signin.role_of(email) if email else None
+        if role is None:
+            auth_failures.hit(client_ip(request))
+            raise HTTPException(401, "that data key doesn't work; make another on the eyetable page", headers=ask_again)
+        access = directory.access_of(email, role)
+        request.state.user, request.state.role = email, role
+        request.state.scope = access_mod.Scope(store, access) if access.limited else None
+
+    def key_owner(request: Request) -> str:
+        email = user_of(request) or ""
+        if "@" not in email:
+            raise HTTPException(409, "a data key reads as the person who made it: sign in as yourself to make one")
+        return email
+
+    @app.get("/api/data-keys", dependencies=auth)
+    def list_data_keys(request: Request) -> dict[str, Any]:
+        """Your data keys (not the keys themselves, which aren't kept), and the addresses they open."""
+        root = str(request.url.replace(path=prefix, query=""))
+        return jsonable_encoder({"keys": store.list_data_keys(key_owner(request)), "odata": f"{root}/api/odata", "mcp": f"{root}/api/mcp"})
+
+    @app.post("/api/data-keys", dependencies=auth)
+    def add_data_key(body: DataKeyIn, request: Request) -> dict[str, Any]:
+        """A key that reads the models and tables you see, as you, and does nothing else. Shown this once."""
+        email = key_owner(request)
+        if len(store.list_data_keys(email)) >= 20:
+            raise HTTPException(409, "you have 20 data keys; remove one you no longer use")
+        return {"key": store.add_data_key(email, body.name.strip())}
+
+    @app.delete("/api/data-keys/{key_id}", dependencies=auth)
+    def remove_data_key(key_id: int, request: Request) -> dict[str, Any]:
+        if not store.remove_data_key(key_owner(request), key_id):
+            raise HTTPException(404, "you have no such data key")
+        return {"removed": key_id}
+
+    def readable_things(request: Request) -> list[dict[str, Any]]:
+        """Every model and loaded table the person sees: {name, kind, row (asked like a model), columns or None}."""
+        out, taken = [], set()
+        scope = scope_of(request)
+        for r in store.list_models():
+            limits = limits_of(request, r)
+            if limits or limits is None and sees_all_tables(request, r):
+                out.append({"name": odata.safe(r.name, taken), "kind": "model", "row": r, "sees": audit.rows_said(limits) if limits else "every row"})
+        for src in sorted(store.list_sources(), key=lambda s: s.name):
+            destination = (src.config or {}).get("destination") or "eyetable"
+            if scope is not None and (destination != "eyetable" or not scope.source(src.name)):
+                continue
+            tables = access_mod._tables(store, src)
+            for ref in tables:
+                out.append({"name": odata.safe(src.name if len(tables) == 1 else ref.rsplit(".", 1)[-1], taken), "kind": "table",
+                            "sees": "every row", "ref": ref, "destination": destination})
+        return out
+
+    def with_columns(things: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The same, each with the columns people use; one that can't be read now is left out."""
+        by_db: dict[str, dict[str, list[dict[str, str]]]] = {}
+        out = []
+        for t in things:
+            try:
+                if t["kind"] == "model":
+                    model = model_of(t)
+                    columns = [{"name": f["name"], "type": f["type"], "kind": f["kind"]} for f in model["fields"] if not f["hidden"] and not f["system"]]
+                else:
+                    if t["destination"] not in by_db:
+                        from eyetable import destquery
+
+                        listed = queries.tables() if t["destination"] == "eyetable" else destquery.schema(store, t["destination"])["tables"]
+                        by_db[t["destination"]] = {x["table"].lower(): x["columns"] for x in listed}
+                    found = by_db[t["destination"]]
+                    _, _, db_store = model_db(t["destination"])
+                    schema, name = db_store.split(t["ref"])
+                    raw = next((found[k] for k in (t["ref"].lower(), name.lower(), f"{schema}.{name}".lower()) if k in found), None)
+                    if raw is None:  # not loaded yet
+                        continue
+                    columns = [{"name": c["name"], "type": c["type"], "kind": modeling.kind_of(c["type"])} for c in raw
+                               if not modeling.SYSTEM.match(c["name"])]
+            except (HTTPException, modeling.ModelError, QueryError):
+                log.info("%s can't be read now, so it's left out", t["name"], exc_info=True)
+                continue
+            out.append({**t, "columns": columns})
+        return out
+
+    def model_of(t: dict[str, Any]) -> dict[str, Any]:
+        """A model, compiled; or a table's current rows as a model of one table, its columns under their own names."""
+        if t["kind"] == "model":
+            model = compile_model(t["row"].sql, t["row"].destination)
+            untyped = [f for f in model["fields"] if not f["type"] and not f["hidden"]]
+            if untyped:  # calculations: what they come to says what they are
+                sql = modeling.export_sql(model, model["dialect"], [f["name"] for f in untyped])
+                rows = model_run(sql, t["row"].destination, 200, 30).rows
+                for i, f in enumerate(untyped):
+                    seen = [r[i] for r in rows if r[i] is not None]
+                    if seen and all(isinstance(v, bool) for v in seen):
+                        f.update(type="boolean", kind="boolean")
+                    elif seen and all(isinstance(v, (int, float, decimal.Decimal)) and not isinstance(v, bool) for v in seen):
+                        f.update(type="numeric", kind="number")
+            return model
+        _, _, db_store = model_db(t["destination"])
+        view = db_store.current_view(t["ref"])
+        schema, name = db_store.split(view if db_store.table_exists(view) or view_exists(db_store, view) else t["ref"])
+        dialect = db_store.db.dialect.name
+        written = modeling.SQLGLOT_DIALECT.get(dialect, dialect)
+        columns = [c["name"] for c in db_store.columns(db_store.ref(schema, name))]
+        tree = sqlglot.exp.select(*[sqlglot.exp.alias_(sqlglot.exp.column(c, table="t", quoted=True), sqlglot.exp.to_identifier(c, quoted=True))
+                                    for c in columns]).from_(sqlglot.exp.alias_(sqlglot.exp.table_(name, db=schema, quoted=True), "t", table=True))
+        t["row"] = SimpleNamespace(name=f"table:{t['destination']}:{t['ref']}", sql=tree.sql(dialect=written), destination=t["destination"], limit_by=None)
+        return compile_model(t["row"].sql, t["destination"])
+
+    def view_exists(db_store: Any, ref: str) -> bool:
+        import sqlalchemy as sa
+
+        schema, name = db_store.split(ref)
+        return name in sa.inspect(db_store.db).get_view_names(schema=schema)
+
+    def thing_named(request: Request, name: str) -> dict[str, Any]:
+        found = next((t for t in readable_things(request) if t["name"].lower() == name.strip().lower()), None)
+        ready = with_columns([found]) if found else []
+        if not ready:
+            raise HTTPException(404, f"there's no model or table named {name}, or you don't see it")
+        return ready[0]
+
+    @app.post("/api/mcp", dependencies=[Depends(reader)])
+    def mcp_endpoint(request: Request, body: Annotated[Any, Body()] = None) -> Any:
+        """The MCP server (mcp.py): an AI assistant asks the models and tables its person sees."""
+        class Data:
+            things = staticmethod(lambda: with_columns(readable_things(request)))
+            thing = staticmethod(lambda name: thing_named(request, name))
+
+            @staticmethod
+            def ask(thing, dimensions, measures, filters, order, limit):
+                if thing["kind"] == "table":
+                    model_of(thing)
+                got = ask_model(request, thing["row"], dimensions, measures, filters, order, limit)
+                r = got["result"]
+                return {"columns": r.columns, "rows": [[_json_safe(v) for v in x] for x in r.rows], "more_rows": r.truncated,
+                        "as_of": got["as_of"]}
+
+        def problem(exc: Exception) -> str | None:
+            if isinstance(exc, HTTPException):
+                return str(exc.detail)
+            return str(exc) if isinstance(exc, (modeling.ModelError, QueryError)) else None
+
+        messages = body if isinstance(body, list) else [body]
+        if not messages or len(messages) > 20:
+            raise HTTPException(400, "send one JSON-RPC request, or up to 20")
+        answers = [a for a in (mcp.answer(m, Data, __version__, problem) for m in messages) if a is not None]
+        if not answers:
+            return Response(status_code=202)
+        return JSONResponse(jsonable_encoder(answers if isinstance(body, list) else answers[0]))
+
+    exporting = threading.BoundedSemaphore(4)
+
+    @app.get("/api/odata", dependencies=[Depends(reader)])
+    @app.get("/api/odata/{rest:path}", dependencies=[Depends(reader)])
+    def odata_feed(request: Request, rest: str = "") -> Any:
+        """The OData feed (odata.py): what there is, $metadata, and each model's or table's rows."""
+        root = str(request.url.replace(path=f"{prefix}/api/odata", query=""))
+        version = {"OData-Version": "4.0"}
+        rest = rest.strip("/")
+
+        def refuse(status: int, message: str) -> JSONResponse:
+            return JSONResponse({"error": {"code": str(status), "message": message}}, status_code=status, headers=version)
+
+        if not rest:
+            return JSONResponse({"@odata.context": f"{root}/$metadata", "value": [
+                {"name": t["name"], "kind": "EntitySet", "url": t["name"]} for t in with_columns(readable_things(request))]}, headers=version)
+        if rest == "$metadata":
+            return Response(odata.metadata([(t["name"], odata.properties(t["columns"])) for t in with_columns(readable_things(request))]),
+                            media_type="application/xml", headers=version)
+        name, _, more = rest.partition("/")
+        if more not in ("", "$count") or "(" in name:
+            return refuse(501, "that part of OData isn't supported")
+        try:
+            thing = thing_named(request, name)
+            props = odata.properties(thing["columns"])
+            asked = odata.question({k: v for k, v in request.query_params.items() if k != "key"}, props)
+            model, row = model_of(thing), thing["row"]
+            limits, dialect = limits_of(request, row), model["dialect"]
+            scope = scope_of(request) if sees_all_tables(request, row) else None
+            columns = [p["column"] for p in asked["props"]] or [props[0]["column"]]
+            whole = list(row.limit_by or [])
+            sql = modeling.export_sql(model, dialect, columns, asked["where"], limits, asked["order"], bool(asked["skip"]), whole)
+            total = None
+            if more or asked["count"]:
+                rows = modeling.export_sql(model, dialect, whole or columns[:1], asked["where"], limits, whole=whole or columns[:1])
+                total = run_model_sql(f"SELECT COUNT(*) AS n FROM ({rows}) q", row.destination, 1, scope).rows[0][0]
+        except odata.ODataError as exc:
+            return refuse(exc.status, str(exc))
+        except HTTPException as exc:
+            return refuse(exc.status_code, str(exc.detail))
+        except (modeling.ModelError, QueryError) as exc:
+            return refuse(400, str(exc))
+        if more:
+            return Response(str(total), media_type="text/plain", headers=version)
+        if not exporting.acquire(timeout=20):
+            return refuse(503, "several big reads are running; try again in a minute")
+
+        def read(sink: Any) -> None:
+            most = (asked["skip"] + asked["top"]) if asked["top"] is not None else 10**12
+            if row.destination == "eyetable":
+                queries.run(sql, most, file_aliases(scope), scope.tables() if scope else None, most=10**12, timeout_s=cubes.BUILD_TIMEOUT_S, sink=sink)
+            else:
+                from eyetable import destquery
+
+                destquery.run(store, row.destination, sql, most, cubes.BUILD_TIMEOUT_S, most=10**12, sink=sink)
+
+        head = {"@odata.context": f"{root}/$metadata#{thing['name']}", **({"@odata.count": total} if total is not None else {})}
+        names, types = [p["name"] for p in asked["props"]], [p["edm"] for p in asked["props"]]
+
+        def lines(rows: list[Any], first: int) -> str:
+            return ",".join(odata.write_row(names, types, r, first + i) for i, r in enumerate(rows))
+
+        return StreamingResponse(exports.stream(read, json.dumps(head)[:-1] + ', "value": [', lines, "]}", asked["skip"], exporting.release),
+                                 media_type="application/json;odata.metadata=minimal", headers=version)
 
     # -- jump boxes: SSH hosts database sources can be reached through (see jumpbox.py) --------
 

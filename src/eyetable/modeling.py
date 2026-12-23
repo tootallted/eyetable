@@ -36,6 +36,8 @@ DEDUPED = {"sum", "avg", "count"}  # these would count a repeated row more than 
 OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "like", "is null", "is not null")
 SQLGLOT_DIALECT = {"postgresql": "postgres", "mssql": "tsql", "sqlite": "sqlite", "mysql": "mysql"}
 SYSTEM = re.compile(r"^ET_", re.I)
+# a number that names something rather than measuring it: customer_id, InvoiceNo, year
+LABEL_NUMBER = re.compile(r"(^|_)(id|key|code|no|num|nbr|number|year|month|quarter|week|day|zip)$|[a-z](Id|ID|Key|Code|No|Num|Number|Year|Month)$", re.I)
 
 
 class ModelError(ValueError):
@@ -191,6 +193,19 @@ def compile_model(sql: str, dialect: str, columns_of: Callable[[str], list[dict[
         for k in t.row_key:
             if not any(f["table"] == t.alias and f["column"] == k for f in fields):
                 add(t, k, f"{t.label}_{k}", next((str(c.get("type", "")) for c in t.columns if c["name"] == k), ""), hidden=True)
+
+    joined: set[tuple[str, str]] = set()  # the columns the tables are joined on, which are never amounts
+    for j in tree.args.get("joins") or []:
+        for c in (j.args.get("on") or exp.Null()).find_all(exp.Column):
+            owner = by_alias.get(c.table.lower()) if c.table else None
+            joined |= {((owner or t).alias, c.name.lower()) for t in ([owner] if owner else tables)}
+        for c in j.args.get("using") or []:
+            joined |= {(t.alias, c.name.lower()) for t in tables}
+    row_keys = {(t.alias, k.lower()) for t in tables for k in t.row_key}
+    for f in fields:
+        here = (f["table"], (f["column"] or "").lower())
+        f["amount"] = bool(f["table"]) and f["kind"] == "number" and here not in joined and here not in row_keys \
+            and not LABEL_NUMBER.search(f["column"])
 
     flat = tree.copy()
     flat.set("expressions", [exp.alias_(f["_node"].copy(), exp.to_identifier(f["name"], quoted=True)) for f in fields])
@@ -390,6 +405,47 @@ def page_of(tree: exp.Select, page: int, size: int = PAGE_SIZE) -> exp.Select:
          .where(exp.and_(exp.GT(this=n, expression=exp.Literal.number(first)),
                          exp.LTE(this=n, expression=exp.Literal.number(first + size + 1))))
          .order_by(n))
+
+
+def export_sql(model: dict[str, Any], dialect: str, columns: list[str], where: exp.Expression | None = None,
+               limits: list[dict[str, Any]] | None = None, order: list[tuple[str, bool]] | None = None, steady: bool = False,
+               whole: list[str] | None = None) -> str:
+    """The model's rows, for something that will add them up itself: a table's amounts are on the first of its
+    row's copies and blank on the others, so adding them up counts each once. `steady`: always in the same order.
+    `whole`: columns to leave on every copy."""
+    fields = {f["name"]: f for f in model["fields"]}
+    keys = {t["alias"]: t["key_fields"] for t in model["tables"]}
+    q = lambda n: exp.column(n, quoted=True)  # noqa: E731
+    keep = {n.lower() for n in whole or []}
+    numbered: dict[str, str] = {}
+    selects = []
+    for n in columns:
+        f = fields[n]
+        if f["amount"] and len(keys) > 1 and n.lower() not in keep:
+            rn = numbered.setdefault(f["table"], f"__rn_{len(numbered)}")
+            selects.append(exp.alias_(exp.Case(ifs=[exp.If(this=exp.EQ(this=q(rn), expression=exp.Literal.number(1)), true=q(n))]),
+                                      exp.to_identifier(n, quoted=True)))
+        else:
+            selects.append(q(n))
+    every_key = [k for t in keys for k in keys[t]]
+    inner = exp.select(exp.Star()).from_(exp.alias_(exp.Subquery(this=sqlglot.parse_one(model["flat_sql"], read="postgres")), "m", table=True))
+    for table, rn in numbered.items():
+        # which copy keeps the amounts is always the same one, so two reads of the feed agree
+        others = [k for k in every_key if k not in keys[table]] or keys[table]
+        inner = inner.select(exp.alias_(exp.Window(this=exp.RowNumber(), partition_by=[q(k) for k in keys[table]],
+                                                   order=exp.Order(expressions=[exp.Ordered(this=q(k)) for k in others])),
+                                        exp.to_identifier(rn, quoted=True)))
+    tests = conditions(None, limits, lambda name: next((f, q(f["name"])) for f in model["fields"] if f["name"].lower() == name.lower())) \
+        if limits is not None else []
+    if where is not None:
+        tests.append(where)
+    if tests:
+        inner = inner.where(exp.and_(*tests))
+    out = exp.select(*selects).from_(exp.alias_(exp.Subquery(this=inner), "x", table=True))
+    if order or steady:
+        out = out.order_by(*[exp.Ordered(this=q(n), desc=down) for n, down in order or []],
+                           *[exp.Ordered(this=q(k)) for k in every_key if steady])
+    return out.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))
 
 
 def rows_sql(model: dict[str, Any], dialect: str) -> str:

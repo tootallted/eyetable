@@ -170,6 +170,30 @@ def test_kept_totals_and_row_limits_are_each_tenants_own(world):
     assert [p["email"] for p in w.c.get("/api/models/m/limits", headers=red).json()["people"]] == ["operator@red.co", "reader@red.co"]
 
 
+def test_a_data_key_opens_only_its_own_tenant(world):
+    w = world
+    keys, at = {}, {}
+    for name in w.ids:
+        h = w.as_(f"reader@{name}.co")
+        keys[name] = w.c.post("/api/data-keys", headers=h, json={"name": "Power BI"}).json()["key"]
+        at[name] = w.c.get("/api/data-keys", headers=h).json()["odata"].replace("http://testserver", "")
+    assert at["home"] == "/api/odata" and at["red"].startswith("/t/") and at["red"] != at["blue"]
+    for name in w.ids:
+        for other in w.ids:
+            r = w.c.get(f"{at[name]}/ledger", headers={"Authorization": f"Bearer {keys[other]}"})
+            assert r.status_code == (200 if name == other else 401), (name, other)
+            assert not others(r.text, name)
+            if name == other:
+                assert f"{name}-secret" in r.text and f"{at[name]}/$metadata" in r.text
+        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_data", "arguments": {"name": "m", "group_by": ["ledger_what"]}}}
+        r = w.c.post(at[name].replace("odata", "mcp"), headers={"Authorization": f"Bearer {keys[name]}"}, json=ask)
+        assert f"{name}-secret" in r.text and not others(r.text, name)
+    # moved to another organization: their key and what they were given stay behind, gone
+    assert w.c.put("/api/admin/users/reader@red.co/tenant", headers=w.as_("ted@home.co"), json={"tenant_id": w.ids["blue"]}).status_code == 200
+    assert w.stores["red"].list_data_keys("reader@red.co") == []
+    assert w.c.get(at["red"], headers={"Authorization": f"Bearer {keys['red']}"}).status_code == 401
+
+
 def test_published_models_and_their_keys(world):
     w = world
     links = {n: w.c.get("/api/models/m", headers=w.as_("ted@home.co", n)).json()["api"] for n in w.ids}
