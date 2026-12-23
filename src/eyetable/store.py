@@ -32,6 +32,8 @@ from sqlalchemy.schema import CreateSchema
 
 from eyetable.identifiers import column_name
 from eyetable.models import DatasetInfo
+from eyetable.network import Network
+from eyetable.people import PeopleTables, make_customer_tables, make_people_tables
 from eyetable.types import infer_columns, merge_kinds
 
 JSONType = sa.JSON().with_variant(JSONB(), "postgresql")
@@ -227,7 +229,7 @@ def _routed(fn: Callable) -> Callable:
     return run
 
 
-class CoreStore:
+class CoreStore(PeopleTables):
     def __init__(self, url: str, meta_schema: str = "eyetable", data_schema: str = "eyetable_raw"):
         self.db = sa.create_engine(url)
         sqlite = self.db.dialect.name == "sqlite"
@@ -236,6 +238,7 @@ class CoreStore:
         self.schema_hooks: list = []  # called with each schema ensure_schema creates (QueryRunner shares it)
         self._merges = threading.local()  # the last history merge's counts, per thread (take_merge_stats)
         self._schemas_made: set[str] = set()
+        self.network = Network()  # its jump boxes, Microsoft sign-ins and, for a tenant, where it may connect
         self.secret_key: str | None = None  # set by the Engine: opens destinations' stored connections
         self._routes: dict[str, str] | None = None  # table ref -> destination, for sources routed elsewhere
         self._dest_stores: dict[str, tuple[Any, "CoreStore"]] = {}
@@ -324,45 +327,8 @@ class CoreStore:
             sa.Column("connected_at", UTCDateTime(), nullable=False),
             sa.Column("last_used_at", UTCDateTime()),
         )
-        # Who may sign in, with which role, and the customers they belong to (see users.py).
-        self.users = sa.Table(
-            "users",
-            self.metadata,
-            sa.Column("email", sa.String(254), primary_key=True),
-            sa.Column("role", sa.String(16), nullable=False),
-            sa.Column("name", sa.Text),
-            sa.Column("created_at", UTCDateTime(), nullable=False),
-            sa.Column("updated_at", UTCDateTime(), nullable=False),
-            sa.Column("last_sign_in_at", UTCDateTime()),
-            sa.Column("last_provider", sa.String(16)),
-            sa.Column("disabled", sa.Boolean),  # true: may not sign in for now (empty means enabled)
-            sa.Column("password_hash", sa.Text),  # scrypt (passwords.py); none: Google / Microsoft only
-            sa.Column("must_change_password", sa.Boolean),  # a temporary password: choose your own first
-            sa.Column("password_set_at", UTCDateTime()),
-            sa.Column("access", sa.JSON(none_as_null=True)),  # which data they see (access.py); empty: nothing yet
-        )
-        # One-time password reset links (passwords.py): only each token's SHA-256 is kept.
-        self.password_resets = sa.Table(
-            "password_resets",
-            self.metadata,
-            sa.Column("token_hash", sa.String(64), primary_key=True),
-            sa.Column("email", sa.String(254), nullable=False),
-            sa.Column("expires_at", UTCDateTime(), nullable=False),
-            sa.Column("used_at", UTCDateTime()),
-        )
-        self.customers = sa.Table(
-            "customers",
-            self.metadata,
-            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
-            sa.Column("name", sa.String(80), nullable=False, unique=True),
-            sa.Column("created_at", UTCDateTime(), nullable=False),
-        )
-        self.user_customers = sa.Table(
-            "user_customers",
-            self.metadata,
-            sa.Column("email", sa.String(254), primary_key=True),
-            sa.Column("customer_id", sa.Integer, primary_key=True),
-        )
+        make_people_tables(self, UTCDateTime)  # who may sign in, their roles and customers (people.py)
+        make_customer_tables(self, UTCDateTime)
         # The databases sources can load into besides eyetable's own (see destinations.py); the
         # connection config keeps any password encrypted.
         self.destinations = sa.Table(
@@ -878,126 +844,6 @@ class CoreStore:
                 .values(status="failed", finished_at=_now())
             )
             return result.rowcount
-
-    # -- users and customers (users.py) ---------------------------------------------
-
-    def list_users(self) -> list[dict[str, Any]]:
-        with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.users).order_by(self.users.c.email)).mappings().all()
-        return [dict(r) for r in rows]
-
-    def count_users(self) -> int:
-        with self.db.connect() as conn:
-            return conn.execute(sa.select(sa.func.count()).select_from(self.users)).scalar_one()
-
-    def get_user_role(self, email: str) -> str | None:
-        """The user's role; None for someone who isn't a user, or is disabled for now."""
-        with self.db.connect() as conn:
-            row = conn.execute(sa.select(self.users.c.role, self.users.c.disabled).where(self.users.c.email == email)).first()
-        return row.role if row and not row.disabled else None
-
-    def get_password(self, email: str) -> dict[str, Any] | None:
-        """The user's password hash, whether it's temporary, when it was set, and whether they're
-        disabled; None for someone who isn't a user."""
-        with self.db.connect() as conn:
-            row = conn.execute(sa.select(self.users.c.password_hash, self.users.c.must_change_password,
-                                         self.users.c.password_set_at, self.users.c.disabled, self.users.c.name)
-                               .where(self.users.c.email == email)).mappings().first()
-        return dict(row) if row else None
-
-    def set_password(self, email: str, password_hash: str | None, must_change: bool) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(
-                password_hash=password_hash, must_change_password=must_change, password_set_at=_now(), updated_at=_now()))
-            # a new password ends the reset links sent before it
-            conn.execute(sa.delete(self.password_resets).where(self.password_resets.c.email == email))
-
-    def add_password_reset(self, token_hash: str, email: str, expires_at: dt.datetime) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.delete(self.password_resets).where(self.password_resets.c.expires_at < _now()))
-            conn.execute(sa.insert(self.password_resets).values(token_hash=token_hash, email=email, expires_at=expires_at))
-
-    def use_password_reset(self, token_hash: str) -> str | None:
-        """The email a reset token is for, marking it used; None if it's unknown, used or expired."""
-        with self.db.begin() as conn:
-            row = conn.execute(sa.select(self.password_resets).where(
-                self.password_resets.c.token_hash == token_hash)).mappings().first()
-            if not row or row["used_at"] is not None or row["expires_at"] < _now():
-                return None
-            done = conn.execute(sa.update(self.password_resets).where(
-                self.password_resets.c.token_hash == token_hash, self.password_resets.c.used_at.is_(None))
-                .values(used_at=_now())).rowcount
-            return row["email"] if done == 1 else None
-
-    def set_user_disabled(self, email: str, disabled: bool) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(disabled=disabled, updated_at=_now()))
-
-    def get_user_access(self, email: str) -> dict[str, Any] | None:
-        with self.db.connect() as conn:
-            return conn.execute(sa.select(self.users.c.access).where(self.users.c.email == email)).scalar()
-
-    def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None,
-                  access: dict[str, Any] | None = None) -> None:
-        """Add or change a user; `customer_ids` replaces their customers (None: none listed), and
-        `access` which data they see (None: as it was; nothing for a new user)."""
-        now = _now()
-        with self.db.begin() as conn:
-            old = conn.execute(sa.select(self.users).where(self.users.c.email == email)).mappings().first()
-            values = {"role": role, "updated_at": now}
-            if name:
-                values["name"] = name
-            if access is not None:
-                values["access"] = access
-            if old:
-                conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
-            else:
-                conn.execute(sa.insert(self.users).values(email=email, created_at=now, **values))
-            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.email == email))
-            if customer_ids:
-                conn.execute(sa.insert(self.user_customers), [{"email": email, "customer_id": c} for c in customer_ids])
-
-    def delete_user(self, email: str) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.email == email))
-            conn.execute(sa.delete(self.users).where(self.users.c.email == email))
-
-    def touch_sign_in(self, email: str, provider: str, name: str | None) -> None:
-        values: dict[str, Any] = {"last_sign_in_at": _now(), "last_provider": provider}
-        if name:
-            values["name"] = name
-        with self.db.begin() as conn:
-            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
-
-    def user_customer_ids(self, email: str) -> list[int]:
-        with self.db.connect() as conn:
-            return sorted(conn.execute(sa.select(self.user_customers.c.customer_id).where(
-                self.user_customers.c.email == email)).scalars())
-
-    def customer_members(self) -> dict[int, list[str]]:
-        with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.user_customers)).all()
-        out: dict[int, list[str]] = {}
-        for r in rows:
-            out.setdefault(r.customer_id, []).append(r.email)
-        return out
-
-    def list_customers(self) -> list[dict[str, Any]]:
-        with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.customers).order_by(self.customers.c.name)).mappings().all()
-        return [dict(r) for r in rows]
-
-    def save_customer(self, name: str, customer_id: int | None = None) -> int:
-        with self.db.begin() as conn:
-            if customer_id is None:
-                return conn.execute(sa.insert(self.customers).values(name=name, created_at=_now())).inserted_primary_key[0]
-            conn.execute(sa.update(self.customers).where(self.customers.c.id == customer_id).values(name=name))
-            return customer_id
-
-    def delete_customer(self, customer_id: int) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.customer_id == customer_id))
-            conn.execute(sa.delete(self.customers).where(self.customers.c.id == customer_id))
 
     # -- destinations ----------------------------------------------------------
 
@@ -1748,7 +1594,7 @@ class CoreStore:
         from eyetable import dbconnect
         from eyetable.credentials import decrypt_secrets
 
-        engine, _ = dbconnect.make_engine(decrypt_secrets(row.config, self.secret_key), fast=True)
+        engine, _ = dbconnect.make_engine(decrypt_secrets(row.config, self.secret_key), fast=True, network=self.network)
         store = DataStore(self, engine, row.schema_name, dest_id)
         self._dest_stores[dest_id] = (row.updated_at, store)
         return store

@@ -86,7 +86,7 @@ def test_users_from_before_keep_seeing_everything(tmp_path):
 
 
 def test_choosing_from_the_command_line(store, monkeypatch):
-    monkeypatch.setattr(cli, "_directory", lambda: Directory(store))
+    monkeypatch.setattr(cli, "_directory", lambda tenant=None: Directory(store))
     store.save_source("ledger", "file", {})
     store.set_source_tags("ledger", ["finance"])
     r = CliRunner().invoke(cli.app, ["users", "add", "ann@x.co", "--role", "developer", "--see", "all,-finance"])
