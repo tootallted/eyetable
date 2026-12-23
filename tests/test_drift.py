@@ -200,6 +200,40 @@ def test_what_is_remembered_holds_none_of_the_data(store, engine):
     assert "Austin" not in kept and "Texas" not in kept
 
 
+def current(store):
+    return values(store, f'SELECT COUNT(*), SUM("ET_isCurrent"), SUM("ET_TOMBSTONE") FROM {T}')[0]
+
+
+def test_a_load_cut_short_doesnt_mark_everything_deleted(store, engine):
+    load(engine, csv(), create=True)
+    keys.choose_key(store, T, ["id"])
+    load(engine, csv())
+    r = load(engine, csv(198))  # two rows really went
+    assert "2 deleted in the source" in r.note and r.warnings == [] and current(store) == (200, 198, 2)
+    [w] = load(engine, csv(40)).warnings
+    assert "The rows that didn't come were not marked as deleted." in w and "then marks the missing rows as deleted" in w
+    assert current(store) == (200, 198, 2)
+    r = load(engine, b"id,city,state,amount,ordered\n")
+    assert r.status == "held" and "no rows at all" in r.note and current(store) == (200, 198, 2)
+    load(engine, csv(40))
+    engine.expect(T)  # it's right: the next full load believes it
+    r = load(engine, csv(40))
+    assert "158 deleted in the source" in r.note and r.warnings == [] and current(store) == (200, 40, 160)
+
+
+def test_an_incremental_load_with_nothing_new_into_a_history_table(store, engine, erp):
+    _, table = erp
+    keys.choose_key(store, table, ["id"])
+    engine.reload_source("erp")
+    keys.choose_increment(store, table, "id")
+    store.save_table_key(table, ["city", "id"])
+    db = erp[0]
+    with db.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM orders WHERE id = 39")  # even the row at the boundary is gone
+    [r] = engine.reload_source("erp", incremental=True)
+    assert (r.status, r.rows, r.warnings) == ("succeeded", 0, []), r
+
+
 # -- who's told -----------------------------------------------------------------------------
 
 

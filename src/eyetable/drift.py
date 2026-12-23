@@ -251,7 +251,12 @@ def _where_used(table: str, old: str, new: str | None, views: list[str] | None, 
     return "If a report or model uses it, change that; if it should still be there, check the source."
 
 
-def compare_values(table: str, was: dict[str, Any], now: dict[str, Any], *, full: bool) -> list[dict[str, str]]:
+def far_fewer(rows: int, usual: int | None) -> bool:
+    """Too few rows for a full load to be believed about which ones were deleted."""
+    return bool(usual) and usual - rows >= ENOUGH and rows < usual * 0.5
+
+
+def compare_values(table: str, was: dict[str, Any], now: dict[str, Any], *, full: bool, not_deleted: bool = False) -> list[dict[str, str]]:
     """At most one warning: how this load doesn't look like the ones before it."""
     parts: list[str] = []
     a, b = was["columns"], now["columns"]
@@ -259,8 +264,10 @@ def compare_values(table: str, was: dict[str, Any], now: dict[str, Any], *, full
         before, rows = was["rows"], now["rows"]
         if before and not rows:
             parts.append(f"It brought no rows; the one before had {before:,}.")
-        elif abs(rows - before) >= ENOUGH and (rows < before * 0.5 or rows > before * 3):
+        elif abs(rows - before) >= ENOUGH and (far_fewer(rows, before) or rows > before * 3):
             parts.append(f"It brought {rows:,} rows, where {before:,} is usual.")
+        if not_deleted and parts:
+            parts.append("The rows that didn't come were not marked as deleted.")
     both = [c for c in a if c in b and a[c]["seen"] >= ENOUGH and b[c]["seen"] >= ENOUGH]
     swapped, odd = {}, {}
     for c in both:
@@ -289,13 +296,16 @@ def compare_values(table: str, was: dict[str, Any], now: dict[str, Any], *, full
         parts.append(_list(list(odd.values())) + ".")
     if not parts:
         return []
-    if swapped or len([c for c in odd if "empty" not in odd[c]]) >= 2:
+    if not_deleted and full:
+        todo = "Check the source, and load it again if rows are missing by mistake"
+    elif swapped or len([c for c in odd if "empty" not in odd[c]]) >= 2:
         parts.append("The columns may have been moved around in the file.")
         todo = "Put the columns back in order and load it again"
     else:
         todo = "Check the source, and load it again if it's wrong"
+    then = " (the next full load then marks the missing rows as deleted)" if not_deleted and full else ""
     return [warning("data", f"This load of {table} doesn't look like the ones before. " + " ".join(parts),
-                    todo + "; if this is how it should be from now on, press That's expected.")]
+                    todo + f"; if this is how it should be from now on, press That's expected{then}.")]
 
 
 def _round(n: float) -> str:

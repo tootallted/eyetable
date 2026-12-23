@@ -70,7 +70,7 @@ def test_a_history_table_with_a_view_on_it_merges_and_keeps_the_view(pg):
     r = engine.ingest_upload("parts", "p.csv", b"id,name\n1,BOLT\n3,washer\n", mode="replace")
     assert r.status == "succeeded", r.error
     assert "history: 1 new, 1 changed, 0 unchanged" in r.note and "warning: colour is no longer in the source" in r.note
-    assert rows(store, f"SELECT id, colour FROM {views}.colours ORDER BY id") == [(1, None), (2, "blue"), (3, None)]
+    assert rows(store, f"SELECT id, colour FROM {views}.colours ORDER BY id") == [(1, None), (3, None)]  # 2 is gone from the source
 
 
 def test_without_views_on_it_a_table_is_still_swapped(pg):

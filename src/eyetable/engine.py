@@ -213,6 +213,7 @@ class Engine:
         mode: str = "replace",
         create: bool = False,
         keep_file: bool = True,
+        whole: bool = True,
     ) -> RunResult:
         """Load an uploaded file into a file source's table.
 
@@ -247,7 +248,8 @@ class Engine:
             self.store.link_upload(upload_id, run_id)
         try:
             rows = self.store.write(
-                table, self._counted(table, conn.read(DATASET_KEY)), mode, run_id, origin=f"{source} - {conn.origin(DATASET_KEY)}"
+                table, self._counted(table, conn.read(DATASET_KEY)), mode, run_id, origin=f"{source} - {conn.origin(DATASET_KEY)}",
+                whole=whole,
             )
         except Exception as exc:
             failed = self._failed(run_id, table, exc)
@@ -656,6 +658,7 @@ class Engine:
                     result = self.ingest_upload(
                         source, upload.filename, self.store.upload_content(upload.id),
                         mode="replace" if i == 0 else "append", keep_file=False,
+                        whole=len(history[start:]) == 1,  # the first of several files isn't the whole table
                     )
                 results.append(result)
                 done += result.rows
@@ -919,7 +922,7 @@ class Engine:
                     if any("incremental column" in w["todo"] for w in changed):
                         found = []  # that says it already
                     found += changed
-                    odd = drift.compare_values(table, was, now, full=full)
+                    odd = drift.compare_values(table, was, now, full=full, not_deleted=facts["not_deleted"])
                     found += odd
                 shapes = {"normal": drift.next_normal(was, now, full, bool(odd)), "latest": drift.next_normal(was, now, full, False)}
             if shapes or found:
@@ -943,7 +946,9 @@ class Engine:
         stats = self.store.take_merge_stats()
         parts = [note] if note else []
         if stats:
-            parts.append(f"history: {stats['new']:,} new, {stats['changed']:,} changed, {stats['unchanged']:,} unchanged")
+            parts.append(f"history: {stats['new']:,} new, {stats['changed']:,} changed, {stats['unchanged']:,} unchanged"
+                         + (f", {stats['deleted']:,} deleted in the source" if stats["deleted"] else "")
+                         + (f", {stats['returned']:,} back in the source" if stats["returned"] else ""))
         parts += ["warning: " + w for w in warnings]
         return "; ".join(parts) or None
 
