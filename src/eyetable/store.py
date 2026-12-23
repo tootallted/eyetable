@@ -456,6 +456,22 @@ class CoreStore:
             sa.Column("table_name", sa.Text, primary_key=True),
             sa.Column("hidden_at", UTCDateTime(), nullable=False),
         )
+        # The environment settings sources may use as ${NAME} (credentials.py). Approved on the server
+        # itself (eyetable secrets allow), never through the page.
+        self.source_env = sa.Table(
+            "source_env",
+            self.metadata,
+            sa.Column("name", sa.Text, primary_key=True),
+            sa.Column("approved_at", UTCDateTime(), nullable=False),
+        )
+        # Small facts about the running server, such as which key it started with (vault.py).
+        self.server_state = sa.Table(
+            "server_state",
+            self.metadata,
+            sa.Column("name", sa.String(64), primary_key=True),
+            sa.Column("value", sa.Text, nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
         self.uploads = sa.Table(
             "uploads",
             self.metadata,
@@ -477,6 +493,7 @@ class CoreStore:
         with self.db.begin() as conn:
             for schema in {self.meta_schema, self.data_schema} - {None}:
                 conn.execute(CreateSchema(schema, if_not_exists=True))
+        self._make_source_env()
         self.metadata.create_all(self.db)
         self._add_new_columns()
         self._rename_history_columns()
@@ -485,6 +502,57 @@ class CoreStore:
                 for col in ("mode", "started_at"):
                     conn.execute(sa.text(f"ALTER TABLE {self.qualified(self.ref(self.meta_schema, 'runs'))} "
                                          f"ALTER COLUMN {col} DROP NOT NULL"))
+
+    def _make_source_env(self) -> None:
+        """Make the list of settings sources may use. A database from before there was one starts with
+        those its sources already use (never eyetable's own), so they keep loading."""
+        from eyetable.credentials import env_refs, own_setting
+
+        insp = sa.inspect(self.db)
+        if insp.has_table("source_env", schema=self.meta_schema):
+            return
+        used: set[str] = set()
+        if insp.has_table("sources", schema=self.meta_schema):
+            used = {n for src in self.list_sources() for n in env_refs(src.config) if not own_setting(n)}
+        with self.db.begin() as conn:
+            self.source_env.create(conn)
+            if used:
+                conn.execute(sa.insert(self.source_env), [{"name": n, "approved_at": _now()} for n in sorted(used)])
+
+    def approved_env(self) -> set[str]:
+        """The environment settings sources may use as ${NAME}."""
+        self._make_source_env()  # a command run before the server was restarted after an update
+        with self.db.connect() as conn:
+            return set(conn.execute(sa.select(self.source_env.c.name)).scalars())
+
+    def approve_env(self, names: Iterable[str]) -> None:
+        from eyetable.credentials import SecretNotAllowedError, own_setting
+
+        names = sorted(set(names))
+        own = [n for n in names if own_setting(n)]
+        if own:
+            raise SecretNotAllowedError(f"{', '.join(own)}: eyetable's own settings can't be approved for sources")
+        new = [n for n in names if n not in self.approved_env()]
+        if new:
+            with self.db.begin() as conn:
+                conn.execute(sa.insert(self.source_env), [{"name": n, "approved_at": _now()} for n in new])
+
+    def disallow_env(self, name: str) -> bool:
+        """Stop sources using a setting; False if it wasn't approved."""
+        self._make_source_env()
+        with self.db.begin() as conn:
+            return bool(conn.execute(sa.delete(self.source_env).where(self.source_env.c.name == name)).rowcount)
+
+    def get_state(self, name: str) -> str | None:
+        self.server_state.create(self.db, checkfirst=True)
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.server_state.c.value).where(self.server_state.c.name == name)).scalar()
+
+    def set_state(self, name: str, value: str) -> None:
+        self.server_state.create(self.db, checkfirst=True)
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.server_state).where(self.server_state.c.name == name))
+            conn.execute(sa.insert(self.server_state).values(name=name, value=value, updated_at=_now()))
 
     def _add_new_columns(self) -> None:
         """Columns added after a table was first made (create_all leaves existing tables as they are)."""

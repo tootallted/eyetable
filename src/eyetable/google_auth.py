@@ -17,8 +17,9 @@ import threading
 from typing import Any
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken
 
+from eyetable.credentials import fernet
 from eyetable.store import CoreStore
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -47,7 +48,7 @@ class GoogleConnection:
         self.store = store
         self.client_id = client_id or ""
         self.client_secret = client_secret or ""
-        self._fernet = Fernet(secret_key.encode()) if secret_key else None
+        self._fernet = fernet(secret_key) if secret_key else None
         self._http = client or httpx.Client(timeout=30)
         self._lock = threading.Lock()
         self._access: tuple[str, dt.datetime] | None = None  # cached access token and its expiry

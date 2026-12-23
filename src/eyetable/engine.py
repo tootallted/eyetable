@@ -8,7 +8,7 @@ import os
 import threading
 import traceback
 from contextlib import contextmanager
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,7 +17,7 @@ from eyetable import filesets, gsheets, incremental, keys, loadlog, targets
 from eyetable import resume as resuming
 from eyetable.connectors import Connector, build_connector
 from eyetable.connectors.file import DATASET_KEY, FileConnector
-from eyetable.credentials import decrypt_secrets, resolve_env
+from eyetable.credentials import decrypt_secrets, env_refs, key_ring, resolve_env
 from eyetable.identifiers import SOURCE_NAME, table_name
 from eyetable.models import ColumnInfo, DatasetInfo
 from eyetable.statements import expand as expand_statements
@@ -162,27 +162,38 @@ class Engine:
 
     @property
     def secret_key(self) -> str | None:
-        """EYETABLE_SECRET_KEY: encrypts secrets kept in source configs."""
-        return (self._environ if self._environ is not None else os.environ).get("EYETABLE_SECRET_KEY")
+        """EYETABLE_SECRET_KEY: encrypts secrets kept in source configs (and any older keys that still
+        open them, see credentials.key_ring)."""
+        return key_ring(self._environ)
 
-    def _open(self, type_: str, config: dict[str, Any]) -> Connector:
-        return self._factory(type_, decrypt_secrets(resolve_env(config, self._environ), self.secret_key))
+    def _resolve(self, config: dict[str, Any], also: Collection[str] = ()) -> dict[str, Any]:
+        """A source's config with its ${NAME} references filled in, from the settings approved for sources."""
+        if not env_refs(config):
+            return config
+        return resolve_env(config, self._environ, self.store.approved_env() | set(also))
+
+    def _open(self, type_: str, config: dict[str, Any], also: Collection[str] = ()) -> Connector:
+        return self._factory(type_, decrypt_secrets(self._resolve(config, also), self.secret_key))
 
     def connector(self, source: str) -> Connector:
         src = self.store.get_source(source)
         return self._open(src.type, src.config)
 
     def add_source(
-        self, name: str, type_: str, config: dict[str, Any], replace: bool = False, verify: bool = True
+        self, name: str, type_: str, config: dict[str, Any], replace: bool = False, verify: bool = True,
+        approve_env: Collection[str] = (),
     ) -> None:
-        """Register a source. `config` may hold `${NAME}` secret references."""
+        """Register a source. `config` may hold `${NAME}` secret references, to settings approved for
+        sources; `approve_env` approves more, for someone who controls the server itself."""
         if not SOURCE_NAME.match(name):
             raise ValueError("source names are lowercase letters, digits and _, starting with a letter")
         if not replace and self.store.source_exists(name):
             raise ValueError(f"source {name!r} already exists (pass replace=True to overwrite)")
         if verify:
-            with self._open(type_, config) as conn:
+            with self._open(type_, config, also=approve_env) as conn:
                 conn.test()
+        if approve_env:
+            self.store.approve_env(approve_env)
         self.store.save_source(name, type_, config)
 
     def ingest_upload(
@@ -214,7 +225,7 @@ class Engine:
             if config.get("pattern") and keep_file:
                 raise ValueError(f"{source} reads {config['pattern']} from {config.get('folder')} on the server; "
                                  "put the file in that folder and reload, rather than uploading it")
-        conn = FileConnector(resolve_env(config, self._environ), content=content, filename=filename)
+        conn = FileConnector(self._resolve(config), content=content, filename=filename)
         [dataset] = conn.discover()  # parses, raising on an unreadable file
         if create:
             self.add_source(source, "file", config)
@@ -715,7 +726,7 @@ class Engine:
 
             for f in files:
                 try:
-                    conn = FileConnector(resolve_env(config, self._environ), content=f.read_bytes(), filename=f.name)
+                    conn = FileConnector(self._resolve(config), content=f.read_bytes(), filename=f.name)
                     [dataset] = conn.discover()
                 except Exception as exc:
                     raise ValueError(f"{f.name}: {exc}") from None
@@ -762,7 +773,7 @@ class Engine:
                         raise filesets.FileSetProblem(f"no file in {folder or config.get('folder')} matches {pattern.strip()}")
                     first = files[0]
                     try:
-                        FileConnector(resolve_env(config, self._environ), content=first.read_bytes(), filename=first.name).discover()
+                        FileConnector(self._resolve(config), content=first.read_bytes(), filename=first.name).discover()
                     except Exception as exc:
                         raise ValueError(f"{first.name} can't be read: {exc}") from None
                 elif not files:
