@@ -1354,10 +1354,12 @@
     'use strict';
     var SOURCE_NAME = /^[a-z][a-z0-9_]{0,62}$/;
     var ET_COLUMNS = ['ET_id', 'ET_timestamp', 'ET_source', 'ET_run_id', 'ET_isCurrent', 'ET_fromdate', 'ET_todate', 'ET_statement'];
-    var KEY_BASE = 'eyetable.apiBase', KEY_TOKEN = 'eyetable.apiToken', KEY_TENANT = 'eyetable.tenant';
+    var KEY_BASE = 'eyetable.apiBase', KEY_TOKEN = 'eyetable.apiToken';
 
     var state = { base: '', token: '', connected: false, sources: [], file: null, dest: 'new', selected: null, expanded: {} };
     var $ = function (id) { return document.getElementById(id); };
+
+    var KEY_TENANT = 'eyetable.tenant';  // the tenant a super admin chose for this tab
 
     // -- storage (each access guarded: private windows and blocked storage throw) --
     function read(store, key) { try { return window[store].getItem(key) || ''; } catch (e) { return ''; } }
