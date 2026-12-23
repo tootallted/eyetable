@@ -118,6 +118,8 @@ class Destinations:
             raise DestinationError(str(exc)) from None
         except ValueError as exc:  # no EYETABLE_SECRET_KEY to keep a password with
             raise DestinationError(str(exc)) from None
+        if "dynamics" in prepared.config:
+            raise DestinationError("Dynamics can only be loaded from; a destination is a SQL Server or Postgres database")
         if prepared.config.get("entra"):
             raise DestinationError("a destination can't sign in with Microsoft Entra MFA yet; use a SQL login or Windows authentication")
         return prepared.config

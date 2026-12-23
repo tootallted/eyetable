@@ -926,6 +926,11 @@
       <div class="gs sub-body" id="sub-db" hidden>
         <textarea id="db-conn" aria-label="Connection string" spellcheck="false" autocomplete="off"
           placeholder="Driver={ODBC Driver 18 for SQL Server};Server=tcp:yourserver.database.windows.net,1433;Database=yourdb;Uid=…;Pwd={…};Encrypt=yes;"></textarea>
+        <div class="actions">
+          <button class="btn small" id="db-fill-bc" type="button">Business Central</button>
+          <button class="btn small" id="db-fill-365" type="button">Dynamics 365</button>
+          <span class="hint">put in what each needs; replace the parts in angle brackets</span>
+        </div>
         <div class="db-reach">
           <button class="btn" id="db-connect" type="button" disabled>Connect</button>
           <label for="db-jump">Reach it</label>
@@ -2569,7 +2574,7 @@
         i.table = ssInput('text', d.table);
         body.appendChild(setField('Connection string', i.connection,
           'Change the server, database or user here. The password is never shown: leave it out to keep the stored one.'));
-        var passwordField = d.entra ? [] : [setField('Password', i.password)];
+        var passwordField = d.entra ? [] : [setField(d.format === 'dynamics' ? 'Client secret' : 'Password', i.password)];
         body.appendChild(el('div', { class: 'curl-settings' }, d.tables > 1 ? passwordField : passwordField.concat([
           setField('Schema', i.schema), setField((d.kind === 'view' ? 'View' : 'Table'), i.table)
         ])));
@@ -7277,6 +7282,15 @@
     $('db-jump').addEventListener('change', function () { dbState.listing = null; $('db-pick').hidden = true; clear($('db-result')); renderDbControls(); });
     $('db-conn').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); connectDb(); } });
     $('db-connect').addEventListener('click', connectDb);
+    [['db-fill-bc', 'Dynamics=BusinessCentral;Tenant=<contoso.com>;Environment=Production;Company=<name>;ClientId=<app ID>;ClientSecret=<secret value>'],
+     ['db-fill-365', 'Dynamics=365;Url=<https://contoso.crm.dynamics.com>;Tenant=<contoso.com>;ClientId=<app ID>;ClientSecret=<secret value>']].forEach(function (f) {
+      $(f[0]).addEventListener('click', function () {
+        if ($('db-conn').value.trim() && !confirm('Replace the connection string in the box?')) return;
+        $('db-conn').value = f[1];
+        $('db-conn').dispatchEvent(new Event('input'));
+        $('db-conn').focus();
+      });
+    });
     $('db-load').addEventListener('click', loadDb);
     $('db-filter').addEventListener('input', renderDbList);
     $('db-kind').addEventListener('change', renderDbList);
