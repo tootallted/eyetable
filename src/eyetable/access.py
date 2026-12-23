@@ -177,6 +177,7 @@ LIMITED_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/api/tables/{table}/keys"): "table",
     ("GET", "/api/tables/{table}/split"): "table",
     ("POST", "/api/tables/{table}/keys/scan"): "table",
+    ("POST", "/api/tables/{table}/expected"): "table",
     **{("PUT", "/api/tables/{table}/" + p): "table" for p in ("key", "hidden", "split", "incremental", "history")},
     ("DELETE", "/api/tables/{table}/incremental"): "table",
     ("POST", "/api/tags/{tag}/run"): "tag",

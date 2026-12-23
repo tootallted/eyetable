@@ -11,6 +11,7 @@ Every row written to a data table carries these columns, ahead of its data:
   * ET_timestamp  when the row was written
   * ET_source     where it came from: "<source> - <table or API endpoint>"
   * ET_run_id     the ingestion run (eyetable.runs.id) that wrote it
+  * ET_TOMBSTONE  0; 1 once a full load of a history table no longer has the row's key
 
 SQLite is accepted too (schemas are ignored) so the engine can run in tests
 and quick local experiments without a Postgres server.
@@ -30,6 +31,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.mssql import DATETIME2 as MSSQL_DATETIME2
 from sqlalchemy.schema import CreateSchema
 
+from eyetable import drift
+from eyetable.drift import Held
 from eyetable.identifiers import column_name
 from eyetable.models import DatasetInfo
 from eyetable.network import Network
@@ -42,6 +45,9 @@ ID_COLUMN = "ET_id"
 TIMESTAMP_COLUMN = "ET_timestamp"
 SOURCE_COLUMN = "ET_source"
 RUN_ID_COLUMN = "ET_run_id"
+# 0 for every row a load brings; 1 when a full load of a history table no longer has the row's key,
+# so it's gone from the source (see CoreStore._merge). The row is kept, but is no longer current.
+TOMBSTONE_COLUMN = "ET_TOMBSTONE"
 # Data columns may not take these names (compared case-insensitively, as SQLite does).
 # A history table's columns (see CoreStore._merge): which version of a row is current, and when
 # each version was current from and to (datetime, no zone; current versions run to 9999-12-31).
@@ -58,9 +64,10 @@ OLD_HISTORY_COLUMNS = {"ET_active": ACTIVE_COLUMN, "ET_fromdt": FROM_COLUMN, "ET
 FOREVER = dt.datetime(9999, 12, 31)
 # A statement set's rows say which statement brought them (eyetable.connectors.curl_source).
 STATEMENT_COLUMN = "ET_statement"
-RESERVED_COLUMNS = {c.lower() for c in (ID_COLUMN, TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, *HISTORY_COLUMNS)}
+RESERVED_COLUMNS = {c.lower() for c in (ID_COLUMN, TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, TOMBSTONE_COLUMN,
+                                          *HISTORY_COLUMNS)}
 # Every loaded table: ET_id, then the source's own columns, then these.
-META_COLUMNS = {TIMESTAMP_COLUMN: "timestamptz", SOURCE_COLUMN: "varchar", RUN_ID_COLUMN: "bigint"}
+META_COLUMNS = {TIMESTAMP_COLUMN: "timestamptz", SOURCE_COLUMN: "varchar", RUN_ID_COLUMN: "bigint", TOMBSTONE_COLUMN: "bigint"}
 
 
 def _now() -> dt.datetime:
@@ -213,6 +220,7 @@ class Run:
     started_at: dt.datetime | None
     finished_at: dt.datetime | None
     error: str | None
+    warnings: list[str] | None = None
 
 
 def _routed(fn: Callable) -> Callable:
@@ -274,6 +282,7 @@ class CoreStore(PeopleTables):
             sa.Column("started_at", UTCDateTime()),  # likewise
             sa.Column("finished_at", UTCDateTime()),
             sa.Column("error", sa.Text),
+            sa.Column("warnings", JSONType),  # what changed since the load before, as sentences (see drift.py)
         )
         self.groups = sa.Table(
             "groups",
@@ -417,6 +426,16 @@ class CoreStore(PeopleTables):
             sa.Column("rows", sa.Integer, nullable=False),
             sa.Column("sampled_at", UTCDateTime(), nullable=False),
         )
+        # Per loaded table: what its loads normally look like, and what to tell people about (see drift.py).
+        self.table_shapes = sa.Table(
+            "table_shapes",
+            self.metadata,
+            sa.Column("table_name", sa.Text, primary_key=True),
+            sa.Column("normal", JSONType),  # the shape loads are compared with
+            sa.Column("latest", JSONType),  # the last load's, which "That's expected" makes the normal one
+            sa.Column("warnings", JSONType),
+            sa.Column("changed_at", UTCDateTime()),
+        )
         self.hidden_tables = sa.Table(
             "hidden_tables",
             self.metadata,
@@ -524,7 +543,7 @@ class CoreStore(PeopleTables):
     def _add_new_columns(self) -> None:
         """Columns added after a table was first made (create_all leaves existing tables as they are)."""
         inspector = sa.inspect(self.db)
-        for table in (self.groups, self.group_runs, self.users, self.models):
+        for table in (self.groups, self.group_runs, self.users, self.models, self.runs):
             have = {c["name"] for c in inspector.get_columns(table.name, schema=self.meta_schema)}
             missing = [c for c in table.columns if c.name not in have]
             if missing:
@@ -691,12 +710,13 @@ class CoreStore(PeopleTables):
         with self.db.connect() as conn:
             return Run(**conn.execute(sa.select(self.runs).where(self.runs.c.id == run_id)).one()._mapping)
 
-    def finish_run(self, run_id: int, status: str, rows_written: int, error: str | None = None) -> None:
+    def finish_run(self, run_id: int, status: str, rows_written: int, error: str | None = None,
+                   warnings: list[str] | None = None) -> None:
         with self.db.begin() as conn:
             conn.execute(
                 sa.update(self.runs)
                 .where(self.runs.c.id == run_id)
-                .values(status=status, rows_written=rows_written, finished_at=_now(), error=error)
+                .values(status=status, rows_written=rows_written, finished_at=_now(), error=error, warnings=warnings or None)
             )
 
     def list_runs(self, source: str | None = None, limit: int = 50) -> list[Run]:
@@ -720,7 +740,9 @@ class CoreStore(PeopleTables):
             query = query.where(when >= since)
         if until is not None:
             query = query.where(when <= until)
-        if status:
+        if status == "warned":  # worked, or was held back, with something to say
+            query = query.where(c.warnings.is_not(None), sa.cast(c.warnings, sa.Text) != "null")
+        elif status:
             query = query.where(c.status == status)
         if sources is not None:
             query = query.where(c.source.in_(sorted(sources)))
@@ -1034,6 +1056,7 @@ class CoreStore(PeopleTables):
             conn.execute(sa.delete(self.hidden_tables).where(self.hidden_tables.c.table_name == table))
             conn.execute(sa.delete(self.table_history).where(self.table_history.c.table_name == table))
             conn.execute(sa.delete(self.table_samples).where(self.table_samples.c.table_name == table))
+            conn.execute(sa.delete(self.table_shapes).where(self.table_shapes.c.table_name == table))
 
     # -- key scans and natural keys ------------------------------------------
 
@@ -1057,6 +1080,25 @@ class CoreStore(PeopleTables):
     def save_table_key(self, table: str, columns: list[str] | None) -> None:
         """Set (or, with None, clear) the natural key of a table."""
         self._upsert_key_row(table, key_columns=columns, key_set_at=_now() if columns else None)
+
+    # -- what a table's loads look like (drift.py) --------------------------------------
+
+    def get_shape(self, table: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(sa.select(self.table_shapes).where(self.table_shapes.c.table_name == table)).first()
+        return dict(row._mapping) if row else None
+
+    def save_shape(self, table: str, **values: Any) -> None:
+        with self.db.begin() as conn:
+            done = conn.execute(sa.update(self.table_shapes).where(self.table_shapes.c.table_name == table).values(**values))
+            if not done.rowcount:
+                conn.execute(sa.insert(self.table_shapes).values(table_name=table, **values))
+
+    def table_warnings(self) -> dict[str, list[dict[str, str]]]:
+        """What people should know about each table's loads, until they say they've seen it."""
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(self.table_shapes.c.table_name, self.table_shapes.c.warnings)).all()
+        return {r.table_name: r.warnings for r in rows if r.warnings}
 
     # -- renaming a source ---------------------------------------------------------
 
@@ -1126,17 +1168,34 @@ class CoreStore(PeopleTables):
         self._merges.warnings.append(text)
 
     def _warn_missing(self, table: str, missing: list[str], deps: list[str]) -> None:
-        """Columns the table has but this load doesn't: kept, and NULL in the rows it writes."""
-        if not missing:
+        """Columns the table has but this load doesn't: kept, and NULL in the rows it writes. Whoever ran the
+        load tells people, the first time (drift.py)."""
+        from eyetable import loadlog
+
+        self._merges.views = deps
+        if missing:
+            loadlog.step(f"{', '.join(missing)} not in this load: kept in {table}, NULL in its rows")
+
+    def take_load_facts(self) -> dict[str, Any]:
+        """What the last load on this thread wrote (once): its columns' kinds, and, when the table keeps
+        columns the load doesn't have, the views on it (None: such columns went)."""
+        facts = {"kinds": getattr(self._merges, "kinds", None) or {}, "views": getattr(self._merges, "views", None),
+                 "not_deleted": bool(getattr(self._merges, "not_deleted", False))}
+        self._merges.kinds = self._merges.views = self._merges.not_deleted = None
+        return facts
+
+    def _held_by_type(self, exc: Exception, table: str, tgt: dict[str, Any], src: dict[str, Any], deps: list[str]) -> None:
+        """Raise Held if `exc` is a value that doesn't fit its column's type, which can't be changed here."""
+        if not isinstance(exc, sa.exc.DBAPIError) or not isinstance(exc, (sa.exc.DataError, sa.exc.ProgrammingError, sa.exc.NotSupportedError)):
             return
-        cols = ", ".join(missing)
-        many = len(missing) != 1
-        text = (f"{cols} {'are' if many else 'is'} no longer in the source, so {'they were' if many else 'it was'} kept in "
-                f"{table} and loaded as NULL")
-        if deps:
-            text += (f" (views depend on {table}: {', '.join(deps)}); check that "
-                     f"{'those views' if len(deps) != 1 else 'the view'} still give{'s' if len(deps) == 1 else ''} what you expect")
-        self._warn(text)
+        wider = [c for c in src if c in tgt and merge_kinds(kind_of(tgt[c]), kind_of(src[c])) not in (kind_of(tgt[c]), None)]
+        if not wider:
+            return
+        cols = ", ".join(f"{c} ({kind_of(tgt[c])} in the table, {kind_of(src[c])} now)" for c in wider)
+        raise Held(f"Values in {cols} no longer fit {table}, so nothing was loaded and the table was left as it was.",
+                   "Fix the odd values at the source and load again" + (
+                       f", or drop the views built on it ({', '.join(deps)}), load, and make them again: the column's type can "
+                       "change once nothing depends on it." if deps else ".")) from exc
 
     @_routed
     def dependent_views(self, table: str) -> list[str]:
@@ -1167,11 +1226,13 @@ class CoreStore(PeopleTables):
         return self.qualified(ref)
 
     def _merge(self, table: str, batches: Iterable[list[dict[str, Any]]], run_id: int, origin: Any,
-               key: list[str]) -> int:
+               key: list[str], full: bool = False) -> int:
         """Load batches into a history table by its natural key `key`: a key not there yet is added
         (ET_isCurrent 1, ET_fromdate now, ET_todate 9999-12-31); a key whose other columns changed gets a
         new version the same way and its current version is closed (ET_isCurrent 0, ET_todate now); an
-        unchanged row is left as it is. Nothing is ever deleted. Returns the rows read."""
+        unchanged row is left as it is. Nothing is ever deleted: with `full` (the batches are the whole
+        source), a current row whose key didn't come in is closed and gets ET_TOMBSTONE 1. A key that comes
+        in again, in any load, gets a new current version, and its flag goes back to 0. Returns the rows read."""
         from eyetable import loadlog
 
         schema, name = self.split(table)
@@ -1179,26 +1240,46 @@ class CoreStore(PeopleTables):
         loadlog.step(f"{table} keeps history: reading the load into {incoming}, then merging it by {' + '.join(key)}")
         rows = self.write(incoming, batches, "replace", run_id, origin=origin)
         try:
-            stats = self._merge_into(table, incoming, key, rows)
+            if not rows and self.table_exists(table):  # nothing came, not even columns to merge by
+                if full:
+                    raise Held(f"The source gave no rows at all, so {table} was left as it was and nothing was marked as deleted.",
+                               "Check that the source is right and that its login can still see the rows, then load again.")
+                return 0
+            if full and drift.far_fewer(rows, ((self.get_shape(table) or {}).get("normal") or {}).get("rows")):
+                loadlog.step(f"{rows:,} rows is far fewer than usual, so the rows that didn't come aren't marked as deleted")
+                self._merges.not_deleted, full = True, False
+            stats = self._merge_into(table, incoming, key, rows, full)
+        except sa.exc.DBAPIError as exc:
+            self._held_by_type(exc, table, {c["name"]: c["type"] for c in self.columns(table)},
+                               {c["name"]: c["type"] for c in self.columns(incoming)}, self.dependent_views(table))
+            raise
         finally:
             with self.db.begin() as conn:
                 conn.execute(sa.text(f"DROP TABLE IF EXISTS {self.qualified(incoming)}"))
         self._merges.stats = stats
         loadlog.step(f"History merge into {table}: {stats['new']:,} new, {stats['changed']:,} changed "
-                     f"(their old versions closed), {stats['unchanged']:,} unchanged")
+                     f"(their old versions closed), {stats['unchanged']:,} unchanged"
+                     + (f", {stats['deleted']:,} no longer in the source ({TOMBSTONE_COLUMN} set to 1)" if stats["deleted"] else "")
+                     + (f", {stats['returned']:,} back in the source ({TOMBSTONE_COLUMN} set to 0)" if stats["returned"] else ""))
         return rows
 
-    def _merge_into(self, table: str, incoming: str, key: list[str], rows: int) -> dict[str, int]:
+    def _merge_into(self, table: str, incoming: str, key: list[str], rows: int,
+                    full: bool = False) -> dict[str, int]:
         db = self.db
         prep = db.dialect.identifier_preparer
         q = prep.quote
         clock = dt.datetime.now()  # the server's local time, kept to the millisecond
         now = clock.replace(microsecond=clock.microsecond // 1000 * 1000)
+        if full and not rows and self.table_exists(table):  # more likely a source gone wrong than every row deleted
+            raise ValueError(f"this full load has no rows, which would mark every row of {table} as deleted. Nothing was changed.")
         inc_cols = {c["name"]: c["type"] for c in self.columns(incoming)}
         missing = [k for k in key if k not in inc_cols]
         if missing:
-            raise ValueError(f"this load has no column {', '.join(missing)}, part of {table}'s natural key; "
-                             "a history table merges by it")
+            raise Held(f"This load has no column {', '.join(missing)}, which {table} is matched up by (its natural key), so "
+                       "nothing was loaded and the table was left as it was.",
+                       "If the column was only left out by mistake, put it back at the source and load again. If it's gone for "
+                       "good or has a new name, clear the natural key in Preview Data, load, and choose the new one; clearing it "
+                       "starts the table's history over, so export the old versions first if you need them.")
         qi = self.qualified(incoming)
         keys_sql = ", ".join(q(k) for k in key)
         with db.connect() as conn:
@@ -1217,17 +1298,28 @@ class CoreStore(PeopleTables):
             with db.begin() as conn:
                 self._rename(conn, incoming, name)
                 self._add_history_columns(conn, table, now)
-            return {"new": rows, "changed": 0, "unchanged": 0}
+            return {"new": rows, "changed": 0, "unchanged": 0, "deleted": 0, "returned": 0}
         tgt_cols = {c["name"]: c["type"] for c in self.columns(table)}
         with db.begin() as conn:
             if ACTIVE_COLUMN not in tgt_cols:  # history just turned on: today's rows are the first versions
                 self._add_history_columns(conn, table, now)
+            if TOMBSTONE_COLUMN not in tgt_cols:  # made before there were tombstones
+                self._add_tombstone(conn, table)
             for c, typ in inc_cols.items():  # a column first seen in this load
                 if c not in tgt_cols and c not in meta:
                     self._add_column(conn, self.qualified(table), c, typ.compile(dialect=db.dialect))
                     tgt_cols[c] = typ
+            deps = self.dependent_views(table)
+            if not deps and db.dialect.name != "sqlite":  # a column whose new values need a wider type gets it
+                for c, typ in inc_cols.items():
+                    if c in meta or c in key or c not in tgt_cols:
+                        continue
+                    widened = merge_kinds(kind_of(tgt_cols[c]), kind_of(typ))
+                    if widened != kind_of(tgt_cols[c]) and widened is not None:
+                        self._alter_type(conn, self.qualified(table), c, sa_type(widened).compile(dialect=db.dialect))
+                        tgt_cols[c] = sa_type(widened)
             data = [c for c in tgt_cols if c not in meta]
-            self._warn_missing(table, [c for c in data if c not in inc_cols and c not in key], self.dependent_views(table))
+            self._warn_missing(table, [c for c in data if c not in inc_cols and c not in key], deps)
             t, i = q(name), "i"
             text = self._text_sql
 
@@ -1242,6 +1334,12 @@ class CoreStore(PeopleTables):
             changed = " OR ".join(
                 self._distinct(as_text(i, c) if c in inc_cols else f"CAST(NULL AS {text}){exact}", as_text("{T}", c))
                 for c in data if c not in key) or "1 = 0"
+            tomb, came_in = q(TOMBSTONE_COLUMN), f"EXISTS (SELECT 1 FROM {qi} {i} WHERE {same_key.replace('{T}', t)})"
+            returned = conn.execute(sa.text(
+                f"UPDATE {self.qualified(table)} SET {tomb} = 0 WHERE {tomb} = 1 AND {came_in}")).rowcount or 0
+            deleted = conn.execute(sa.text(
+                f"UPDATE {self.qualified(table)} SET {tomb} = 1, {q(ACTIVE_COLUMN)} = 0, {q(TO_COLUMN)} = :now "
+                f"WHERE {q(ACTIVE_COLUMN)} = 1 AND NOT {came_in}"), {"now": now}).rowcount or 0 if full else 0
             closed = conn.execute(sa.text(
                 f"UPDATE {self.qualified(table)} SET {q(ACTIVE_COLUMN)} = 0, {q(TO_COLUMN)} = :now "
                 f"WHERE {q(ACTIVE_COLUMN)} = 1 AND EXISTS (SELECT 1 FROM {qi} {i} WHERE "
@@ -1254,15 +1352,22 @@ class CoreStore(PeopleTables):
                     return f"{i}.{q(c)}"
                 return f"CAST({i}.{q(c)} AS {tgt_cols[c].compile(dialect=db.dialect)})"
 
-            cols = data + [TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, ACTIVE_COLUMN, FROM_COLUMN, TO_COLUMN]
+            cols = data + [TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, TOMBSTONE_COLUMN,
+                           ACTIVE_COLUMN, FROM_COLUMN, TO_COLUMN]
             select = [value(c) for c in data] + [f"{i}.{q(TIMESTAMP_COLUMN)}", f"{i}.{q(SOURCE_COLUMN)}",
-                                                 f"{i}.{q(RUN_ID_COLUMN)}", "1", ":now", ":forever"]
+                                                 f"{i}.{q(RUN_ID_COLUMN)}", "0", "1", ":now", ":forever"]
             inserted = conn.execute(sa.text(
                 f"INSERT INTO {self.qualified(table)} ({', '.join(q(c) for c in cols)}) "
                 f"SELECT {', '.join(select)} FROM {qi} {i} WHERE NOT EXISTS (SELECT 1 FROM {self.qualified(table)} h "
                 f"WHERE h.{q(ACTIVE_COLUMN)} = 1 AND {same_key.replace('{T}', 'h')})"),
                 {"now": now, "forever": FOREVER}).rowcount or 0
-        return {"new": inserted - closed, "changed": closed, "unchanged": rows - inserted}
+        return {"new": inserted - closed - returned, "changed": closed, "unchanged": rows - inserted, "deleted": deleted,
+                "returned": returned}
+
+    def _add_tombstone(self, conn: sa.Connection, table: str) -> None:
+        """Give a table made before ET_TOMBSTONE the column, 0 in every row it has."""
+        self._add_column(conn, self.qualified(table), TOMBSTONE_COLUMN,
+                         f"{sa_type(META_COLUMNS[TOMBSTONE_COLUMN]).compile(dialect=self.db.dialect)} NOT NULL DEFAULT 0")
 
     def _add_history_columns(self, conn: sa.Connection, table: str, now: dt.datetime) -> None:
         q = self.db.dialect.identifier_preparer.quote
@@ -1345,6 +1450,10 @@ class CoreStore(PeopleTables):
         try:
             ran = labels()
             deleted = self._swap_statements(table, incoming, ran)
+        except sa.exc.DBAPIError as exc:
+            self._held_by_type(exc, table, {c["name"]: c["type"] for c in self.columns(table)},
+                               {c["name"]: c["type"] for c in self.columns(incoming)}, self.dependent_views(table))
+            raise
         finally:
             with self.db.begin() as conn:
                 conn.execute(sa.text(f"DROP TABLE IF EXISTS {self.qualified(incoming)}"))
@@ -1365,6 +1474,9 @@ class CoreStore(PeopleTables):
         deps = self.dependent_views(table)
         self._warn_missing(table, [c for c in tgt_cols if c not in meta and c not in inc_cols], deps)
         with db.begin() as conn:
+            if TOMBSTONE_COLUMN not in tgt_cols:  # made before there were tombstones
+                self._add_tombstone(conn, table)
+                tgt_cols[TOMBSTONE_COLUMN] = inc_cols[TOMBSTONE_COLUMN]
             for c, typ in inc_cols.items():
                 if c in meta:
                     continue
@@ -1707,7 +1819,8 @@ class CoreStore(PeopleTables):
     def move_table_settings(self, old: str, new: str) -> None:
         """A table's natural key and scan, incremental column and hidden flag follow it to a new name."""
         with self.db.begin() as conn:
-            for table in (self.table_keys, self.table_increments, self.hidden_tables, self.table_history, self.table_samples):
+            for table in (self.table_keys, self.table_increments, self.hidden_tables, self.table_history, self.table_samples,
+                          self.table_shapes):
                 conn.execute(sa.delete(table).where(table.c.table_name == new))
                 conn.execute(sa.update(table).where(table.c.table_name == old).values(table_name=new))
 
@@ -1751,6 +1864,7 @@ class CoreStore(PeopleTables):
             loadlog.step(f"{table} holds a sample; it's replaced by this load")
             self._drop_data(table)
             self.set_sampled(table, None)
+        self._merges.kinds = self._merges.views = self._merges.not_deleted = None
         self._merges.warnings = []  # this load's own (an earlier failed load's don't carry over)
         deps = self.dependent_views(table)
         if deps:
@@ -1775,6 +1889,7 @@ class CoreStore(PeopleTables):
         resume: bool = False,
         in_place_for: list[str] | None = None,
         plain: bool = False,
+        whole: bool = True,
     ) -> int:
         """Write record batches into `table` in the data schema; return rows written.
 
@@ -1787,12 +1902,17 @@ class CoreStore(PeopleTables):
         A replace that fails drops its staging table, unless `keep_on_failure`:
         then the rows written so far stay in it for a retry, which passes
         `resume` to add the rest to them and swap the whole table in.
+
+        Into a history table, a replace also marks the rows that are gone from the
+        source (ET_TOMBSTONE, see _merge), unless `whole` is False: the batches are
+        only part of the table, so a key missing from them says nothing. A resumed
+        load reads just the rest, so it never marks any.
         """
         if mode not in ("replace", "append"):
             raise ValueError(f"unknown write mode {mode!r}")
         key = None if plain else self.history_key(table)
         if key:  # a history table is never replaced: every load merges into it
-            return self._merge(table, batches, run_id, origin, key)
+            return self._merge(table, batches, run_id, origin, key, full=mode == "replace" and whole and not resume)
         from eyetable import loadlog
 
         target = f"{table}__stg" if mode == "replace" else table
@@ -1805,9 +1925,11 @@ class CoreStore(PeopleTables):
         rows = 0
         try:
             for batch in batches:
-                meta = {TIMESTAMP_COLUMN: _now(), SOURCE_COLUMN: origin() if callable(origin) else origin, RUN_ID_COLUMN: run_id}
+                meta = {TIMESTAMP_COLUMN: _now(), SOURCE_COLUMN: origin() if callable(origin) else origin, RUN_ID_COLUMN: run_id,
+                        TOMBSTONE_COLUMN: 0}
                 rows += writer.write(batch, meta)
             writer.finish(reorder=(mode == "replace"))
+            self._merges.kinds = {c: k for c, k in writer.columns.items() if c not in META_COLUMNS}
         except BaseException:
             if mode == "replace" and not keep_on_failure:  # don't leave a half-built staging table behind
                 self.drop_staging(table)
@@ -1851,6 +1973,7 @@ class CoreStore(PeopleTables):
                 conn.execute(sa.text(f"INSERT INTO {qt} ({', '.join(q(c) for c in cols)}) "
                                      f"SELECT {', '.join(value(c) for c in cols)} FROM {qs} ORDER BY {q(ID_COLUMN)}"))
         except Exception as exc:
+            self._held_by_type(exc, table, tgt, src, deps)
             raise ValueError(f"{table} couldn't be loaded in place (views depend on it: {', '.join(deps)}), so it was "
                              f"left as it was: {str(exc).splitlines()[0]}") from exc
         with db.begin() as conn:
@@ -1899,7 +2022,7 @@ class _TableWriter:
     """Creates and evolves one data table as batches arrive.
 
     A new table is created from the first batch, so its columns run ET_id, the
-    source's columns, then ET_timestamp, ET_source, ET_run_id. A column first
+    source's columns, then ET_timestamp, ET_source, ET_run_id, ET_TOMBSTONE. A column first
     seen later can only be added at the end; finish(reorder=True) then rebuilds
     the table in that order (a replace's staging table, before it's swapped in).
     """
@@ -1927,6 +2050,10 @@ class _TableWriter:
             for col in existing:
                 if col["name"] != ID_COLUMN:  # the database assigns ET_id
                     self.columns[col["name"]] = kind_of(col["type"])
+            if TOMBSTONE_COLUMN not in self.columns:  # made before there were tombstones
+                with store.db.begin() as conn:
+                    store._add_tombstone(conn, table)
+                self.columns[TOMBSTONE_COLUMN] = META_COLUMNS[TOMBSTONE_COLUMN]
         else:
             self.pending = True
         self._rebuild()
@@ -2029,7 +2156,12 @@ class _TableWriter:
                 if widened != current:
                     # SQLite is dynamically typed, so only the bookkeeping changes there.
                     if db.dialect.name != "sqlite":
-                        self.store._alter_type(conn, qualified, col, sa_type(widened).compile(dialect=db.dialect))
+                        try:
+                            self.store._alter_type(conn, qualified, col, sa_type(widened).compile(dialect=db.dialect))
+                        except sa.exc.DBAPIError as exc:  # Postgres won't, while a view uses the column
+                            self.store._held_by_type(exc, self.table, {col: sa_type(current)}, {col: sa_type(widened)},
+                                                     self.store.dependent_views(self.table))
+                            raise
                     self.columns[col] = widened
                     changed = True
         if changed:
@@ -2076,11 +2208,11 @@ class DataStore(CoreStore):
 
 # Everything that isn't a data operation is eyetable's own bookkeeping: a DataStore asks the core.
 _DATA_OPERATIONS = {
-    "write", "_write", "_merge", "_merge_into", "_add_history_columns", "replace_statements", "_swap_statements",
+    "write", "_write", "_merge", "_merge_into", "_add_history_columns", "_add_tombstone", "replace_statements", "_swap_statements",
     "_refill", "replace_older", "delete_run_rows", "drop_staging", "trim_staging", "table_exists", "columns",
     "count_rows", "read_table", "max_value", "archive_table", "refresh_current_view", "drop_current_view",
     "dependent_views", "current_view", "current_rows", "ensure_schema", "qualified", "split", "ref", "is_work_table",
-    "_warn", "_warn_missing", "take_merge_stats", "take_load_warnings", "mssql", "_add_column", "_alter_type",
+    "_warn", "_warn_missing", "_held_by_type", "take_load_facts", "take_merge_stats", "take_load_warnings", "mssql", "_add_column", "_alter_type",
     "_rename", "_text_sql", "_distinct", "data_for", "_base_table", "_drop_data", "as_of_function",
 }
 

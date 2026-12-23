@@ -48,7 +48,7 @@ ones you want into a core Postgres database where every run is logged.
 ### Columns on every ingested row
 
 However a table is ingested, every row gets these columns. `ET_id` comes first,
-then the source's own columns, then `ET_timestamp`, `ET_source` and `ET_run_id`
+then the source's own columns, then `ET_timestamp`, `ET_source`, `ET_run_id` and `ET_TOMBSTONE`
 (a column that first turns up partway through a load is still put before them).
 Tables made before this order take it on their next replace (a **Reload**); an
 append adds new columns at the end until then.
@@ -59,6 +59,7 @@ append adds new columns at the end until then.
 | `ET_timestamp` | `timestamptz` | when the row was written                                            |
 | `ET_source`    | `varchar`     | `<source> - <schema.table>` for databases, `<source> - <endpoint URL>` for APIs |
 | `ET_run_id`    | `bigint`      | the ingestion run in `eyetable.runs` that wrote the row             |
+| `ET_TOMBSTONE` | `bigint`      | 0; 1 once a full load no longer has the row (see *Deleted rows*)    |
 
 `replace` builds a new table, so `ET_id` starts again at 1; `append` continues
 the sequence. API endpoints are recorded without their query string, which can
@@ -832,14 +833,40 @@ What a load does to each row:
   way. Its current version is closed: ET_isCurrent 0, ET_todate now (the same
   time as the new version's ET_fromdate).
 * **An unchanged row** is left as it is.
-* **A row that's missing from the load** is left as it is. Nothing is deleted
-  or closed because a row is gone from the source.
+* **A row that's missing from the load** is never removed. If the load was
+  a full one, the row is closed and flagged as deleted (see *Deleted rows*);
+  after an incremental load it's left as it is.
 * A column first seen in a load is added to the table.
 
 The first load after the key is saved makes the table's rows their first
 versions. A load whose rows repeat a key, or have no value in it, is refused
 and changes nothing. Each load's queue item says how many rows were new,
-changed and unchanged.
+changed and unchanged, and how many were deleted in the source.
+
+**Deleted rows: `ET_TOMBSTONE`.** Every row a load brings in has
+`ET_TOMBSTONE` 0. When a **full load** of a history table finishes and a key
+isn't in it, that key is gone from the source. Its current row gets
+`ET_TOMBSTONE` 1 and is closed: `ET_isCurrent` 0, `ET_todate` now. The row stays
+in the table, with its values as they were.
+
+* **A deleted row isn't current**, so the `_current` view leaves it out, and
+  `as_of` shows it only for times before it was found deleted.
+* **To list what was deleted, and when:**
+  `SELECT * FROM parts__data WHERE "ET_TOMBSTONE" = 1`. The time is
+  that of the full load that first missed the row.
+* **A key that comes back**, in a full or incremental load, gets a new current
+  version, even if nothing in it changed, and its old row's flag goes back to 0.
+* **Incremental loads never flag a row.** They read only new rows, so a missing
+  one means nothing. Neither does reloading a table built from several uploaded
+  files, or a load that fails: a failed load changes nothing.
+* **A full load that returns no rows at all is refused** for a history table, so
+  an empty reply can't flag every row.
+* **A source that reads a moving window**, such as the last 30 days, flags rows
+  once they fall out of the window, since a full load no longer has them.
+* **A table without a natural key** has the column, always 0. Its full loads
+  replace the whole table, so a deleted row is simply gone; there's no key to
+  notice it by. Choose a natural key to have deletes flagged.
+* Tables loaded before this column existed get it on their next load.
 
 Key checks and scans look only at the current versions (`ET_isCurrent = 1`).
 To see a key as it was at time `t`, query the table with
@@ -1037,6 +1064,41 @@ API: `PUT /api/tables/<table>/incremental` with `{"column": "..."}`, and
 `DELETE /api/tables/<table>/incremental`. Load with
 `POST /api/sources/<name>/reload` and `{"incremental": true, "table": "..."}`;
 both fields are optional.
+
+### When a source changes, or a load looks wrong
+
+After each load eyetable compares it with the ones before, and warns when
+something changed. A warning doesn't stop the load or make it fail.
+
+| What changed | What eyetable does | What it asks of you |
+| --- | --- | --- |
+| A column is new | Adds it | Nothing |
+| A column is gone | Drops it with the full load; keeps it, empty, if the table keeps history or a view uses it | Fix whatever used it, or put it back |
+| A column seems to be renamed (the same values under a new name) | As above, and names both | Point things at the new name |
+| Numbers now have text among them | Widens the column to text | Fix the odd values, or change what sums it |
+| Almost every heading changed | Loads it | Check the heading row, and that it's the right file |
+| The incremental column is gone | Loads in full instead, each time | Choose another incremental column |
+| Part of the natural key is gone, a history table's source gives no rows at all, or values no longer fit a column a view uses | **Loads nothing and leaves the table as it was** | What to do is in the warning |
+| Far fewer or more rows (under half, or over three times), or none | Loads it. On a table that keeps history, the rows that didn't come are **not** marked as deleted | Check the source; if it's right, press **That's expected** and the next full load marks them |
+| Columns hold something else: another column's values, words for numbers, nearly all empty, 100 times the size | Loads it | Usually, put a file's columns back in order and load it again |
+
+The last two are a rough check on purpose, a sentence or two per load. It looks
+at a sample of each load, needs at least 20 values to judge a column, and checks
+row counts on full loads only. A table's first load is what the next is compared
+with, so nothing is said until its second.
+
+**Where it shows:** a **LOOK** button by the table in Sources (press it for what
+changed and what to do), the load queue, *Worth a look* under earlier runs, and
+at the top of a group's result email, whose subject then ends *with something to
+look at*. There's nothing to set up beyond the group's email addresses.
+
+**Clearing it:** a load that looks wrong is mentioned every time until one looks
+right again. If it's how things are from now on, press **That's expected**. A
+changed column is said once, and stays under LOOK until you press **Got it**.
+
+eyetable keeps a small profile of each column for this (`eyetable.table_shapes`):
+how full it is, what kind of values, their usual size, and fingerprints of some
+of them, not the values.
 
 ### Tags
 
@@ -1292,7 +1354,8 @@ In a group's editor, **Email results to** takes one address or several,
 separated by commas (semicolons and spaces work too). After every run of that
 group finishes, whether from **Full load**, **Incremental** or its schedule,
 eyetable emails those addresses. The subject says whether the run succeeded,
-partly failed or failed, e.g. *eyetable: Finance morning succeeded*. The email
+partly failed or failed, e.g. *eyetable: Finance morning succeeded*, and
+whether there is something to look at. The email
 gives:
 
 * the group's name and the result

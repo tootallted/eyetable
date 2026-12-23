@@ -851,7 +851,7 @@ def create_app(
         increments = store.increments()
         hidden = store.hidden()
         keyed, histories = store.keyed_tables(), store.histories()
-        samples = store.samples()
+        samples, warned = store.samples(), store.table_warnings()
         catalog = {d.key: d for d in datasets}
         out = []
         for item in dbconnect.db_tables(src.config):
@@ -863,6 +863,7 @@ def create_app(
                         "table": table, "rows": rows, "last_loaded_at": finished, "incremental": increments.get(table),
                         "split": (item.get("split") or {}).get("column"), "hidden": table in hidden,
                         "key": table in keyed, "history": table in histories, "sampled": table in samples,
+                        "warnings": warned.get(table, []),
                         "source_rows": catalog[item["key"]].row_count if item["key"] in catalog else None,
                         "columns": len(catalog[item["key"]].columns) if item["key"] in catalog else None})
         return out
@@ -908,6 +909,7 @@ def create_app(
                 key=table in store.keyed_tables(),
                 history=store.has_history(table),
                 sampled=store.sampled(table),
+                warnings=(store.get_shape(table) or {}).get("warnings") or [],
                 incremental=store.get_increment(table),
                 provider=src.config.get("provider", "google") if src.type == "gsheet" else None,
                 rows=store.count_rows(table),
@@ -1880,8 +1882,8 @@ def create_app(
                     status: str | None = None, limit: int = 200) -> dict[str, Any]:
         """Past loads (every load is recorded, whatever started it), newest first: filtered by a
         source or table name (part of it), when they started (since/until, ISO times), and status."""
-        if status and status not in ("succeeded", "failed", "running"):
-            raise HTTPException(400, "status is succeeded, failed or running")
+        if status and status not in ("succeeded", "failed", "running", "held", "warned"):
+            raise HTTPException(400, "status is succeeded, failed, running, held or warned")
         limit = max(1, min(limit, 1000))
         scope = scope_of(request)
         runs = store.search_runs(source, since, until, status, limit + 1, scope.sources if scope else None)
@@ -2054,6 +2056,12 @@ def create_app(
                 store.set_hidden(table, body.hidden)
                 return jsonable_encoder({"table": table, "source": src.name, "hidden": body.hidden})
         raise HTTPException(404, f"no source loads a table named {table}")
+
+    @app.post("/api/tables/{table}/expected", dependencies=auth)
+    def table_as_expected(table: str) -> dict[str, Any]:
+        """Someone has seen the table's warnings: its last load is what later ones are compared with (drift.py)."""
+        engine.expect(loaded_or_planned(table))
+        return {"table": table, "warnings": []}
 
     # -- big tables read in parts (connectors/dbtable.py read_in_parts) ----------
     def db_table_item(table: str):
