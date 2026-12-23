@@ -83,10 +83,10 @@ def test_full_loads_merge_new_and_changed_rows_and_keep_old_versions(engine, sto
     assert old["ET_todate"] == new["ET_fromdate"] and old["ET_todate"] != FOREVER and new["ET_todate"] == FOREVER
     assert old["ET_fromdate"] < old["ET_todate"] or old["ET_fromdate"] == old["ET_todate"]
 
-    # nothing changed: nothing added; a row gone from the source is left as it is
+    # nothing changed: nothing added; a row gone from the source is kept, and flagged
     source_sql(crm, "DELETE FROM accounts WHERE id = 2;")
     [r] = engine.reload_source("crm")
-    assert r.note == "history: 0 new, 0 changed, 2 unchanged"
+    assert r.note == "history: 0 new, 0 changed, 2 unchanged, 1 deleted in the source"
     assert len(store.read_table("crm__data")) == 4
 
     # the natural key still holds on the current versions, and a scan sees only those
@@ -183,3 +183,114 @@ def test_history_columns_from_before_are_renamed(engine, store, crm):
     row = store.read_table("crm__data")[0]
     assert "ET_active" not in row and {"ET_isCurrent", "ET_fromdate", "ET_todate"} <= set(row)
     assert versions(store) == [(1, "Ada", 0, False), (2, "Grace", 1, True), (1, "Ada", 1, True)]
+
+
+# -- deleted rows: ET_TOMBSTONE ------------------------------------------------------
+
+
+def tombstones(store, table="crm__data"):
+    return [(r["id"], r["city"], r["ET_isCurrent"], r["ET_TOMBSTONE"]) for r in store.read_table(table)]
+
+
+def test_a_full_load_flags_the_rows_gone_from_the_source(engine, store, crm):
+    assert {r["ET_TOMBSTONE"] for r in store.read_table("crm__data")} == {0}  # before there's a key too
+    keys.choose_key(store, "crm__data", ["id"])
+    engine.reload_source("crm")
+    source_sql(crm, "UPDATE accounts SET city = 'New York' WHERE id = 2;")
+    engine.reload_source("crm")
+    source_sql(crm, "DELETE FROM accounts WHERE id = 2;")
+    [r] = engine.reload_source("crm")
+    assert r.note == "history: 0 new, 0 changed, 1 unchanged, 1 deleted in the source"
+    # only the row's current version is flagged, and it stays the current version
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 0, 0), (2, "New York", 1, 1)]
+    [r] = engine.reload_source("crm")  # already flagged: not counted again
+    assert r.note == "history: 0 new, 0 changed, 1 unchanged"
+
+    source_sql(crm, "INSERT INTO accounts VALUES (2, 'Grace', 'New York');")  # back as it was
+    [r] = engine.reload_source("crm")
+    assert r.note == "history: 0 new, 0 changed, 2 unchanged, 1 back in the source"
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 0, 0), (2, "New York", 1, 0)]
+
+
+def test_a_deleted_row_that_comes_back_changed_is_no_longer_flagged(engine, store, crm):
+    keys.choose_key(store, "crm__data", ["id"])
+    source_sql(crm, "DELETE FROM accounts WHERE id = 2;")
+    engine.reload_source("crm")  # the first load with a key flags deletes too
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 1, 1)]
+    source_sql(crm, "INSERT INTO accounts VALUES (2, 'Grace', 'Boston');")
+    [r] = engine.reload_source("crm")
+    assert r.note == "history: 0 new, 1 changed, 1 unchanged, 1 back in the source"
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 0, 0), (2, "Boston", 1, 0)]
+
+
+def test_incremental_loads_never_flag_but_do_clear(engine, store, crm):
+    source_sql(crm, "ALTER TABLE accounts ADD COLUMN version INTEGER; UPDATE accounts SET version = 1;")
+    engine.reload_source("crm")
+    keys.choose_key(store, "crm__data", ["id"])
+    store.save_increment("crm__data", "version")
+    source_sql(crm, "DELETE FROM accounts WHERE id = 2; UPDATE accounts SET version = 2;")
+    [r] = engine.reload_source("crm", incremental=True)
+    assert r.mode == "incremental" and [t[3] for t in tombstones(store)] == [0, 0, 0]
+    engine.reload_source("crm")
+    assert [t for t in tombstones(store) if t[3]] == [(2, "Arlington", 1, 1)]
+    source_sql(crm, "INSERT INTO accounts VALUES (2, 'Grace', 'Arlington', 3);")
+    engine.reload_source("crm", incremental=True)
+    assert not [t for t in tombstones(store) if t[3]]
+
+
+def test_an_empty_or_failed_full_load_flags_nothing(engine, store, crm):
+    keys.choose_key(store, "crm__data", ["id"])
+    engine.reload_source("crm")
+    source_sql(crm, "DELETE FROM accounts;")
+    [r] = engine.reload_source("crm")
+    assert r.status == "failed" and "no rows" in r.error
+    source_sql(crm, "INSERT INTO accounts VALUES (1, 'Ada', 'Rome'), (1, 'Ada', 'Oslo');")
+    [r] = engine.reload_source("crm")
+    assert r.status == "failed"
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 1, 0)]
+
+
+def test_a_retry_that_reads_only_the_rest_flags_nothing(engine, store):
+    keys.choose_key(store, "crm__data", ["id"])
+    engine.reload_source("crm")
+    store.write("crm__data", iter([[{"id": 3, "name": "Linus", "city": "Helsinki"}]]), "replace", 9, origin="crm", resume=True)
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 1, 0), (3, "Helsinki", 1, 0)]
+
+
+def test_a_table_built_from_several_files_is_reloaded_without_flagging(store):
+    engine = Engine(store, environ={"EYETABLE_SECRET_KEY": KEY})
+    engine.ingest_upload("parts", "a.csv", b"id,city\n1,Rome\n2,Oslo\n", create=True)
+    engine.ingest_upload("parts", "b.csv", b"id,city\n3,Lima\n", mode="append")
+    keys.choose_key(store, "parts__data", ["id"])
+    results = engine.reload_source("parts")
+    assert [r.status for r in results] == ["succeeded"] * 2 and not any("deleted" in r.note for r in results)
+    assert [t[3] for t in tombstones(store, "parts__data")] == [0, 0, 0]
+    r = engine.ingest_upload("parts", "c.csv", b"id,city\n1,Rome\n3,Lima\n", mode="replace")  # the whole table again
+    assert "1 deleted in the source" in r.note
+    assert tombstones(store, "parts__data") == [(1, "Rome", 1, 0), (2, "Oslo", 1, 1), (3, "Lima", 1, 0)]
+
+
+def test_tables_made_before_tombstones_get_the_column(engine, store, crm):
+    keys.choose_key(store, "crm__data", ["id"])
+    engine.reload_source("crm")
+
+    def drop_column():
+        store.drop_current_view("crm__data")
+        with store.db.begin() as conn:
+            conn.execute(sa.text(f'ALTER TABLE {store.qualified("crm__data")} DROP COLUMN "ET_TOMBSTONE"'))
+
+    drop_column()
+    source_sql(crm, "DELETE FROM accounts WHERE id = 2;")
+    [r] = engine.reload_source("crm")
+    assert r.status == "succeeded", r.error
+    assert tombstones(store) == [(1, "London", 1, 0), (2, "Arlington", 1, 1)]
+    keys.clear_key(store, "crm__data")
+    drop_column()
+    store.write("crm__data", iter([[{"id": 4, "name": "Alan", "city": "Leeds"}]]), "append", 9, origin="crm")
+    assert [t[3] for t in tombstones(store)] == [0, 0, 0]
+
+
+def test_a_source_column_named_like_the_tombstone_is_kept_apart(store):
+    store.write("t__data", iter([[{"id": 1, "et_tombstone": "x"}]]), "replace", 1, origin="t")
+    [row] = store.read_table("t__data")
+    assert row["et_tombstone_src"] == "x" and row["ET_TOMBSTONE"] == 0

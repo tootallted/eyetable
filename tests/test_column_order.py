@@ -4,7 +4,7 @@ import sqlalchemy as sa
 
 from eyetable.store import CoreStore
 
-FIRST, LAST = ["ET_id"], ["ET_timestamp", "ET_source", "ET_run_id"]
+FIRST, LAST = ["ET_id"], ["ET_timestamp", "ET_source", "ET_run_id", "ET_TOMBSTONE"]
 
 
 def columns(store: CoreStore, table: str) -> list[str]:
@@ -40,7 +40,8 @@ def test_an_existing_table_gets_the_new_order_on_its_next_replace(store):
                  sa.Column("name", sa.Text), schema=store.data_schema)
     t.create(store.db)
     store.write("old__data", batches([{"name": "Grace", "city": "Arlington"}]), "append", 2, origin="old")
-    assert columns(store, "old__data") == ["ET_id", "ET_timestamp", "ET_source", "ET_run_id", "name", "city"]  # append keeps it
+    assert columns(store, "old__data") == ["ET_id", "ET_timestamp", "ET_source", "ET_run_id", "name",
+                                           "ET_TOMBSTONE", "city"]  # append keeps it
     store.write("old__data", batches([{"name": "Grace", "city": "Arlington"}]), "replace", 3, origin="old")
     assert columns(store, "old__data") == FIRST + ["name", "city"] + LAST
 
