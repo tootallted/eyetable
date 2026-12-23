@@ -1038,6 +1038,41 @@ API: `PUT /api/tables/<table>/incremental` with `{"column": "..."}`, and
 `POST /api/sources/<name>/reload` and `{"incremental": true, "table": "..."}`;
 both fields are optional.
 
+### When a source changes, or a load looks wrong
+
+After each load eyetable compares it with the ones before, and warns when
+something changed. A warning doesn't stop the load or make it fail.
+
+| What changed | What eyetable does | What it asks of you |
+| --- | --- | --- |
+| A column is new | Adds it | Nothing |
+| A column is gone | Drops it with the full load; keeps it, empty, if the table keeps history or a view uses it | Fix whatever used it, or put it back |
+| A column seems to be renamed (the same values under a new name) | As above, and names both | Point things at the new name |
+| Numbers now have text among them | Widens the column to text | Fix the odd values, or change what sums it |
+| Almost every heading changed | Loads it | Check the heading row, and that it's the right file |
+| The incremental column is gone | Loads in full instead, each time | Choose another incremental column |
+| Part of the natural key is gone, or values no longer fit a column a view uses | **Loads nothing and leaves the table as it was** | What to do is in the warning |
+| Far fewer or more rows (under half, or over three times), or none | Loads it | Check the source |
+| Columns hold something else: another column's values, words for numbers, nearly all empty, 100 times the size | Loads it | Usually, put a file's columns back in order and load it again |
+
+The last two are a rough check on purpose, a sentence or two per load. It looks
+at a sample of each load, needs at least 20 values to judge a column, and checks
+row counts on full loads only. A table's first load is what the next is compared
+with, so nothing is said until its second.
+
+**Where it shows:** a **LOOK** button by the table in Sources (press it for what
+changed and what to do), the load queue, *Worth a look* under earlier runs, and
+at the top of a group's result email, whose subject then ends *with something to
+look at*. There's nothing to set up beyond the group's email addresses.
+
+**Clearing it:** a load that looks wrong is mentioned every time until one looks
+right again. If it's how things are from now on, press **That's expected**. A
+changed column is said once, and stays under LOOK until you press **Got it**.
+
+eyetable keeps a small profile of each column for this (`eyetable.table_shapes`):
+how full it is, what kind of values, their usual size, and fingerprints of some
+of them, not the values.
+
 ### Tags
 
 Give any source tags such as `#base` or `#finance`: in **Sources**, click
@@ -1292,7 +1327,8 @@ In a group's editor, **Email results to** takes one address or several,
 separated by commas (semicolons and spaces work too). After every run of that
 group finishes, whether from **Full load**, **Incremental** or its schedule,
 eyetable emails those addresses. The subject says whether the run succeeded,
-partly failed or failed, e.g. *eyetable: Finance morning succeeded*. The email
+partly failed or failed, e.g. *eyetable: Finance morning succeeded*, and
+whether there is something to look at. The email
 gives:
 
 * the group's name and the result

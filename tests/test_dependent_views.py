@@ -78,5 +78,35 @@ def test_without_views_on_it_a_table_is_still_swapped(pg):
     engine = Engine(store)
     engine.ingest_upload("parts", "p.csv", b"name,colour\nbolt,red\n", create=True)
     r = engine.ingest_upload("parts", "p.csv", b"name\nnut\n", mode="replace")
-    assert r.status == "succeeded" and not (r.note or "").count("warning")
+    assert r.status == "succeeded" and "colour is no longer in the source, so it was dropped from parts__data" in r.note
     assert [c["name"] for c in store.columns("parts__data") if not c["name"].startswith("ET_")] == ["name"]  # colour dropped
+
+
+def test_values_that_dont_fit_a_column_a_view_uses_hold_the_load(pg):
+    """The type can't change while a view uses the column: the table stays as it was, with what to do."""
+    store, data, views = pg
+    engine = Engine(store)
+    engine.ingest_upload("parts", "p.csv", b"name,qty\nbolt,4\nnut,9\n", create=True)
+    with store.db.begin() as conn:
+        conn.execute(sa.text(f"CREATE VIEW {views}.big AS SELECT name, qty FROM {data}.parts__data"))
+    for mode in ("replace", "append"):
+        r = engine.ingest_upload("parts", "p.csv", b"name,qty\nbolt,lots\n", mode=mode)
+        assert r.status == "held" and r.error is None, r
+        assert "qty (bigint in the table, text now)" in r.note and f"{views}.big" in r.note
+        assert rows(store, f"SELECT name, qty FROM {views}.big ORDER BY name") == [("bolt", 4), ("nut", 9)]
+    assert store.get_run(r.run_id).status == "held"
+    assert [w["kind"] for w in store.table_warnings()["parts__data"]] == ["held"]
+    assert engine.ingest_upload("parts", "p.csv", b"name,qty\nbolt,5\n", mode="replace").status == "succeeded"
+    assert "parts__data" not in store.table_warnings()  # it's over
+
+
+def test_a_history_tables_column_widens(pg):
+    store, data, _ = pg
+    engine = Engine(store)
+    engine.ingest_upload("parts", "p.csv", b"id,qty\n1,4\n2,9\n", create=True)
+    keys.choose_key(store, "parts__data", ["id"])
+    engine.ingest_upload("parts", "p.csv", b"id,qty\n1,4\n2,9\n", mode="replace")
+    r = engine.ingest_upload("parts", "p.csv", b"id,qty\n1,4\n2,lots\n", mode="replace")
+    assert r.status == "succeeded", r.error
+    assert rows(store, f"SELECT id, qty FROM {data}.parts__data_current ORDER BY id") == [(1, "4"), (2, "lots")]
+    assert "qty was a number column and now comes as text" in r.note

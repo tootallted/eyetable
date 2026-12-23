@@ -200,6 +200,7 @@
   .runs-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; align-items: end; }
   .runs-filters .runs-quick { grid-column: 1 / -1; font-size: 13px; color: var(--muted); }
   .runs-table td.err { color: var(--err); white-space: normal; overflow-wrap: anywhere; max-width: 420px; font-size: 12.5px; }
+  .runs-table td.warned { color: var(--warn); white-space: normal; overflow-wrap: anywhere; max-width: 420px; font-size: 12.5px; }
   .q-item { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; background: var(--surface); }
   .q-item.q-queued { border-left-color: var(--muted); }
   .q-item.q-succeeded { border-color: color-mix(in srgb, var(--ok) 40%, transparent); border-left-color: var(--ok); background: var(--ok-soft); }
@@ -267,7 +268,7 @@
   #ge-notify-msg.ok { color: var(--ok); } #ge-notify-msg.err { color: var(--err); }
   .st { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
   .st.succeeded { background: var(--ok-soft); color: var(--ok); }
-  .st.partial { background: var(--warn-soft); color: var(--warn); }
+  .st.partial, .st.held { background: var(--warn-soft); color: var(--warn); }
   .st.failed { background: var(--err-soft); color: var(--err); }
   .st.skipped, .st.other { background: var(--surface-2); color: var(--muted); }
   .hide-btn { color: var(--muted); }
@@ -381,6 +382,9 @@
   .flag.pk { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
   .flag.ic { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
   .flag.h { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  button.flag.look { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); cursor: pointer; }
+  .look-item { margin-bottom: 8px; }
+
   .flag.sample { background: var(--surface-2); color: var(--muted); border-style: dashed; }
   .load-btns > .btn.sample-btn { width: 88px; }
   .sources-table th.flags-col, .sources-table td.flags-col { width: 1%; padding-left: 2px; padding-right: 2px; }
@@ -1271,7 +1275,7 @@
           <label class="field">From <input type="datetime-local" id="runs-from"></label>
           <label class="field">To <input type="datetime-local" id="runs-to"></label>
           <label class="field">Status <select id="runs-status">
-            <option value="">Any</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option>
+            <option value="">Any</option><option value="warned">Worth a look</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option>
             <option value="running">Running</option></select></label>
           <div class="runs-quick">Quick pick:
             <button type="button" class="link" data-hours="24">last 24 hours</button> ·
@@ -2025,6 +2029,27 @@
       return out;
     }
 
+    // What changed in a table's loads, and what to do about it (eyetable/drift.py), until someone has seen it.
+    function showWarnings(t) {
+      var box = clear($('top-msg'));
+      var b = el('div', { class: 'banner warn', role: 'status' }, [el('strong', { text: fullTable(t.table) })].concat(t.warnings.map(function (w) {
+        return el('div', { class: 'look-item' }, [el('div', { text: w.text }), el('div', null, [el('strong', { text: 'What to do: ' }), w.todo])]);
+      })));
+      var held = t.warnings.some(function (w) { return w.kind === 'held'; });
+      var ok = el('button', { class: 'btn small', type: 'button', text: t.warnings.some(function (w) { return w.kind === 'data'; }) ? 'That\u2019s expected' : 'Got it',
+        title: held ? 'Clears this; it comes back if the next load can\u2019t go in either' : 'Clears this, and compares later loads with the last one' });
+      ok.addEventListener('click', function () {
+        ok.disabled = true;
+        api('/api/tables/' + encodeURIComponent(t.table) + '/expected', { method: 'POST' }).then(function () { clear(box); return refreshSourcesOnly(); },
+          function (err) { ok.disabled = false; b.appendChild(el('div', { text: err.message })); });
+      });
+      var later = el('button', { class: 'btn small', type: 'button', text: 'Close' });
+      later.addEventListener('click', function () { clear(box); });
+      b.appendChild(el('div', { class: 'actions' }, [ok, later]));
+      box.appendChild(b);
+      box.scrollIntoView({ block: 'center' });
+    }
+
     // [PK] a natural key, [IC] an incremental column, [H] history kept: a table's set-up at a glance.
     function flagsCell(t) {
       var flags = [];
@@ -2032,6 +2057,12 @@
       if (t && t.incremental) flags.push(el('span', { class: 'flag ic', text: 'IC', title: 'Incremental column: ' + t.incremental }));
       else if (t && t.statement_window) flags.push(el('span', { class: 'flag ic', text: 'IC', title: windowText(t.statement_window) }));
       if (t && t.history) flags.push(el('span', { class: 'flag h', text: 'H', title: 'Keeps history: loads merge by the natural key' }));
+      if (t && t.warnings && t.warnings.length) {
+        var look = el('button', { class: 'flag look', type: 'button', text: 'LOOK', title: t.warnings.map(function (w) { return w.text + ' ' + w.todo; }).join('\n\n'),
+          'aria-label': 'Something changed in ' + t.table + ': see what' });
+        look.addEventListener('click', function (e) { e.stopPropagation(); showWarnings(t); });
+        flags.push(look);
+      }
       if (t && t.sampled) flags.push(el('span', { class: 'flag sample', text: 'SAMPLE',
         title: 'Holds just a sample (its first rows), to set its key and incremental column; its next load replaces it with the whole table' }));
       return el('td', { class: 'flags-col', 'data-label': flags.length ? 'Set up' : '' }, flags.length ? [el('span', { class: 'flags' }, flags)] : []);
@@ -5872,6 +5903,10 @@
       });
     }
 
+    function runWarnings(run) {
+      return [].concat.apply([], (run.results || []).map(function (r) { return (r.warnings || []).map(function (w) { return r.source + ': ' + w; }); }));
+    }
+
     function runSummary(run) {
       var ok = run.results.filter(function (r) { return r.status === 'succeeded'; }).length;
       var skipped = run.results.filter(function (r) { return r.status === 'skipped'; }).length;
@@ -5892,12 +5927,13 @@
         var progress = run && run.status === 'running' ? run.results.filter(function (r) { return r.status !== 'running'; }).length : 0;
         node.appendChild(statusPill('running', 'Running ' + progress + ' of ' + ((g.sources || g.members).length + (g.empty_tags || []).length) + '…'));
       } else if (run) {
-        node.appendChild(statusPill(run.status, run.status === 'succeeded' ? 'Succeeded' : run.status === 'partial' ? 'Partly failed' : 'Failed'));
+        node.appendChild(statusPill(run.status === 'succeeded' && runWarnings(run).length ? 'held' : run.status, run.status === 'succeeded' ? (runWarnings(run).length ? 'Worth a look' : 'Succeeded') : run.status === 'partial' ? 'Partly failed' : 'Failed'));
         node.appendChild(el('div', { class: 'muted', text: fmtTime(run.finished_at || run.started_at) + (run.trigger === 'schedule' || run.trigger === 'catch-up' ? ' · ' + (run.trigger === 'catch-up' ? 'catch-up' : 'scheduled') : '') }));
         var det = el('details', null, [el('summary', { text: runSummary(run) }), el('ul', null, run.results.map(function (r) {
-          return el('li', { text: r.source + ': ' + (r.status === 'succeeded' ? plural(r.rows, 'row') : r.status + (r.error ? ' (' + r.error + ')' : '')) });
+          return el('li', { text: r.source + ': ' + (r.status === 'succeeded' ? plural(r.rows, 'row') : r.status === 'held' ? 'not loaded' : r.status + (r.error ? ' (' + r.error + ')' : '')) +
+            ((r.warnings || []).length ? ' \u26a0 ' + r.warnings.join(' ') : '') });
         }))]);
-        if (run.status !== 'succeeded') det.open = true;
+        if (run.status !== 'succeeded' || runWarnings(run).length) det.open = true;
         node.appendChild(det);
         if (run.email) {
           var sent = run.email.indexOf('sent to ') === 0;
@@ -6038,7 +6074,9 @@
           var failed = run.results.filter(function (r) { return r.status === 'failed'; });
           var text = g.name + ': ' + runSummary(run) + '.';
           if (failed.length) text += ' ' + failed.map(function (r) { return r.source + ' (' + (r.error || r.status) + ')'; }).join('; ');
-          var b = banner(run.status === 'succeeded' ? 'ok' : run.status === 'partial' ? 'warn' : 'err', text);
+          var looks = runWarnings(run);
+          if (looks.length) text += ' Worth a look: ' + looks.join(' ');
+          var b = banner(run.status === 'succeeded' ? (looks.length ? 'warn' : 'ok') : run.status === 'partial' ? 'warn' : 'err', text);
           var needsGoogle = failed.some(function (r) { return /private|sign in/i.test(r.error || ''); });
           if (needsGoogle && GOOGLE_CLIENT_ID && gauth.client && !googleToken()) {
             b.appendChild(el('div', null, [googleButton('Sign in with Google and run again', function () { runGroup(g, g.lastIncremental); }, 'groups-msg')]));
@@ -6595,6 +6633,7 @@
       var rows = t.rows || 0;
       if (t.status === 'waiting') return item.status === 'queued' ? 'Waiting its turn' : 'Waiting';
       if (t.status === 'skipped') return 'Not loaded';
+      if (t.status === 'held') return 'Not loaded; the table is as it was. ' + (t.warnings || []).join(' ');
       if (t.status === 'failed') return 'Failed' + (rows ? ' after ' + plural(rows, 'row') : '') + '; the table is as it was before (the error is below)';
       if (t.status === 'cancelled') return 'Cancelled' + (rows ? ' after ' + plural(rows, 'row') : '') + '; the table is as it was before';
       if (t.status === 'succeeded') {
@@ -6847,13 +6886,14 @@
           : plural(r.runs.length, 'run') + ' match' + (r.runs.length === 1 ? 'es' : '') + '.') : 'No run matches.' }));
         clear(list);
         if (!r.runs.length) return;
-        var head = el('tr', null, ['Started', 'Source', 'Table', 'Load', 'Status', 'Rows', 'Took', 'Error'].map(function (h, i) {
+        var head = el('tr', null, ['Started', 'Source', 'Table', 'Load', 'Status', 'Rows', 'Took', 'Error or warning'].map(function (h, i) {
           return el('th', { class: i === 5 ? 'num' : '', text: h, scope: 'col' });
         }));
         list.appendChild(el('table', { class: 'runs-table' }, [el('thead', null, [head]), el('tbody', null, r.runs.map(function (run) {
           // a run recorded by the webhook may have no start, no mode and a status of its own
           var took = run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '\u2014';
-          var known = { succeeded: 'Succeeded', failed: 'Failed', running: 'Running' };
+          var known = { succeeded: 'Succeeded', failed: 'Failed', running: 'Running', held: 'Not loaded' };
+          var says = run.error || (run.warnings || []).join(' ');
           return el('tr', null, [
             el('td', { class: 'nowrap', text: run.started_at ? fmtTime(run.started_at) : '\u2014',
               title: run.started_at ? '' : 'No start time given; finished ' + fmtTime(run.finished_at) }),
@@ -6861,9 +6901,9 @@
             el('td', { class: 'mono', text: run.dataset_key === 'webhook' ? run.target_table : fullTable(run.target_table) }),
             el('td', { text: !run.mode ? '\u2014' : run.mode === 'replace' ? 'full' : run.mode }),
             el('td', null, [statusPill(known[run.status] ? run.status : 'other', known[run.status] || run.status)]),
-            el('td', { class: 'num', text: run.status === 'failed' || run.status === 'running' ? '\u2014' : fmtInt(run.rows_written) }),
+            el('td', { class: 'num', text: run.status === 'failed' || run.status === 'running' || run.status === 'held' ? '\u2014' : fmtInt(run.rows_written) }),
             el('td', { class: 'nowrap', text: took }),
-            el('td', { class: 'err', text: run.error || '', title: run.error || '' })
+            el('td', { class: run.error ? 'err' : 'warned', text: says, title: says })
           ]);
         }))]));
       }, function (err) { clear(note).appendChild(banner('err', err.message)); });

@@ -270,8 +270,8 @@ class LoadQueue:
                     if r.resume:  # it failed, but its complete pages are kept: offer a retry
                         item["resumable"] = dict(r.resume)
                     entry.update(status=r.status, rows=rows if r.status == "succeeded" else entry["rows"], mode=r.mode,
-                                 since=r.since, replaced=r.replaced, error=r.error, note=r.note, finished_at=_now())
-                    if r.status == "skipped":
+                                 since=r.since, replaced=r.replaced, error=r.error, note=r.note, warnings=list(r.warnings), finished_at=_now())
+                    if r.status in ("skipped", "held"):  # held: left as it was, with what to do in its warnings
                         continue
                     if r.status != "succeeded":
                         cancelled = item["cancel"] and "LoadCancelled" in (r.error or "")
