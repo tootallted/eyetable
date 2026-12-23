@@ -339,6 +339,7 @@ class CoreStore:
             sa.Column("password_hash", sa.Text),  # scrypt (passwords.py); none: Google / Microsoft only
             sa.Column("must_change_password", sa.Boolean),  # a temporary password: choose your own first
             sa.Column("password_set_at", UTCDateTime()),
+            sa.Column("access", sa.JSON(none_as_null=True)),  # which data they see (access.py); empty: nothing yet
         )
         # One-time password reset links (passwords.py): only each token's SHA-256 is kept.
         self.password_resets = sa.Table(
@@ -566,6 +567,8 @@ class CoreStore:
                         conn.execute(sa.text(
                             f"ALTER TABLE {self.qualified(self.ref(self.meta_schema, table.name))} "
                             f"ADD COLUMN {self.db.dialect.identifier_preparer.quote(col.name)} {col.type.compile(dialect=self.db.dialect)}"))
+                    if any(c is self.users.c.access for c in missing):  # everyone from before saw everything, and still does
+                        conn.execute(sa.update(self.users).values(access={"all": True}))
 
     def _rename_history_columns(self) -> None:
         """History tables made before the columns were renamed: ET_active, ET_fromdt, ET_todt become
@@ -738,9 +741,9 @@ class CoreStore:
             return [Run(**r._mapping) for r in conn.execute(query).all()]
 
     def search_runs(self, text: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
-                    status: str | None = None, limit: int = 200) -> list[Run]:
+                    status: str | None = None, limit: int = 200, sources: set[str] | None = None) -> list[Run]:
         """Past loads, newest first: whose source or table contains `text` (any case), that
-        started between `since` and `until`, with `status`."""
+        started between `since` and `until`, with `status`, of any of `sources` (None: all)."""
         c = self.runs.c
         query = sa.select(self.runs).order_by(c.id.desc()).limit(limit)
         if text:
@@ -753,6 +756,8 @@ class CoreStore:
             query = query.where(when <= until)
         if status:
             query = query.where(c.status == status)
+        if sources is not None:
+            query = query.where(c.source.in_(sorted(sources)))
         with self.db.connect() as conn:
             return [Run(**r._mapping) for r in conn.execute(query).all()]
 
@@ -928,14 +933,22 @@ class CoreStore:
         with self.db.begin() as conn:
             conn.execute(sa.update(self.users).where(self.users.c.email == email).values(disabled=disabled, updated_at=_now()))
 
-    def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None) -> None:
-        """Add or change a user; `customer_ids` replaces their customers (None: none listed)."""
+    def get_user_access(self, email: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.users.c.access).where(self.users.c.email == email)).scalar()
+
+    def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None,
+                  access: dict[str, Any] | None = None) -> None:
+        """Add or change a user; `customer_ids` replaces their customers (None: none listed), and
+        `access` which data they see (None: as it was; nothing for a new user)."""
         now = _now()
         with self.db.begin() as conn:
             old = conn.execute(sa.select(self.users).where(self.users.c.email == email)).mappings().first()
             values = {"role": role, "updated_at": now}
             if name:
                 values["name"] = name
+            if access is not None:
+                values["access"] = access
             if old:
                 conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
             else:

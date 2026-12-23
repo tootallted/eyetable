@@ -293,7 +293,11 @@ def serve(
             "[yellow]note:[/yellow] EYETABLE_QUERY_DATABASE_URL is not set, so the query window runs as the main "
             "database role (still read-only); scripts/setup-postgres.ps1 creates a SELECT-only role for it"
         )
-    runner = QueryRunner(store, query_url, float(os.environ.get("EYETABLE_QUERY_TIMEOUT_S", "30")))
+    limited_url = os.environ.get("EYETABLE_LIMITED_DATABASE_URL") or None
+    runner = QueryRunner(store, query_url, float(os.environ.get("EYETABLE_QUERY_TIMEOUT_S", "30")), limited_url)
+    if limited_url is None and store.db.dialect.name == "postgresql":
+        console.print("[yellow]note:[/yellow] EYETABLE_LIMITED_DATABASE_URL is not set, so people who may see only some "
+                      "tables can't run queries (see the README)")
     author = None
     author_url = os.environ.get("EYETABLE_AUTHOR_DATABASE_URL")
     if author_url:  # saving views and procedures from the query window (authoring.py)
@@ -304,6 +308,8 @@ def serve(
                             reader=runner.reader)
             author.setup()
             runner.views_schema = author.schema if not author.problem else None
+            if runner.limited and not author.problem:
+                runner.limited.author = author
             console.print(f"views: saving to {author.schema}" if not author.problem
                           else f"[yellow]note:[/yellow] {author.problem}")
         except AuthorError as exc:
@@ -472,15 +478,19 @@ def _directory():
 def users_add(
     email: str,
     role: Annotated[str, typer.Option(help="super-admin, power-user, developer or read-only")] = "reader",
+    see: Annotated[Optional[str], typer.Option(
+        help='Which data they see: all, "all,-finance" (everything but), "sales,toys" (only those tags) or nothing. '
+             "Left out, it stays as it was; a new user sees nothing yet. Super admins and power users see everything.")] = None,
 ) -> None:
     """Let someone sign in (or change their role). A super admin belongs to every customer."""
+    from eyetable import access
     from eyetable.users import ROLE_NAMES, UsersError
 
     try:
-        user = _directory().save_user(email, role)
+        user = _directory().save_user(email, role, access=access.parse(see) if see else None)
     except UsersError as exc:
         raise typer.BadParameter(str(exc)) from None
-    console.print(f"{user['email']}: {ROLE_NAMES[user['role']]}")
+    console.print(f"{user['email']}: {ROLE_NAMES[user['role']]}, sees {user['sees']}")
 
 
 @users_app.command("list")
@@ -490,7 +500,7 @@ def users_list() -> None:
 
     for u in _directory().users():
         seen = u["last_sign_in_at"].strftime("%Y-%m-%d %H:%M") + f" ({u['last_provider']})" if u["last_sign_in_at"] else "never signed in"
-        console.print(f"{u['email']:40} {ROLE_NAMES[u['role']]:12} {seen}" + ("  DISABLED" if u["disabled"] else ""))
+        console.print(f"{u['email']:40} {ROLE_NAMES[u['role']]:12} {seen}  sees {u['sees']}" + ("  DISABLED" if u["disabled"] else ""))
 
 
 @users_app.command("remove")

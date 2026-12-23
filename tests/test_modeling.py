@@ -114,7 +114,7 @@ def app(store):
     engine.ingest_upload("invoiceline", "l.csv", LINES, create=True)
     signin = SignIn(TOKEN, allowed=None)
     app = create_app(engine, TOKEN, signin=signin)
-    signin.directory.save_user("rita@example.com", "reader")
+    signin.directory.save_user("rita@example.com", "reader", access={"all": True})
     app.state.reader = {"Authorization": "Bearer " + signin.session_for(Person("rita@example.com", "google", None))["session"]}
     return app
 
@@ -196,7 +196,7 @@ def test_a_models_selection_as_a_paged_api(store):
     engine.ingest_upload("invoiceline", "l.csv", lines.encode(), create=True)
     signin = SignIn(TOKEN, allowed=None)
     app = create_app(engine, TOKEN, signin=signin)
-    signin.directory.save_user("rita@example.com", "reader")
+    signin.directory.save_user("rita@example.com", "reader", access={"all": True})
     reader = {"Authorization": "Bearer " + signin.session_for(Person("rita@example.com", "google", None))["session"]}
     c = TestClient(app)
     m = c.post("/api/models", headers=AUTH, json={"name": "invoices", "sql": MODEL}).json()
