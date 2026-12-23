@@ -42,6 +42,7 @@ from eyetable.types import infer_columns, merge_kinds
 JSONType = sa.JSON().with_variant(JSONB(), "postgresql")
 
 ID_COLUMN = "ET_id"
+DATA_KEY_PREFIX = "etd_"
 CUBE_PREFIX = "et_cube_"  # models' kept totals (cubes.py)
 TIMESTAMP_COLUMN = "ET_timestamp"
 SOURCE_COLUMN = "ET_source"
@@ -392,6 +393,17 @@ class CoreStore(PeopleTables):
             sa.Column("email", sa.String(254), primary_key=True),
             sa.Column("rules", JSONType, nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # Keys people make for Power BI, Excel or an AI assistant to read data as them; only their hashes.
+        self.data_keys = sa.Table(
+            "data_keys",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("email", sa.String(254), nullable=False, index=True),
+            sa.Column("name", sa.String(80), nullable=False),
+            sa.Column("key_hash", sa.String(64), nullable=False, unique=True),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("last_used_at", UTCDateTime()),
         )
         # Each model's kept totals (cubes.py): where they are, and how they were made.
         self.model_fast = sa.Table(
@@ -994,6 +1006,36 @@ class CoreStore(PeopleTables):
         """Take away what someone was given here by name, so adding them again starts from nothing."""
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.model_access).where(self.model_access.c.email == email.strip().lower()))
+            conn.execute(sa.delete(self.data_keys).where(self.data_keys.c.email == email.strip().lower()))
+
+    def add_data_key(self, email: str, name: str) -> str:
+        """A new key for someone; it's shown once, and only its hash is kept."""
+        key = DATA_KEY_PREFIX + secrets.token_urlsafe(32)
+        with self.db.begin() as conn:
+            conn.execute(sa.insert(self.data_keys).values(email=email.strip().lower(), name=name, created_at=_now(),
+                                                          key_hash=hashlib.sha256(key.encode()).hexdigest()))
+        return key
+
+    def list_data_keys(self, email: str) -> list[dict[str, Any]]:
+        c = self.data_keys.c
+        with self.db.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(
+                sa.select(c.id, c.name, c.created_at, c.last_used_at).where(c.email == email.strip().lower()).order_by(c.id))]
+
+    def remove_data_key(self, email: str, key_id: int) -> bool:
+        c = self.data_keys.c
+        with self.db.begin() as conn:
+            return bool(conn.execute(sa.delete(self.data_keys).where(c.id == key_id, c.email == email.strip().lower())).rowcount)
+
+    def whose_data_key(self, key: str) -> str | None:
+        c, now = self.data_keys.c, _now()
+        with self.db.begin() as conn:
+            row = conn.execute(sa.select(self.data_keys).where(c.key_hash == hashlib.sha256(key.encode()).hexdigest())).first()
+            if row is None:
+                return None
+            if row.last_used_at is None or (now - row.last_used_at).total_seconds() > 60:
+                conn.execute(sa.update(self.data_keys).where(c.id == row.id).values(last_used_at=now))
+            return row.email
 
     def list_model_fast(self) -> list[Any]:
         with self.db.connect() as conn:

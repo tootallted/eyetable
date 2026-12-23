@@ -40,7 +40,7 @@ ROLE_WHAT = {
 EMAIL = re.compile(r"^[^@\s,;<>\"]+@[^@\s,;<>\"]+\.[^@\s,;<>\".]{2,}$")
 
 # What a reader may still send (all reads; nothing here changes anything)
-READER_POSTS = {"/api/query", "/api/objects/kind", "/api/schedule/preview", "/api/session"}
+READER_POSTS = {"/api/query", "/api/objects/kind", "/api/schedule/preview", "/api/session", "/api/mcp", "/api/data-keys"}
 
 
 class UsersError(ValueError):
@@ -56,8 +56,8 @@ def clean_email(email: str) -> str:
     return email
 
 
-# a model query reads only (POST /api/models/<name>/query)
-READER_POST_PATTERNS = (re.compile(r"^/api/models/[^/]+/query$"),)
+# a model query reads only (POST /api/models/<name>/query), and a data key is its owner's own
+READER_POST_PATTERNS = (re.compile(r"^/api/models/[^/]+/query$"), re.compile(r"^/api/data-keys/\d+$"))
 
 
 # What only a power user (or super admin) may change, and what to say to a developer who tries

@@ -165,10 +165,12 @@ class Scope:
 LIMITED_ROUTES: dict[tuple[str, str], str] = {
     **{("GET", p): "open" for p in (
         "/api/session", "/api/sources", "/api/tags", "/api/schema", "/api/destinations", "/api/models", "/api/objects",
-        "/api/jumps", "/api/groups", "/api/queue", "/api/runs", "/api/google", "/api/lineage")},
+        "/api/jumps", "/api/groups", "/api/queue", "/api/runs", "/api/google", "/api/lineage", "/api/data-keys",
+        "/api/odata", "/api/odata/{rest:path}")},
     **{("POST", p): "open" for p in (
         "/api/query", "/api/models", "/api/objects/kind", "/api/groups", "/api/notify/test", "/api/queue",
-        "/api/schedule/preview")},
+        "/api/schedule/preview", "/api/mcp", "/api/data-keys")},
+    ("DELETE", "/api/data-keys/{key_id}"): "open",
     ("DELETE", "/api/queue"): "open",
     **{("GET", "/api/sources/{name}" + p): "source" for p in ("", "/settings", "/preview", "/file-location")},
     **{("POST", "/api/sources/{name}" + p): "source" for p in ("/reload", "/sample", "/run", "/statements/preview", "/uploads")},
