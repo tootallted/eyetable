@@ -1441,7 +1441,7 @@ GET https://<the API's address>/api/models/invoices/rows?key=<its key>
   * **New key** replaces it and **Turn off** ends it; either way the old URL
     stops working at once.
   * A wrong key counts toward the address's sign-in lockout.
-  * Readers see that a model has an API, but not its key.
+  * Read-only users and developers see that a model has an API, but not its key.
   * A sign-in or the API token (`Authorization: Bearer …`) also works
     without the key.
 * **The URL changes** when the API's public address does, after a restart on
@@ -1461,7 +1461,7 @@ It answers `{columns, rows, sql, ...}`.
 * **Filters:** the operators are `=`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `like`,
   `is null` and `is not null`. Filters apply to the joined rows before
   anything is counted. Values are quoted by the SQL writer, never pasted in.
-* **Readers** may query models, but only operators and admins save or remove
+* **Read-only users** may query models, but only the other roles save or remove
   them.
 * **The other endpoints:** `GET /api/models`, `GET /api/models/<name>` (its
   tables, row identities and fields), `POST /api/models`
@@ -1606,7 +1606,7 @@ password. Once you're in, the header shows:
 * the address you signed in with, and **with Google**, **with Microsoft** or
   **with password**
 * your role
-* **Admin**, for admins, which opens the admin page
+* **Users & customers**, for super admins, which opens the admin page
 * **Sign out**
 
 **Administrator: use the API token**, tucked under the sign-in buttons, connects
@@ -1619,11 +1619,32 @@ removed user's session stops working straight away.
 
 | Role | May |
 |---|---|
-| **Admin** | everything, including the admin page (users and customers) |
-| **Operator** | everything else: load data, change sources, groups, destinations, views |
-| **Reader** | look and query only. The page hides Load data and the load buttons, and the API refuses anything that would change something. |
+| **Super admin** | everything, including the admin page (users and customers) |
+| **Power user** | everything else, including the things only they and super admins may do (below) |
+| **Developer** | load data, set natural keys and schedules, write models and views |
+| **Read-only** | look and query only. The page hides Load data and the load buttons, and the API refuses anything that would change something. |
 
-The API token counts as an admin.
+The API token counts as a super admin.
+
+**Only power users and super admins** may:
+
+* add, change or remove a saved password, token, API key, certificate or
+  Microsoft or Google sign-in. That includes connecting a new database, and
+  loading from an API that needs a key
+* change destinations and jump boxes, and which ones a source uses
+* take a table out of a database source, which deletes its loaded copy
+* clear a natural key, which ends that table's history
+* publish a model, which makes a key that opens it, and see that key
+
+A developer can still use what a power user has connected: reload it, load more
+of its tables, and change its keys, history and schedules. They can add CSV
+files, spreadsheets and APIs that need no key.
+
+Before there were four roles, these were Admin, Operator and Reader. Admins are
+now super admins, operators are developers (with the limits above) and readers
+are read-only. Make anyone who still needs an operator's old rights a power user.
+The API and the database keep the short names `admin`, `power`, `operator` and
+`reader`; `eyetable users add --role` takes either.
 
 **Customers.** These live in `eyetable.customers`, and
 `eyetable.user_customers` says which customers each user belongs to. An admin
@@ -1716,7 +1737,7 @@ How the sign-in itself works:
   tenant's published keys, its audience (the app registration), its tenant and
   its expiry. The person is the token's sign-in name (`preferred_username`).
 * Only users in `eyetable.users` get in. The older `EYETABLE_ALLOWED_USERS`
-  list still works: its addresses, and `@domain` entries, count as operators
+  list still works: its addresses, and `@domain` entries, count as developers
   unless they're in the users table.
 * A sign-in gets a **session** the page uses in place of the token, for
   `EYETABLE_SESSION_HOURS` (12 by default). It is signed with a key made from
