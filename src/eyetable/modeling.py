@@ -213,10 +213,91 @@ def _lit(value: Any) -> exp.Expression:
     return exp.Literal.string(str(value))
 
 
+def unused(name: str, taken: list[str]) -> str:
+    """`name`, or name_2, name_3... if it's taken."""
+    base, n, lower = name, 2, {t.lower() for t in taken}
+    while name.lower() in lower:
+        name, n = f"{base}_{n}", n + 1
+    return name
+
+
+def ordered(tree: exp.Select, columns: list[str], dims: list[str], order: list[dict[str, str]] | None) -> exp.Select:
+    """A result sorted by its own columns: as asked, else by what it's grouped by."""
+    if order:
+        valid = {n.lower(): n for n in columns}
+        ords = []
+        for o in order:
+            name = o.get("field") or ""
+            if name.lower() not in valid:
+                raise ModelError(f"sort by one of the result's columns, not {name}")
+            ords.append(exp.Ordered(this=exp.column(valid[name.lower()], quoted=True), desc=(o.get("dir") or "").lower() == "desc"))
+        return tree.order_by(*ords)
+    return tree.order_by(*[exp.column(d, quoted=True) for d in dims]) if dims else tree
+
+
+def _in(c: exp.Expression, values: list[Any], lit: Callable[[Any], exp.Expression]) -> exp.Expression:
+    """Whether c is one of the values, a None among them meaning blank."""
+    some = [v for v in values if v is not None]
+    tests: list[exp.Expression] = [exp.In(this=c, expressions=[lit(v) for v in some])] if some else []
+    if len(some) != len(values):
+        tests.append(exp.Is(this=c.copy(), expression=exp.Null()))
+    return exp.paren(exp.or_(*tests)) if tests else exp.EQ(this=exp.Literal.number(1), expression=exp.Literal.number(0))
+
+
+def conditions(filters: list[dict[str, Any]] | None, limits: list[dict[str, Any]] | None,
+               column: Callable[[str], tuple[dict[str, Any], exp.Expression]], fold: bool = False) -> list[exp.Expression]:
+    """What a row must meet: every filter ({field, op, value}), and one of the person's `limits` ({field: the
+    values they see, or None for all}; None: no limits; an empty list: they see nothing). `column(name)` gives
+    the field and what to test. `fold`: capitals don't matter, as in the database the values came from."""
+    where = []
+    for flt in filters or []:
+        f, c = column(flt.get("field") or "")
+        op = (flt.get("op") or "=").lower()
+        if op not in OPERATORS:
+            raise ModelError(f"a filter's operator is one of {', '.join(OPERATORS)}")
+        value = flt.get("value")
+        lit = _lit
+        if fold and f["kind"] == "text" and op not in ("is null", "is not null"):
+            c, lit = exp.Lower(this=c), lambda v: _lit(v.lower() if isinstance(v, str) else v)
+        if op == "is null":
+            where.append(exp.Is(this=c, expression=exp.Null()))
+        elif op == "is not null":
+            where.append(exp.not_(exp.Is(this=c, expression=exp.Null())))
+        elif op == "in":
+            values = value if isinstance(value, list) else [v.strip() for v in str(value or "").split(",") if v.strip()]
+            if not values:
+                raise ModelError(f"give the values {f['name']} may be in")
+            where.append(_in(c, values, lit))
+        elif op == "like":
+            where.append(exp.Like(this=c, expression=lit(value)))
+        else:
+            node = {"=": exp.EQ, "!=": exp.NEQ, ">": exp.GT, ">=": exp.GTE, "<": exp.LT, "<=": exp.LTE}[op]
+            where.append(node(this=c, expression=lit(value)))
+    if limits is not None:
+        rules = []
+        for rule in limits:
+            tests = []
+            for name, values in rule.items():
+                f, c = column(name)
+                if values is None:
+                    continue
+                folding = fold and f["kind"] == "text"
+                tests.append(_in(exp.Lower(this=c) if folding else c, values,
+                                 (lambda v: _lit(v.lower() if isinstance(v, str) else v)) if folding else _lit))
+            if not tests:  # everything
+                rules = None
+                break
+            rules.append(exp.paren(exp.and_(*tests)))
+        if rules is not None:
+            where.append(exp.paren(exp.or_(*rules)) if rules else exp.EQ(this=exp.Literal.number(1), expression=exp.Literal.number(0)))
+    return where
+
+
 def query_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measures: list[dict[str, str]],
-              filters: list[dict[str, Any]] | None = None, order: list[dict[str, str]] | None = None) -> str:
+              filters: list[dict[str, Any]] | None = None, order: list[dict[str, str]] | None = None,
+              limits: list[dict[str, Any]] | None = None, unsorted: bool = False) -> str:
     """SQL for a few of the model's columns: grouped by `dimensions`, with `measures` ({field, agg})
-    that count each table's row once, after `filters` ({field, op, value})."""
+    that count each table's row once, after `filters` ({field, op, value}) and the person's `limits`."""
     fields = {f["name"].lower(): f for f in model["fields"]}
     keys = {t["alias"]: t["key_fields"] for t in model["tables"]}
 
@@ -236,27 +317,7 @@ def query_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measur
         raise ModelError("pick at least one column to group by or to aggregate")
 
     # the filters, on the joined rows before anything is counted
-    where = []
-    for flt in filters or []:
-        f, op = field_of(flt.get("field")), (flt.get("op") or "=").lower()
-        if op not in OPERATORS:
-            raise ModelError(f"a filter's operator is one of {', '.join(OPERATORS)}")
-        c = col(f["name"])
-        value = flt.get("value")
-        if op == "is null":
-            where.append(exp.Is(this=c, expression=exp.Null()))
-        elif op == "is not null":
-            where.append(exp.not_(exp.Is(this=c, expression=exp.Null())))
-        elif op == "in":
-            values = value if isinstance(value, list) else [v.strip() for v in str(value or "").split(",") if v.strip()]
-            if not values:
-                raise ModelError(f"give the values {f['name']} may be in")
-            where.append(exp.In(this=c, expressions=[_lit(v) for v in values]))
-        elif op == "like":
-            where.append(exp.Like(this=c, expression=_lit(value)))
-        else:
-            node = {"=": exp.EQ, "!=": exp.NEQ, ">": exp.GT, ">=": exp.GTE, "<": exp.LT, "<=": exp.LTE}[op]
-            where.append(node(this=c, expression=_lit(value)))
+    where = conditions(filters, limits, lambda name: (lambda f: (f, col(f["name"])))(field_of(name)))
 
     # one row number per table whose rows a measure must count once
     numbered: dict[str, str] = {}
@@ -271,14 +332,13 @@ def query_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measur
         if agg in DEDUPED and f["table"] is not None:
             rn = numbered.setdefault(f["table"], f"__rn_{len(numbered)}")
             c = exp.Case(ifs=[exp.If(this=exp.EQ(this=col(rn), expression=exp.Literal.number(1)), true=c)])
+        if dialect == "mssql" and agg in ("sum", "avg") and re.search(r"int", f["type"] or "", re.I):
+            c = exp.cast(c, "decimal(38, 0)")  # its SUM of an INT overflows, and its AVG drops the decimals
         if agg == "count_distinct":
             value = exp.Count(this=exp.Distinct(expressions=[col(f["name"])]))
         else:
             value = {"sum": exp.Sum, "avg": exp.Avg, "count": exp.Count, "min": exp.Min, "max": exp.Max}[agg](this=c)
-        name = m.get("as") or f"{agg}_{f['name']}"
-        base, n = name, 2
-        while name.lower() in {o.lower() for o in out_names}:
-            name, n = f"{base}_{n}", n + 1
+        name = unused(m.get("as") or f"{agg}_{f['name']}", out_names)
         out_names.append(name)
         selects.append(exp.alias_(value, exp.to_identifier(name, quoted=True)))
 
@@ -297,17 +357,8 @@ def query_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measur
         outer = outer.group_by(*[col(d) for d in dims])
     elif dims:
         outer = outer.distinct()
-    if order:
-        valid = {n.lower() for n in out_names}
-        ords = []
-        for o in order:
-            name = o.get("field") or ""
-            if name.lower() not in valid:
-                raise ModelError(f"sort by one of the result's columns, not {name}")
-            ords.append(exp.Ordered(this=col(name), desc=(o.get("dir") or "").lower() == "desc"))
-        outer = outer.order_by(*ords)
-    elif dims:
-        outer = outer.order_by(*[col(d) for d in dims])
+    if not unsorted:
+        outer = ordered(outer, out_names, dims, order)
     return outer.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))
 
 
@@ -316,11 +367,16 @@ PAGE_SIZE = 50
 
 def query_page_sql(model: dict[str, Any], dialect: str, dimensions: list[str], measures: list[dict[str, str]],
                    page: int, size: int = PAGE_SIZE) -> str:
+    return page_of(sqlglot.parse_one(query_sql(model, "postgres", dimensions, measures), read="postgres"), page, size) \
+        .sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))
+
+
+def page_of(tree: exp.Select, page: int, size: int = PAGE_SIZE) -> exp.Select:
     """One page of a grouped, aggregated result (query_sql), in a fixed order (its columns, grouped ones
     first), and one row more than a page, to tell whether another follows. The rows are numbered and a
     slice of the numbers taken: the same SQL on every database (no OFFSET ... FETCH, which SQL Server's
     read-only check would take for a cursor's FETCH)."""
-    tree = sqlglot.parse_one(query_sql(model, "postgres", dimensions, measures), read="postgres")
+    tree = tree.copy()
     tree.set("order", None)
     cols = list(tree.named_selects)
     n = exp.column("__row", quoted=True)
@@ -329,12 +385,11 @@ def query_page_sql(model: dict[str, Any], dialect: str, dimensions: list[str], m
     numbered = (exp.select(*[exp.column(c, quoted=True) for c in cols], exp.alias_(window, exp.to_identifier("__row", quoted=True)))
                 .from_(exp.alias_(exp.Subquery(this=tree), "q", table=True)))
     first = (max(1, page) - 1) * size
-    q = (exp.select(*[exp.column(c, quoted=True) for c in cols])
+    return (exp.select(*[exp.column(c, quoted=True) for c in cols])
          .from_(exp.alias_(exp.Subquery(this=numbered), "p", table=True))
          .where(exp.and_(exp.GT(this=n, expression=exp.Literal.number(first)),
                          exp.LTE(this=n, expression=exp.Literal.number(first + size + 1))))
          .order_by(n))
-    return q.sql(dialect=SQLGLOT_DIALECT.get(dialect, dialect))
 
 
 def rows_sql(model: dict[str, Any], dialect: str) -> str:

@@ -70,6 +70,14 @@ def _tenant(p: dict, b: dict) -> str:
     return f"Changed tenant {p['tenant_id']}: {_names(did)}"
 
 
+def rows_said(rules: Any) -> str:
+    """Row limits in words: Unit North, South and Type DME; or ..."""
+    if not rules:
+        return "none"
+    return "; or ".join(" and ".join(f"{f} {'any' if v is None else ', '.join('(blank)' if x is None else str(x) for x in v) or 'none'}"
+                                     for f, v in r.items()) for r in rules)
+
+
 def _deployed(sql: Any) -> str:
     from eyetable.authoring import definition_target
 
@@ -140,6 +148,10 @@ CHANGES: dict[tuple[str, str], Callable[[dict, dict], str]] = {
     ("POST", "/api/models/{name}/api"): lambda p, b: (
         f"Turned off the API of the model {p['name']}" if not b.get("enabled") else
         f"Published the model {p['name']} as an API" + (" with a new key" if b.get("new_key") else "")),
+    ("POST", "/api/models/{name}/fast"): lambda p, b: f"Fast totals of the model {p['name']}: " + (
+        "turned off" if b.get("enabled") is False else f"kept by {_names(b['keep'])}" if b.get("keep") is not None else "refreshed"),
+    ("PUT", "/api/models/{name}/limits"): lambda p, b: f"Set the row limits of the model {p['name']} to go by {_names(b.get('fields'))}",
+    ("PUT", "/api/models/{name}/limits/{email}"): lambda p, b: f"Set the rows {p['email']} sees of the model {p['name']} to {rows_said(b.get('rules'))}",
     ("POST", "/api/objects"): lambda p, b: f"Saved the view or procedure {b.get('name')}",
     ("POST", "/api/objects/deploy"): lambda p, b: f"Deployed {_deployed(b.get('sql'))}",
     ("POST", "/api/objects/{name}/call"): lambda p, b: f"Ran the procedure {p['name']}",
@@ -179,6 +191,10 @@ def before(store: Any, directory: Any, method: str, route: str, p: dict) -> str 
             if u is None:
                 return "not a user"
             return _role(u["role"]) + (f", {_access(u['access'])}" if isinstance(u.get("access"), dict) else "")
+        if route == "/api/models/{name}/limits":
+            return _names(store.get_model(p["name"].strip().lower()).limit_by)
+        if route == "/api/models/{name}/limits/{email}":
+            return rows_said(store.model_rules(p["name"].strip().lower()).get(p["email"].strip().lower()))
         if route in ("/api/models/{name}",) and method == "DELETE":
             row = store.get_model(p["name"].strip().lower())
             return row.sql[:LONGEST] if row else None

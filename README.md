@@ -1544,6 +1544,54 @@ LEFT OUTER JOIN invoiceline l ON l.invnumber = h.invnumber
 * **Kept as SQL:** a model is kept as its SQL and worked out again each time,
   so new columns show up.
 
+**Fast, on a lot of rows.** After each load, eyetable works a model's totals out
+once and keeps them (`cubes.py`), so "all invoices" adds up a small table of
+totals instead of every row. Nothing to set up; **Speed** in the model's window
+shows when they were last worked out and what they cover.
+
+* **What's fast:** sums, averages, counts, smallest and largest, grouped or
+  filtered by any of the columns listed under **What's fast**. eyetable picks
+  them: text, dates and whole numbers with at most 5,000 different values, as
+  many as fit in 50,000 rows of totals. Name others under **Also keep totals
+  by**. The columns of its published API and row limits are always tried first.
+* **Never wrong to be fast:** a table's numbers are only kept by columns with
+  one value for each of its rows. An invoice has one customer but many items, so
+  invoice totals *by item* are counted from the real rows. So is anything else
+  the totals can't answer exactly, such as a count of different invoice numbers.
+  Those answers are then kept until the next load.
+* **How fresh:** they're worked out again when a source the model uses has
+  loaded and nothing else is loading (or after 15 minutes of loading). Until
+  that's done, answers are from before that load, and say *as of* when.
+* **Changes no load made,** such as a procedure run from the query window, also
+  refresh them. After a change made in another tool, press **Refresh now**.
+* If they can't be worked out, the window says why, and questions use the real
+  rows.
+* For scripts: `POST /api/models/<name>/fast` with `{"enabled", "keep"}`, both
+  optional; `{}` refreshes.
+
+**Which rows each person sees.** Under **Rows** in a model's window, a power user
+picks the columns to limit by, such as business unit and claim type, then for
+each person ticks the values they may see, or **All, now and later**.
+
+* **Between columns it's "and":** four units and only DME means DME claims in
+  those four units. **Add another set** adds an "or": DME in the North, and
+  anything in the South.
+* **Starts from nothing:** once a model has row limits, developers and read-only
+  people see none of its rows until they're given some. Power users and super
+  admins see every row.
+* **It opens the model, not its tables.** Someone with no tags at all can be
+  given rows of a model; they see its columns, not its SQL or tables. The other
+  way round, someone whose tags show them the tables could still query those in
+  full: the page says so beside their name. Take those tags away to hold them to
+  their rows.
+* **Everywhere the model is asked:** the window, `query` and `rows`. A shared
+  `?key=` address stops working, since a key doesn't say who is asking.
+* **Changing the columns** clears what people were given, so an old choice never
+  shows too much. Only power users can change or remove a model with limits.
+* For scripts: `GET` and `PUT /api/models/<name>/limits` (`{"fields": [...]}`),
+  `PUT /api/models/<name>/limits/<email>` with `{"rules": [{"unit": ["North"],
+  "claim": null}]}`, where `null` is every value.
+
 **Exploring a model:** click it under **Models** in the table list. For each
 column you can tick **Group by** or pick an aggregate (Sum, Average, Count,
 Count distinct, Min, Max). Then press **Run model**; **The SQL it ran** shows
