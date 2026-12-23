@@ -26,6 +26,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -36,7 +37,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import dbconnect, entra, filesets, hooks, jumpbox, keys, modeling, targets
+from eyetable import audit, dbconnect, entra, filesets, hooks, jumpbox, keys, lineage, modeling, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -479,6 +480,13 @@ def create_app(
         )
 
     # Added before CORS so CORS ends up outermost and 429s still carry CORS headers.
+    def logged(who: str | None, change: dict[str, Any]) -> None:
+        """Add a change to the log. If that fails, the change itself still stands, and the server's log says so."""
+        try:
+            store.add_audit(who or "API token", change["action"], change.get("was"), change.get("sql"))
+        except Exception:
+            log.exception("couldn't add to the change log: %s", change["action"])
+
     @app.middleware("http")
     async def limit_and_harden(request: Request, call_next):
         ip = client_ip(request)
@@ -502,8 +510,12 @@ def create_app(
             # Answered here, inside CORS: a crash that reaches the server's own 500
             # has no CORS headers, and the page can only say the API is unreachable.
             log.exception("%s %s failed", request.method, request.url.path)
+            request.state.change = None
             response = JSONResponse({"detail": f"eyetable hit an unexpected error ({type(exc).__name__}); "
                                                "its log has the details"}, status_code=500)
+        change = getattr(request.state, "change", None)
+        if change and response.status_code < 400:
+            await run_in_threadpool(logged, getattr(request.state, "user", None), change)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         if request.url.path.startswith("/api/"):
@@ -638,11 +650,18 @@ def create_app(
         session token to use in place of the API token."""
         try:
             if body.provider == "password":
-                return front.sign_in_password(body.email or "", body.password or "", body.new_password)
-            if not body.token:
+                out = front.sign_in_password(body.email or "", body.password or "", body.new_password)
+            elif not body.token:
                 raise SignInError("no sign-in token was sent", 400)
-            return front.sign_in(body.provider, body.token)
+            else:
+                out = front.sign_in(body.provider, body.token)
+            request.state.user = out.get("email")
+            request.state.change = {"action": f"Signed in with {'a password' if body.provider == 'password' else body.provider.capitalize()}"
+                                              + (", choosing a new one" if body.new_password else "")}
+            return out
         except SignInError as exc:
+            if body.provider == "password" and exc.status in (401, 403) and front.directory.people.get_user_role((body.email or "").strip().lower()):
+                logged(body.email.strip().lower(), {"action": "Sign-in with a password was refused"})
             if exc.status in (401, 403):
                 auth_failures.hit(client_ip(request))
             raise HTTPException(exc.status, str(exc)) from None
@@ -700,6 +719,7 @@ def create_app(
         if people.get_user_role(email) is None:
             raise HTTPException(403, f"{email} can't sign in at the moment; ask an admin")
         people.set_password(email, passwords.hash_password(body.new_password), False)
+        request.state.user, request.state.change = email, {"action": "Chose a new password with an emailed link"}
         return front.sign_in_password(email, body.new_password)
 
     def give_temporary_password(email: str, request: Request, page_url: str | None, reset: bool) -> dict[str, Any]:
@@ -731,7 +751,27 @@ def create_app(
                 "tenant": tenant.describe() if tenant else None,
                 "tenants": tenant.all() if tenant and request.state.role == "admin" else []}
 
-    auth = [Depends(authorized)]
+    async def noted(request: Request) -> None:
+        """What a call that changes something will be logged as, once it has worked (audit.py)."""
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return
+        route = getattr(request.scope.get("route"), "path", "")
+        body = None
+        if "json" in request.headers.get("content-type", ""):
+            try:
+                body = await request.json()
+            except ValueError:
+                pass
+        try:
+            change = audit.entry(request.method, route, request.path_params, body)
+        except Exception:
+            log.exception("couldn't describe %s %s", request.method, route)
+            change = {"action": f"{request.method} {request.url.path}"}
+        if change:
+            change["was"] = await run_in_threadpool(audit.before, store, directory, request.method, route, request.path_params)
+            request.state.change = change
+
+    auth = [Depends(authorized), Depends(noted)]
 
     # -- users and customers: admins only (users.allowed_for refuses everyone else) ------
 
@@ -1888,6 +1928,93 @@ def create_app(
         scope = scope_of(request)
         runs = store.search_runs(source, since, until, status, limit + 1, scope.sources if scope else None)
         return jsonable_encoder({"runs": runs[:limit], "more": len(runs) > limit})
+
+    @app.get("/api/audit", dependencies=auth)
+    def change_log(request: Request, text: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
+                   limit: int = 200) -> dict[str, Any]:
+        """Who changed what, newest first (audit.py): as entries, and as text to copy."""
+        power_only(request, "the change log")
+        limit = max(1, min(limit, 5000))
+        found = store.list_audit(text, since, until, limit + 1)
+        return jsonable_encoder({"entries": found[:limit], "more": len(found) > limit, "text": audit.write(found[:limit])})
+
+    @app.get("/api/lineage", dependencies=auth)
+    def where_from(request: Request, table: str | None = None, model: str | None = None, column: str | None = None,
+                   destination: str = "eyetable") -> dict[str, Any]:
+        """Where a column of a table, view or model comes from, from its source on, as indented text
+        (lineage.py). Without a column: every one of them, eyetable's own ET_ columns left out."""
+        scope = scope_of(request)
+        if bool(table) == bool(model):
+            raise HTTPException(400, "say which table or view, or which model")
+        row = get_model_row(model) if model else None
+        if row is not None:
+            destination = row.destination
+        gone = HTTPException(404, f"there's no {'model' if model else 'table or view'} named {model or table}")
+        if scope is not None and (row is not None and not sees_model(scope, row.sql, row.destination)
+                                  or row is None and destination != "eyetable"):
+            raise gone
+        _, real, db_store = model_db(destination)
+
+        def loads(ref: str) -> list[dict[str, Any]]:
+            out = []
+            for src in store.list_sources():
+                if ((src.config or {}).get("destination") or "eyetable") != destination or ref not in access_mod._tables(store, src):
+                    continue
+                infos = [d for _, d in store.list_datasets(src.name)]
+                at, last = (connection_of(src) or {}).get("label") or src.type, store.last_loaded(src.name)
+                if src.type == "dbtable":
+                    item = next(i for i in dbconnect.db_tables(src.config) if (i.get("target") or table_name(src.name, i["name"])) == ref)
+                    infos = [d for d in infos if d.key == item["key"]]
+                    at += f", {item['schema']}.{item['table']}"
+                    last = store.table_loads(src.name).get(item["key"], (None,))[0]
+                elif src.type == "gsheet":
+                    at += f", tab {src.config.get('tab_title')}"
+                elif src.type == "file":
+                    uploads = [] if src.config.get("pattern") else store.list_uploads(src.name, limit=1)
+                    at = f"files matching {src.config['pattern']}" if src.config.get("pattern") else \
+                        f"file {uploads[0].filename}" if uploads else "file"
+                elif src.type not in SINGLE_TABLE_TYPES:
+                    infos = [d for d in infos if table_name(src.name, d.name) == ref]
+                    at += "".join(f", {d.key}" for d in infos)
+                out.append({"name": src.name, "from": at, "last": f"{last:%Y-%m-%d %H:%M} UTC" if last else None,
+                            "columns": [c.name for d in infos for c in d.columns]})
+            return out
+
+        tracer = lineage.Tracer(db_store, loads, {k: real(k) for k in file_aliases()} if destination == "eyetable"
+                                else destquery_aliases(destination))
+        if row is not None:
+            compiled = model_call(lambda: compile_model(row.sql, row.destination))
+            names = [f["name"] for f in compiled["fields"] if not f["hidden"] and not f["system"]]
+            trace = lambda c: tracer.field(row.name, compiled, c)  # noqa: E731
+        else:
+            ref = tracer.real(table)
+            schema, name = db_store.split(ref)
+            if schema and schema == db_store.data_schema:
+                ref = name if db_store.ref(schema, name) == name else ref
+            own = db_store.meta_schema and schema == db_store.meta_schema and schema != db_store.data_schema
+            names = tracer.columns(ref)
+            if not names or own or (scope is not None and ref not in queries.readable(scope.tables())) \
+                    or (destination == "eyetable" and ref in queries._meta_tables()):
+                raise gone
+            trace = lambda c: tracer.column(ref, c)  # noqa: E731
+        if column is not None:
+            names = [n for n in names if n.lower() == column.lower()] or [n for n in names if n == column]
+            if row is not None and not names:
+                names = [column]
+            if not names:
+                raise HTTPException(404, f"{table} has no column {column}")
+        else:
+            names = [n for n in names if n not in lineage.OWN] or names
+        try:
+            text = "\n".join(lineage.write(trace(n)) for n in names[:300])
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return {"text": text + (f"\n({len(names) - 300} more columns)\n" if len(names) > 300 else ""), "columns": names}
+
+    def destquery_aliases(destination: str) -> dict[str, str]:
+        from eyetable import destquery
+
+        return destquery.aliases(store, destination)
 
     def hook_caller_allowed(request: Request) -> None:
         """The webhook takes its own key (EYETABLE_HOOK_KEY), or the API token: as key=..., an
