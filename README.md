@@ -42,8 +42,10 @@ ones you want into a core Postgres database where every run is logged.
 * **Core storage** is Postgres. Metadata lives in the `eyetable` schema; each
   ingested dataset lands in `eyetable_raw.<source>__<dataset>`. Column types are
   inferred and widened as data changes; new fields become new columns.
-  `replace` mode loads into a staging table and swaps it in only when the whole
-  pull succeeds; `append` adds rows.
+  `replace` mode loads into a staging table first. Only when the whole pull
+  succeeds is the table emptied (truncated, not dropped) and refilled from it,
+  its columns changed in place, so views built on it keep working. A table
+  loaded for the first time is the staging table, renamed. `append` adds rows.
 
 ### Columns on every ingested row
 
@@ -734,7 +736,7 @@ How items run:
   table (`<table>__stg`) while the live table stays as it was. The failed item
   says how many rows were kept and offers **Retry from statement 15 of 16** (or
   **page 15**). The retry is a new queue item: it reads only what's missing,
-  adds it to the kept rows, and swaps in the whole table. A retry that fails
+  adds it to the kept rows, and refills the table from them. A retry that fails
   again keeps its pages too, and can be retried in turn. A failure on the very
   first page keeps nothing. A full load of the source started meanwhile
   replaces the kept rows, so the retry then says to run a full load instead.
@@ -755,7 +757,7 @@ scrolling record of what the load is doing, as it does it:
   it took to run and rows where the driver reports them. The values of range
   and incremental queries are shown too.
 * **SQL eyetable**: statements on eyetable's own store, such as creating the
-  staging table, inserting batches, adding columns, the swap and the key scan.
+  staging table, inserting batches, adding columns, the refill and the key scan.
   A statement repeated back to back (an insert per batch) is one line with a
   count, total time and total rows.
 * **HTTP**: an API source's requests, with status, size and time. Query
@@ -957,7 +959,7 @@ the `_current` name:
 eyetable keeps the views up to date by itself:
 
 * **Around each load:** the view is dropped before the load, because Postgres
-  won't swap or widen a table that a view depends on. It's made again
+  won't widen or drop a column that a view depends on. It's made again
   afterwards, with any new columns, even if the load failed.
 * **When a table is dropped or archived:** its view goes with it.
 * **At startup:** `eyetable serve` makes any view that's missing, and says how
@@ -970,31 +972,47 @@ made.
 The query window lists each view under its table. The query role reads views
 the same way it reads tables.
 
+**Full loads never drop a table.** A full load of a table that's already there
+empties it (`TRUNCATE`) and refills it from the staging table in one
+transaction, rather than dropping it and swapping in a new one. If anything
+fails, the table is left as it was. Its columns are changed in place with
+`ALTER TABLE`:
+
+* `ET_id` starts again at 1.
+* **A new column** in the source is added at the table's end, after the `ET_`
+  columns. (A table isn't rebuilt to put its columns back in order.)
+* **A column whose values need a wider type** (whole numbers that now have
+  decimals, say) is widened. Columns never narrow: a column of text whose
+  values are now all numbers stays text.
+* **A column the source no longer has** is dropped.
+* **A table whose natural key was cleared** loses its history columns.
+
+So views built on a table, which Postgres won't let eyetable drop the table
+from under, keep working through its reloads, including ones eyetable can't
+see, such as a view that only uses the table's row type (`as_of(NULL::<table>,
+...)`). If one of those views needs a column the load would drop or widen, that
+change is skipped: the column is kept and loaded as NULL, or keeps its type and
+the values are cast to it, with a warning in the load's note.
+
 **Tables with views built on them.** Your own views can be built on a table
 or on its `_current` view, for example a view saved from the query window.
-While any exist, Postgres won't let eyetable drop the `_current` view, swap the
-table, or change a column's type. So the table's loads change it in place
-instead:
+While any exist, Postgres won't let eyetable drop the `_current` view or change
+the columns they use. So the table's loads also:
 
-* **The `_current` view is kept.** The table's new columns are added at its
+* **Keep the `_current` view.** The table's new columns are added at its
   end.
-* **A full load empties the table and refills it** in one transaction, rather
-  than swapping in a new table. `ET_id` starts again at 1, and if anything
-  fails, the table is left as it was.
-* **A new column** in the source is added to the table.
 * **A column the source no longer has stays in the table** and is loaded as
   NULL, so the views built on it keep working. The load's note in the Load
   queue and its log carry a warning. It names the column and the views to
   check, for example: *warning: colour is no longer in the source, so it was
   kept in parts__data and loaded as NULL (views depend on parts__data:
   eyetable_views.big); check that the view still gives what you expect*.
-* **A column whose values now have another type** keeps its type, and the
-  values are cast to it. A value that can't be cast fails the load, and the
-  table is left as it was.
+* **A column whose values need a wider type** keeps its type, if a view uses
+  it, and the values are cast to it. A value that can't be cast holds the
+  load: nothing goes in, the table is left as it was, and a warning says what to do.
 
 History tables already merge in place. They give the same warning when a
-column is missing from a load, with or without views on them. A table with no
-views on it loads as before: swapped, with its columns following the source.
+column is missing from a load, with or without views on them.
 
 To change the key, clear it first. **Clear the natural key** asks before it
 goes ahead, because clearing it stops history: the next full load replaces the

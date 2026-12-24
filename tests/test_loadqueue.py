@@ -205,7 +205,7 @@ def test_a_load_keeps_a_log_of_its_queries_and_steps(engine):
     inserts = [e for e in log if e["kind"] == "sql" and e["db"] == "eyetable" and e["text"].startswith("INSERT")]
     assert inserts and inserts[0].get("repeat", 1) == 3 and inserts[0]["rows_total"] == 2500  # one line, three batches
     assert all("ms" in e for e in source_sql + inserts)
-    assert any(t.startswith("Swapped crm__data__stg in as crm__data") for t in texts)
+    assert any(t.startswith("Refilled crm__data from crm__data__stg in place") for t in texts)
     assert texts[-1].startswith("Succeeded: 2,500 rows")
     # asking from an index returns only what's after it
     later = queue.log(item["id"], after=len(everything) - 1)
