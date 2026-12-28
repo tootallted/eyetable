@@ -1752,6 +1752,54 @@ API: `GET/POST /api/objects`, `GET/DELETE /api/objects/<name>`,
 `POST /api/objects/deploy`, `POST /api/objects/<name>/call`,
 `POST /api/objects/kind`.
 
+### Using the data elsewhere: Power BI, Excel and AI assistants
+
+Every model and every loaded table can be read from other tools as soon as it's
+there; there's nothing to publish. Under **Use the data in Power BI or an AI
+assistant** (in Load queue), each person makes a **data key** and copies the
+address.
+
+A data key reads as the person who made it: the same tables, and the same rows of
+a model with row limits, as they are at that moment. It can't change anything or
+sign in to the page. It's shown once and only its fingerprint is kept. It stops
+when it's removed, or when its owner is disabled, removed or moved.
+
+**Power BI** (and Excel): *Get data*, *OData feed*, paste the address ending in
+`/api/odata`, choose **Basic**, and give your email and the key as the password.
+
+* **Tables** come with their current rows, without the `ET_` columns. A source's
+  only table goes by the source's name.
+* **A model's rows are the joined ones, but its amounts come once.** Power BI adds
+  up rows itself, so an invoice's total repeated on five lines would count five
+  times. In the feed, each table's amounts are on the first of its row's copies
+  and blank on the rest, so Sum, Average and Count of them come out right. Split
+  by something on the *lines*, such as item, an invoice's own total counts under
+  its first line only; use the lines' amounts for that.
+* **What's an amount:** a number that isn't what the tables are joined on, a row
+  limit, or named like a label (`id`, `key`, `code`, `no`, `number`, `year`,
+  `month`...). Labels stay on every row.
+* **A whole model with row limits in one report:** the report has the rows of
+  whoever's key loaded it, for everyone who opens it. For each viewer to see only
+  their own, use Power BI's own row-level security, or give each their own copy.
+* **Big tables** are read in one go, up to half an hour. The filters and column
+  choices Power BI passes on are done by the database; the rest Power BI does.
+* The address changes when eyetable's public address does (a quick tunnel's, after
+  a restart), so a scheduled refresh needs a permanent one.
+
+**AI assistants:** the address ending in `/api/mcp` is an MCP server, for Claude or
+any assistant that takes one. It lists what the person sees with its column names,
+describes a model or table, and asks it for totals, grouped and filtered. Each
+table's row counts once, and models' kept totals answer first. There's no way to
+send it SQL.
+
+* Give it the key as `Authorization: Bearer <key>`. For one that takes only an
+  address, end the address with `?key=<key>`, and treat that as a password.
+* **Names matter:** an assistant goes by what tables and columns are called, so
+  `invoices.total` gets better answers than `tbl7.c3`. In a model, give a column a
+  better name with `AS`.
+* What an assistant reads goes to whoever runs it, so check that's allowed for
+  data such as patients' before connecting one.
+
 ### Run webhook
 
 Processes outside eyetable can record their runs in `eyetable.runs`, so they

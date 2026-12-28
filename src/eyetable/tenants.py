@@ -33,7 +33,7 @@ from eyetable.users import Directory, UsersError
 
 log = logging.getLogger(__name__)
 
-BY_KEY = re.compile(r"^/t/([0-9a-f]{12})(/api/models/[^/]+/rows)$")
+BY_KEY = re.compile(r"^/t/([0-9a-f]{12})(/api/(?:models/[^/]+/rows|mcp|odata(?:/.*)?))$")
 # Before anyone is signed in there's no tenant to go to; the home eyetable answers from the whole directory
 NEUTRAL = {"/api/health", "/api/signin", "/api/password/forgot", "/api/password/reset"}
 
@@ -92,6 +92,10 @@ class Tenants:
     @property
     def home(self) -> Any:
         return self._apps[self.home_id]
+
+    def apps(self) -> "list[Any]":
+        with self._lock:
+            return list(self._apps.values())
 
     def app(self, tenant_id: int) -> Any | None:
         """A tenant's eyetable; None if it isn't running (paused, not made yet, or it couldn't start)."""

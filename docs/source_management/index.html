@@ -702,7 +702,11 @@
   .from-box .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   #audit-list { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
   .lim, .mx-more { flex-basis: 100%; display: grid; gap: 10px; }
-  .lim[hidden] { display: none; }
+  .lim[hidden], #use-panel[hidden] { display: none; }
+  #use-panel { display: grid; gap: 10px; }
+  .use-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .use-line .lbl { width: 90px; font-weight: 600; font-size: 13px; }
+  .use-line input { flex: 1 1 220px; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
   .mx-more ul { margin: 6px 0; padding-left: 18px; }
   .mx-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .lim-p { border-top: 1px solid var(--border); padding-top: 8px; display: grid; gap: 8px; }
@@ -1305,6 +1309,8 @@
         <div class="sf-note" id="runs-note" role="status"></div>
         <div class="table-wrap db-list" id="runs-list"></div>
       </div>
+      <div><button class="btn small" id="use-toggle" type="button" aria-expanded="false">Use the data in Power BI or an AI assistant</button></div>
+      <div id="use-panel" hidden></div>
       <div class="power-only"><button class="btn small" id="audit-toggle" type="button" aria-expanded="false">Show who changed what</button></div>
       <div id="audit-panel" class="power-only" hidden>
         <div class="runs-filters">
@@ -7116,6 +7122,52 @@
       clearTimeout(runsState.timer);
       runsState.timer = setTimeout(loadRuns, 350);
     }
+
+    // -- reading the data from elsewhere (API: /api/data-keys, /api/odata, /api/mcp) ----------
+    function loadUse(made) {
+      var box = $('use-panel');
+      return api('/api/data-keys').then(function (r) {
+        clear(box);
+        var line = function (label, url) {
+          var field = el('input', { type: 'text', readonly: '', value: url, 'aria-label': label, spellcheck: 'false' });
+          field.addEventListener('focus', function () { field.select(); });
+          var copy = el('button', { type: 'button', class: 'btn small', text: 'Copy' });
+          copy.addEventListener('click', function () { copyText(url, copy); });
+          return el('div', { class: 'use-line' }, [el('span', { class: 'lbl', text: label }), field, copy]);
+        };
+        box.appendChild(el('p', { class: 'hint', text: 'A data key reads the models and tables you can see, as you, and can\u2019t change anything. Make one for each place you use it, so you can remove one without the others.' }));
+        if (made) {
+          box.appendChild(banner('ok', 'Copy your new key now: it isn\u2019t shown again.'));
+          box.appendChild(line('Key', made));
+        }
+        box.appendChild(line('Power BI', r.odata));
+        box.appendChild(el('p', { class: 'hint', text: 'In Power BI: Get data, OData feed, paste this address. Choose Basic, with your email as the user name and a data key as the password.' }));
+        box.appendChild(line('AI assistant', r.mcp));
+        box.appendChild(el('p', { class: 'hint', text: 'In an assistant that takes MCP servers: add this address, with the header Authorization: Bearer and your key. If it only takes an address, end it with ?key= and your key, and treat that address as a password.' }));
+        r.keys.forEach(function (k) {
+          var drop = el('button', { type: 'button', class: 'btn small danger', text: 'Remove' });
+          drop.addEventListener('click', function () {
+            if (confirm('Remove the key ' + k.name + '? What uses it stops working at once.')) api('/api/data-keys/' + k.id, { method: 'DELETE' }).then(function () { loadUse(); }, fail);
+          });
+          box.appendChild(el('div', { class: 'mx-line' }, [el('strong', { text: k.name }), el('span', { class: 'muted', text: k.last_used_at ? 'last used ' + fmtTime(k.last_used_at) : 'not used yet' }), drop]));
+        });
+        var name = el('input', { type: 'text', maxlength: '80', placeholder: 'What it\u2019s for, such as Power BI', 'aria-label': 'What the key is for' });
+        var add = el('button', { type: 'button', class: 'btn small primary', text: 'Make a key' });
+        add.addEventListener('click', function () {
+          if (!name.value.trim()) { name.focus(); return; }
+          add.disabled = true;
+          api('/api/data-keys', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ name: name.value.trim() }) }).then(function (x) { return loadUse(x.key); }, function (err) { add.disabled = false; fail(err); });
+        });
+        box.appendChild(el('div', { class: 'mx-line' }, [name, add]));
+      }, function (err) { clear(box); fail(err); });
+      function fail(err) { box.appendChild(banner('warn', err.message)); }
+    }
+    $('use-toggle').addEventListener('click', function () {
+      var open = $('use-panel').hidden;
+      $('use-panel').hidden = !open;
+      $('use-toggle').setAttribute('aria-expanded', String(open));
+      if (open) loadUse();
+    });
 
     // -- who changed what (API: /api/audit; audit.py), as text -----------------------------
     var auditTimer = null;

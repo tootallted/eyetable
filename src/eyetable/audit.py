@@ -156,6 +156,8 @@ CHANGES: dict[tuple[str, str], Callable[[dict, dict], str]] = {
     ("POST", "/api/objects/deploy"): lambda p, b: f"Deployed {_deployed(b.get('sql'))}",
     ("POST", "/api/objects/{name}/call"): lambda p, b: f"Ran the procedure {p['name']}",
     ("DELETE", "/api/objects/{name}"): lambda p, b: f"Removed the view or procedure {p['name']}",
+    ("POST", "/api/data-keys"): lambda p, b: f"Made the data key {b.get('name')}, which reads what they see",
+    ("DELETE", "/api/data-keys/{key_id}"): lambda p, b: f"Removed their data key {p['key_id']}",
     ("POST", "/api/google/connect"): lambda p, b: "Saved a Google sign-in for scheduled loads",
     ("DELETE", "/api/google"): lambda p, b: "Removed the saved Google sign-in",
     ("POST", "/api/entra/sign-in"): lambda p, b: "Began a Microsoft sign-in for a database",
@@ -170,7 +172,7 @@ QUIET = {
     ("POST", "/api/db/inspect"), ("POST", "/api/files/match"), ("POST", "/api/notify/test"), ("POST", "/api/destinations/test"),
     ("POST", "/api/jumps/{name}/test"), ("POST", "/api/tables/{table}/keys/scan"), ("DELETE", "/api/queue"),
     ("DELETE", "/api/queue/{item_id}"), ("POST", "/api/session"), ("POST", "/api/password/forgot"), ("POST", "/api/password/reset"),
-    ("POST", "/api/hook")}
+    ("POST", "/api/hook"), ("POST", "/api/mcp")}
 
 
 def before(store: Any, directory: Any, method: str, route: str, p: dict) -> str | None:

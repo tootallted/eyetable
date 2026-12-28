@@ -1,8 +1,9 @@
 """Command line interface: `eyetable --help`."""
 
 import json
+import re
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 import typer
 from rich.console import Console
@@ -306,7 +307,14 @@ def serve(
             if not t["home"]:
                 console.print(f"tenant {t['name']}: " + ("running" if t["running"] else t["status"] if t["status"] != "active"
                                                          else "[red]couldn't start (see the log)[/red]"))
+    logging.getLogger("uvicorn.access").addFilter(_hide_keys)  # some addresses end in ?key=...
     uvicorn.run(app_, host=host, port=port)
+
+
+def _hide_keys(record: Any) -> bool:
+    if isinstance(record.args, tuple):
+        record.args = tuple(re.sub(r"([?&]key=)[^&\s]+", r"\1...", a) if isinstance(a, str) else a for a in record.args)
+    return True
 
 
 def _stored_secrets(store: CoreStore, keys: str | None) -> list[dict]:
