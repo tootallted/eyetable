@@ -55,6 +55,17 @@
   tr.off td .mono { text-decoration: line-through; }
   .off-tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; text-decoration: none;
              background: var(--err-soft); color: var(--err); font-family: system-ui, sans-serif; }
+  dialog { width: min(560px, calc(100vw - 32px)); border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--surface); color: var(--text); }
+  dialog::backdrop { background: rgb(0 0 0 / .4); }
+  dialog form { display: grid; gap: 12px; }
+  .choices { display: grid; gap: 8px; }
+  .choices > label { display: flex; gap: 8px; align-items: baseline; }
+  .choices .what { color: var(--muted); font-size: 13px; }
+  .tagset { display: flex; flex-wrap: wrap; gap: 6px 14px; max-height: 200px; overflow-y: auto; padding: 0 0 4px 26px; }
+  .tagset label { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+  .sum { padding: 8px 12px; border-radius: 8px; background: var(--surface-2); font-size: 13.5px; }
+  .none-yet { color: var(--warn); }
+  .link { font: inherit; font-size: 13px; border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; }
   @media (max-width: 700px) { input[type=email] { min-width: 0; width: 100%; } }
 </style>
 </head>
@@ -73,12 +84,14 @@
       <b>Super admin</b>: everything, including this page. <b>Power user</b>: everything else, including saved passwords and
       keys, destinations and deleting tables. <b>Developer</b>: load data, set keys and schedules, write models and views.
       <b>Read-only</b>: look and query. A super admin belongs to every customer.
+      For developers and read-only users you also choose which data they see, by tag.
       A new user is emailed a temporary password, which they replace with their own the first time they sign in.</p>
     <form class="row" id="add-user">
       <input type="email" id="new-email" placeholder="name@example.com" required aria-label="Email address">
       <select id="new-role" aria-label="Role"><option value="reader">Read-only</option><option value="operator">Developer</option><option value="power">Power user</option><option value="admin">Super admin</option></select>
       <button class="btn primary" type="submit">Add user</button>
     </form>
+    <p class="hint" id="untagged" hidden></p>
     <div class="table-wrap" id="users"></div>
   </section>
 
@@ -92,6 +105,14 @@
     <div class="table-wrap" id="customers"></div>
   </section>
 </main>
+<dialog id="see" aria-labelledby="see-title">
+  <form method="dialog" id="see-form">
+    <h2 id="see-title"></h2>
+    <div class="choices" id="see-choices"></div>
+    <div class="sum" id="see-sum" role="status"></div>
+    <div class="actions"><button class="btn" type="button" id="see-cancel">Cancel</button><button class="btn primary" type="submit" id="see-ok"></button></div>
+  </form>
+</dialog>
 <script>
 (function () {
   'use strict';
@@ -166,8 +187,76 @@
     }));
   }
 
+  // -- what someone sees: everything, everything but some tags, only some tags, or nothing yet ----
+  function seesAll(role) { return role === 'admin' || role === 'power'; }
+  function tables(n) { return n + (n === 1 ? ' table' : ' tables'); }
+  function names(tags) { return tags.map(function (t) { return '#' + t; }).join(', '); }
+
+  // How many loaded tables a choice shows (the server decides the same way: access.py).
+  function countSeen(a) {
+    return data.table_tags.filter(function (tags) {
+      var has = function (list) { return tags.some(function (t) { return list.indexOf(t) >= 0; }); };
+      if (has(a.except)) return false;
+      return a.all ? tags.length > 0 || !a.except.length : has(a.tags);
+    }).length;
+  }
+
+  // Ask what `email` should see; resolves to {all, tags, except}, or null if cancelled.
+  function askAccess(email, role, now, okText) {
+    var box = $('see-choices'), mode = now.all ? (now.except.length ? 'except' : 'all') : now.tags.length ? 'tags' : 'nothing';
+    var picked = { except: now.except.slice(), tags: now.tags.slice() };
+    $('see-title').textContent = 'What should ' + email + ' be able to see?';
+    $('see-ok').textContent = okText;
+    box.textContent = '';
+    var sets = {};
+    function value() {
+      return { all: mode === 'all' || mode === 'except', except: mode === 'except' ? picked.except : [], tags: mode === 'tags' ? picked.tags : [] };
+    }
+    function show() {
+      Object.keys(sets).forEach(function (m) { sets[m].hidden = m !== mode; sets[m].style.display = m === mode ? '' : 'none'; });
+      var v = value(), n = countSeen(v), hidden = data.table_tags.length - n, who = email + ', ' + data.role_names[role].toLowerCase() + ', ';
+      var pick = (mode === 'except' && !picked.except.length) || (mode === 'tags' && !picked.tags.length);
+      $('see-sum').textContent = pick ? 'Pick at least one tag.'
+        : mode === 'nothing' ? who + 'can sign in, but sees no data until you choose some.'
+        : mode === 'all' ? who + 'will see everything: ' + tables(n) + ', and any added later.'
+        : mode === 'except' ? who + 'will see everything except ' + names(v.except) + ': ' + tables(n) + ', ' + hidden + ' hidden. Untagged tables stay hidden until they\u2019re tagged.'
+        : who + 'will see only ' + names(v.tags) + ': ' + tables(n) + ', ' + hidden + ' hidden.';
+      $('see-ok').disabled = pick;
+    }
+    function tagBoxes(kind) {
+      var all = data.tags.concat(picked[kind].filter(function (t) { return data.tags.indexOf(t) < 0; }));
+      return el('div', { class: 'tagset' }, all.length ? all.map(function (t) {
+        var c = el('input', { type: 'checkbox' }), n = data.table_tags.filter(function (tags) { return tags.indexOf(t) >= 0; }).length;
+        c.checked = picked[kind].indexOf(t) >= 0;
+        c.addEventListener('change', function () {
+          picked[kind] = c.checked ? picked[kind].concat([t]) : picked[kind].filter(function (x) { return x !== t; });
+          show();
+        });
+        return el('label', null, [c, '#' + t, el('span', { class: 'muted', text: '(' + n + ')' })]);
+      }) : [el('span', { class: 'muted', text: 'No source has a tag yet. Add tags in Sources first.' })]);
+    }
+    [['all', 'Everything (#all)', 'Every table, and any added later'],
+     ['except', 'Everything except\u2026', '#all, minus the tags you pick'],
+     ['tags', 'Only specific tags', 'Just the tags you pick'],
+     ['nothing', 'Nothing yet', 'Decide later']].forEach(function (c) {
+      var r = el('input', { type: 'radio', name: 'see-mode', value: c[0] });
+      r.checked = mode === c[0];
+      r.addEventListener('change', function () { mode = c[0]; show(); });
+      box.appendChild(el('label', null, [r, el('span', null, [c[1] + ' ', el('span', { class: 'what', text: c[2] })])]));
+      if (c[0] === 'except' || c[0] === 'tags') { sets[c[0]] = tagBoxes(c[0]); box.appendChild(sets[c[0]]); }
+    });
+    show();
+    return new Promise(function (resolve) {
+      var d = $('see'), result = null;
+      $('see-form').onsubmit = function () { result = value(); };
+      $('see-cancel').onclick = function () { d.close(); };
+      d.onclose = function () { resolve(result); };
+      d.showModal();
+    });
+  }
+
   function render() {
-    var head = el('tr', null, ['Email', 'Role', 'Customers', 'Password', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
+    var head = el('tr', null, ['Email', 'Role', 'Sees', 'Customers', 'Password', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
     var rows = data.users.map(function (u) {
       var role = el('select', { 'aria-label': 'Role of ' + u.email }, data.roles.map(function (r) {
         return el('option', { value: r, text: data.role_names[r] || r, title: data.role_what[r] || '' });
@@ -188,11 +277,25 @@
       drawCustomers();
       role.addEventListener('change', function () { save.disabled = false; drawCustomers(); });
       save.addEventListener('click', function () {
-        save.disabled = true;
-        api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'PUT', headers: JSON_HEADERS,
-          body: JSON.stringify({ role: role.value, customers: role.value === 'admin' ? [] : picked }) })
-          .then(function () { say('ok', 'Saved ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); save.disabled = false; });
+        var body = { role: role.value, customers: role.value === 'admin' ? [] : picked };
+        // someone who saw everything because of their role: what do they see now?
+        var ask = seesAll(u.role) && !seesAll(role.value) ? askAccess(u.email, role.value, u.access, 'Save') : Promise.resolve(undefined);
+        ask.then(function (a) { if (a !== null) { if (a) body.access = a; saveUser(body); } });
       });
+      function saveUser(body) {
+        save.disabled = true;
+        api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(body) })
+          .then(function () { say('ok', 'Saved ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); save.disabled = false; });
+      }
+      var seesCell = el('td', null, [el('span', { class: u.sees_nothing ? 'none-yet' : '', text: u.sees.charAt(0).toUpperCase() + u.sees.slice(1) })]);
+      if (!seesAll(u.role)) {
+        var change = el('button', { class: 'link', type: 'button', text: u.sees_nothing ? 'Choose' : 'Change', 'aria-label': 'Change what ' + u.email + ' sees' });
+        change.addEventListener('click', function () {
+          askAccess(u.email, u.role, u.access, 'Save').then(function (a) { if (a) saveUser({ role: u.role, customers: u.customers, access: a }); });
+        });
+        seesCell.appendChild(document.createTextNode(' '));
+        seesCell.appendChild(change);
+      }
       // one click to disable for now (role and customers kept), one to enable again
       var toggle = el('button', { class: 'btn', type: 'button', text: u.disabled ? 'Enable' : 'Disable',
         title: u.disabled ? 'Let ' + u.email + ' sign in again' : 'Stop ' + u.email + ' signing in for now (their role and customers are kept)' });
@@ -227,12 +330,14 @@
       var emailCell = el('td', null, [el('span', { class: 'mono', text: u.email })]);
       if (u.disabled) emailCell.appendChild(el('span', { class: 'off-tag', text: 'Disabled' }));
       return el('tr', { class: u.disabled ? 'off' : '' }, [
-        emailCell, el('td', null, [role]), custCell,
+        emailCell, el('td', null, [role]), seesCell, custCell,
         el('td', { class: 'pw' + (u.password === 'none' ? ' muted' : ''), text: pw[0], title: pw[1] }),
         el('td', { text: when(u.last_sign_in_at) + (u.last_provider ? ' (' + u.last_provider + ')' : '') }),
         el('td', null, [el('div', { class: 'actions' }, [save, reset, toggle, remove])])
       ]);
     });
+    $('untagged').hidden = !data.untagged.length;
+    $('untagged').textContent = 'Not tagged, so hidden from anyone who doesn\u2019t see everything: ' + data.untagged.join(', ') + '.';
     var u = $('users');
     u.textContent = '';
     u.appendChild(rows.length ? el('table', null, [el('thead', null, [head]), el('tbody', null, rows)])
@@ -264,17 +369,22 @@
 
   $('add-user').addEventListener('submit', function (e) {
     e.preventDefault();
-    var email = $('new-email').value.trim().toLowerCase();
+    var email = $('new-email').value.trim().toLowerCase(), role = $('new-role').value;
+    if (data.users.some(function (u) { return u.email === email; })) { say('err', email + ' is already a user; change them below.'); return; }
+    var ask = seesAll(role) ? Promise.resolve(undefined) : askAccess(email, role, { all: false, tags: [], except: [] }, 'Add user');
+    ask.then(function (a) { if (a !== null) addUser(email, role, a); });
+  });
+  function addUser(email, role, access) {
     api('/api/admin/users/' + encodeURIComponent(email), { method: 'PUT', headers: JSON_HEADERS,
-      body: JSON.stringify({ role: $('new-role').value, customers: [], page_url: PAGE_URL }) })
+      body: JSON.stringify({ role: role, customers: [], page_url: PAGE_URL, access: access }) })
       .then(function (u) {
         $('new-email').value = '';
-        var lead = 'Added ' + email + '. Tick their customers below, then Save.';
+        var lead = 'Added ' + email + ', who sees ' + u.sees + '. Tick their customers below, then Save.';
         if (u.invitation) sayTemporary(lead, email, u.invitation); else say('ok', lead);
         return load();
       },
             function (err) { say('err', err.message); });
-  });
+  }
   $('add-customer').addEventListener('submit', function (e) {
     e.preventDefault();
     var name = $('new-customer').value.trim();

@@ -8,6 +8,9 @@ Creates eyetable's roles and database in a local Postgres, using .env:
                                   the data schema (EYETABLE_DATA_SCHEMA, default
                                   eyetable_raw), including tables created later, and
                                   every session it opens is read-only.
+  * EYETABLE_LIMITED_DATABASE_URL optional; the role that queries for people who may see
+                                  only some tables. It starts with no rights: eyetable
+                                  gives it just what each person may see, as they query.
   * EYETABLE_AUTHOR_DATABASE_URL  optional; the role that saves views and procedures from
                                   the query window. It owns its own schema
                                   (EYETABLE_VIEWS_SCHEMA, default eyetable_views), may
@@ -51,6 +54,8 @@ $readerUrl = Get-EnvValue "EYETABLE_QUERY_DATABASE_URL" -Optional
 $reader = if ($readerUrl) { Split-Url "EYETABLE_QUERY_DATABASE_URL" $readerUrl } else { $null }
 $authorUrl = Get-EnvValue "EYETABLE_AUTHOR_DATABASE_URL" -Optional
 $author = if ($authorUrl) { Split-Url "EYETABLE_AUTHOR_DATABASE_URL" $authorUrl } else { $null }
+$limitedUrl = Get-EnvValue "EYETABLE_LIMITED_DATABASE_URL" -Optional
+$limited = if ($limitedUrl) { Split-Url "EYETABLE_LIMITED_DATABASE_URL" $limitedUrl } else { $null }
 $viewsSchema = Get-EnvValue "EYETABLE_VIEWS_SCHEMA" -Optional
 if (-not $viewsSchema) { $viewsSchema = "eyetable_views" }
 if ($viewsSchema -notmatch '^[a-z_][a-z0-9_]*$') { throw "EYETABLE_VIEWS_SCHEMA must be lowercase letters, digits and _" }
@@ -102,6 +107,21 @@ try {
             "ALTER ROLE $r SET statement_timeout = '60s'"
         )) { Invoke-Sql $main.Db $sql | Out-Null }
         Write-Host "role $r may only read $schema (now and for tables created later); its sessions are read-only"
+    }
+
+    if ($limited) {
+        if ($limited.User -eq $main.User -or ($reader -and $limited.User -eq $reader.User) -or ($author -and $limited.User -eq $author.User)) {
+            throw "EYETABLE_LIMITED_DATABASE_URL must use a role of its own"
+        }
+        Set-Role $limited
+        $l = $limited.User
+        foreach ($sql in @(
+            "GRANT CONNECT ON DATABASE $($main.Db) TO $l",
+            "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+            "ALTER ROLE $l SET default_transaction_read_only = on",
+            "ALTER ROLE $l SET statement_timeout = '60s'"
+        )) { Invoke-Sql $main.Db $sql | Out-Null }
+        Write-Host "role $l has no rights of its own; eyetable gives it what each person may see"
     }
 
     if ($author) {

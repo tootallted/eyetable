@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from eyetable import access as access_mod
 from eyetable.store import CoreStore
 
 ROLES = ("admin", "power", "operator", "reader")
@@ -117,6 +118,15 @@ class Directory:
     def role_of(self, email: str) -> str | None:
         return self.store.get_user_role(email.strip().lower())
 
+    def access_of(self, email: str, role: str | None) -> access_mod.Access:
+        """Which data they see. Power users and super admins see everything."""
+        if role in access_mod.SEES_ALL_ROLES:
+            return access_mod.EVERYTHING
+        email = email.strip().lower()
+        if self.store.get_user_role(email) is None:  # on the older EYETABLE_ALLOWED_USERS list, not in the table
+            return access_mod.EVERYTHING
+        return access_mod.load(self.store.get_user_access(email))
+
     def any_users(self) -> bool:
         return self.store.count_users() > 0
 
@@ -134,7 +144,9 @@ class Directory:
             from eyetable.passwords import describe
 
             public = {k: v for k, v in u.items() if k not in ("password_hash", "must_change_password")}  # never the hash
-            out.append({**public, "password": describe(u), "disabled": bool(u.get("disabled")), "all_customers": all_,
+            public["access"] = access_mod.load(u["access"]).as_dict()
+            sees = access_mod.EVERYTHING if u["role"] in access_mod.SEES_ALL_ROLES else access_mod.load(u["access"])
+            out.append({**public, "sees": sees.describe(), "sees_nothing": sees.nothing, "password": describe(u), "disabled": bool(u.get("disabled")), "all_customers": all_,
                         "customers": [c["id"] for c in everyone] if all_ else listed})
         return out
 
@@ -144,7 +156,9 @@ class Directory:
 
     # -- changing ------------------------------------------------------------------
 
-    def save_user(self, email: str, role: str, customer_ids: list[int] | None = None, name: str | None = None) -> dict:
+    def save_user(self, email: str, role: str, customer_ids: list[int] | None = None, name: str | None = None,
+                  access: dict[str, Any] | None = None) -> dict:
+        """`access` is {"all", "tags", "except"} (access.py); None leaves it as it was, nothing for a new user."""
         email = clean_email(email)
         role = parse_role(role)
         if role != "admin" and self.role_of(email) == "admin" and self._admins() == [email]:
@@ -154,7 +168,15 @@ class Directory:
         unknown = [i for i in ids if i not in known]
         if unknown:
             raise UsersError(f"no customer with id {', '.join(map(str, unknown))}", 404)
-        self.store.save_user(email, role, None if role == "admin" else ids, name)
+        if access is not None:
+            # a tag they already have stays, even if no source has it now
+            before = access_mod.load(self.store.get_user_access(email))
+            tags = {t for t, _ in self.store.all_tags()} | before.tags | before.minus
+            try:
+                access = access_mod.clean(access, tags).as_dict()
+            except access_mod.AccessError as exc:
+                raise UsersError(str(exc)) from None
+        self.store.save_user(email, role, None if role == "admin" else ids, name, access)
         return self.user(email)
 
     def set_disabled(self, email: str, disabled: bool, by: str | None = None) -> dict:

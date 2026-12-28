@@ -45,6 +45,7 @@ from eyetable import notify
 from eyetable.groups import KEEP, GroupRunner
 from eyetable import msfiles
 from eyetable.signin import SignIn, SignInError
+from eyetable import access as access_mod
 from eyetable import users as users_mod
 from eyetable import passwords
 from eyetable.ratelimit import SlidingWindow, client_ip
@@ -52,7 +53,7 @@ from eyetable.schedule import ScheduleError, describe, next_runs, normalize
 from eyetable.statements import count as statement_count
 from eyetable.credentials import ENC_PREFIX, decrypt_secrets, encrypt_secret, env_refs
 from eyetable.tls import client_cert, describe as describe_certificate
-from eyetable.store import GroupNotFound
+from eyetable.store import TAG_RUN_GROUP, GroupNotFound
 from eyetable.store import SourceNotFound
 
 DEFAULT_CORS_ORIGINS = ["https://tootallted.github.io"]
@@ -290,11 +291,20 @@ class DestinationIn(BaseModel):
     schema_: str | None = Field(default=None, max_length=63, alias="schema")
 
 
+class AccessIn(BaseModel):
+    model_config = {"populate_by_name": True}
+    all: bool = False
+    tags: list[str] = Field(default_factory=list, max_length=500)
+    except_: list[str] = Field(default_factory=list, alias="except", max_length=500)
+
+
 class UserIn(BaseModel):
     role: str = Field(max_length=16)
     customers: list[int] = Field(default_factory=list, max_length=500)
     name: str | None = Field(default=None, max_length=200)
     page_url: str | None = Field(default=None, max_length=500)  # the sign-in page, for a new user's email
+    # which data they see (access.py): {"all", "tags", "except"}; left out: as it was (a new user: nothing yet)
+    access: AccessIn | None = None
 
 
 class DisableIn(BaseModel):
@@ -489,6 +499,7 @@ def create_app(
         if given and secrets.compare_digest(given.encode(), token.encode()):
             request.state.user = None  # the API token: no one in particular, with an admin's rights
             request.state.role = "admin"
+            request.state.scope = None
             return
         person = signin.check_session(given) if given else None
         if person is None:
@@ -500,6 +511,78 @@ def create_app(
         refused = users_mod.allowed_for(request.state.role, request.method, request.url.path)
         if refused:
             raise HTTPException(403, refused)
+        access = directory.access_of(person.email, request.state.role)
+        request.state.scope = access_mod.Scope(store, access) if access.limited else None
+        if access.limited:
+            limit(request)
+
+    def scope_of(request: Request) -> access_mod.Scope | None:
+        """What the person sees, if that isn't everything (None: everything)."""
+        return getattr(request.state, "scope", None)
+
+    def limit(request: Request) -> None:
+        """Refuse someone limited what they don't see: as if it weren't there."""
+        path = getattr(request.scope.get("route"), "path", "")
+        about = access_mod.LIMITED_ROUTES.get((request.method, path))
+        if about == "open":
+            return
+        if about is None:
+            raise HTTPException(403, "that isn't available to someone who sees only some of the data; ask a power user or an admin")
+        value = str(next(iter(request.path_params.values()), ""))
+        if not in_scope(request, about, value):
+            if path.endswith("/uploads"):  # it may be a new source, which would have no tag to be seen by
+                raise HTTPException(403, "you can load files into the sources you see; ask a power user to add another")
+            raise HTTPException(404, f"there's no {about.replace('-', ' ')} {value!r}")
+
+    def in_scope(request: Request, about: str, value: str) -> bool:
+        scope = scope_of(request)
+        if about == "source":
+            return scope.source(value)
+        if about == "table":
+            return scope.table(value)
+        if about == "tag":
+            tagged = store.sources_with_tag(value.strip().lstrip("#").lower())
+            return bool(tagged) and all(map(scope.source, tagged))
+        if about == "group":
+            try:
+                return sees_members(scope, store.get_group(int(value)).members)
+            except (GroupNotFound, ValueError):
+                return False
+        if about == "group-run":
+            try:
+                run = store.get_group_run(int(value))
+            except (LookupError, ValueError):
+                return False
+            started = in_scope(request, "group", str(run.group_id)) if run.group_id != TAG_RUN_GROUP \
+                else any(r.id == run.id and in_scope(request, "tag", t) for t, r in store.last_tag_runs().items())
+            return started and bool(runs_seen([run], scope))
+        if about == "job":
+            with jobs_lock:
+                return (jobs.get(value) or {}).get("by") == user_of(request)
+        if about == "queue":
+            return any(i["id"] == value and scope.source(i["source"]) for i in load_queue.list())
+        if about == "model":
+            row = store.get_model(value.strip().lower())
+            return row is not None and sees_model(scope, row.sql, row.destination)
+        if about == "object":
+            return f"{queries.views_schema}.{value}" in queries.readable(scope.tables())
+        return False
+
+    def sees_members(scope: access_mod.Scope, members: list[str]) -> bool:
+        """Whether every source a group loads is seen (one that loads nothing now isn't)."""
+        sources, empty = groups.resolve(members)
+        return bool(sources) and not empty and all(map(scope.source, sources))
+
+    def sees_model(scope: access_mod.Scope, sql: str, destination: str) -> bool:
+        """Whether every table a model names, anywhere in its SQL, is seen."""
+        dialect, real, _ = model_db(destination)
+        try:
+            refs = [real(r) for r in modeling.table_refs(sql, dialect)]
+        except modeling.ModelError:
+            return False
+        if destination != "eyetable":
+            return bool(refs) and all(scope.table(r, destination) for r in refs)
+        return bool(refs) and set(refs) <= queries.readable(scope.tables())
 
     def power_only(request: Request, what: str) -> None:
         """Refuse a developer, for what depends on more than the address (users.POWER_ONLY has the rest)."""
@@ -603,6 +686,9 @@ def create_app(
         return {"email": person.email if person else None, "provider": person.provider if person else "token",
                 "name": person.name if person else None, "role": request.state.role,
                 "role_name": users_mod.ROLE_NAMES.get(request.state.role),
+                "limited": scope_of(request) is not None,
+                "sees": scope_of(request).access.describe() if scope_of(request) else "everything",
+                "sees_nothing": bool(scope_of(request) and scope_of(request).access.nothing),
                 "customers": [c for c in directory.customers() if me is None or c["id"] in me["customers"]]
                 if (me or not person) else []}
 
@@ -619,7 +705,11 @@ def create_app(
     @app.get("/api/admin/users", dependencies=auth)
     def admin_users() -> dict[str, Any]:
         """Every user (role, customers, last sign-in) and every customer (with its members)."""
+        loaded = access_mod.table_tags(store).values()
         return users_call(lambda: {"users": directory.users(), "customers": directory.customers(),
+                                   # each loaded table's tags, so the page can say how many tables a choice shows
+                                   "table_tags": [sorted(t) for t in loaded], "tags": [t for t, _ in store.all_tags()],
+                                   "untagged": sorted(s.name for s in store.list_sources() if s.name not in store.tags_by_source()),
                                    "roles": list(users_mod.ROLES),
                                    "role_names": users_mod.ROLE_NAMES, "role_what": users_mod.ROLE_WHAT})
 
@@ -628,7 +718,8 @@ def create_app(
         """Add a user, or change one's role and customers (an admin belongs to every customer). A new
         user is emailed a temporary password (they can also sign in with Google or Microsoft)."""
         new = directory.user(email) is None
-        user = users_call(lambda: directory.save_user(email, body.role, body.customers, body.name))
+        user = users_call(lambda: directory.save_user(
+            email, body.role, body.customers, body.name, body.access.model_dump(by_alias=True) if body.access else None))
         if new:
             invitation = give_temporary_password(user["email"], request, body.page_url, reset=False)
             user = {**users_call(lambda: directory.user(user["email"])), "invitation": invitation}
@@ -775,9 +866,9 @@ def create_app(
         return {"ok": True, "version": __version__}
 
     @app.get("/api/sources", dependencies=auth)
-    def list_sources() -> list[dict[str, Any]]:
-        tags = store.tags_by_source()
-        return jsonable_encoder([source_summary(s, tags) for s in store.list_sources()])
+    def list_sources(request: Request) -> list[dict[str, Any]]:
+        tags, scope = store.tags_by_source(), scope_of(request)
+        return jsonable_encoder([source_summary(s, tags) for s in store.list_sources() if scope is None or scope.source(s.name)])
 
     @app.put("/api/sources/{name}/tags", dependencies=auth)
     def set_tags(name: str, body: TagsIn) -> dict[str, Any]:
@@ -785,23 +876,33 @@ def create_app(
         get_source(name)
         try:
             tags = [normalize_tag(t) for t in body.tags]
+            if access_mod.ALL in tags:
+                raise ValueError("#all means every tag, when choosing what someone sees; pick another name")
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         store.set_source_tags(name, tags)
         return jsonable_encoder(source_summary(store.get_source(name)))
 
     @app.get("/api/tags", dependencies=auth)
-    def list_tags() -> list[dict[str, Any]]:
+    def list_tags(request: Request) -> list[dict[str, Any]]:
         """Every tag in use, with its sources."""
+        scope = scope_of(request)
         by_tag: dict[str, list[str]] = {}
         for source, tags in store.tags_by_source().items():
             for tag in tags:
                 by_tag.setdefault(tag, []).append(source)
         last_runs = store.last_tag_runs()
-        return jsonable_encoder([
-            {"tag": t, "sources": sorted(by_tag.get(t, [])), "running": groups.is_running(f"#{t}"), "last_run": last_runs.get(t)}
-            for t, _ in store.all_tags()
-        ])
+        out = []
+        for t, _ in store.all_tags():
+            sources, last = sorted(by_tag.get(t, [])), last_runs.get(t)
+            if scope is not None:
+                sources = [s for s in sources if scope.source(s)]
+                if last and not all(scope.source(str(r.get("source"))) for r in last.results):
+                    last = None
+                if not sources:
+                    continue
+            out.append({"tag": t, "sources": sources, "running": groups.is_running(f"#{t}"), "last_run": last})
+        return jsonable_encoder(out)
 
     @app.post("/api/tags/{tag}/run", dependencies=auth, status_code=202)
     def run_tag(tag: str, body: ReloadIn | None = None) -> dict[str, Any]:
@@ -1018,14 +1119,20 @@ def create_app(
             "rows": [[_json_safe(r[c]) for c in columns] for r in rows],
         })
 
-    def file_aliases() -> dict[str, str]:
-        return {s.name: main_table(s) for s in store.list_sources() if s.type in SINGLE_TABLE_TYPES}
+    def file_aliases(scope: access_mod.Scope | None = None) -> dict[str, str]:
+        return {s.name: main_table(s) for s in store.list_sources()
+                if s.type in SINGLE_TABLE_TYPES and (scope is None or scope.source(s.name))}
+
+    OTHER_DATABASE = "queries on another destination's database aren't available to someone who sees only some of the data"
 
     @app.get("/api/schema", dependencies=auth)
-    def schema(destination: str | None = None) -> dict[str, Any]:
+    def schema(request: Request, destination: str | None = None) -> dict[str, Any]:
         """What the query window can query: each source by name, and every table (of eyetable's own
         database, or of another destination)."""
+        scope = scope_of(request)
         if destination and destination != "eyetable":
+            if scope is not None:
+                raise HTTPException(403, OTHER_DATABASE)
             from eyetable import destquery
 
             try:
@@ -1034,6 +1141,8 @@ def create_app(
                 raise HTTPException(400, str(exc)) from None
         sources = []
         for src in store.list_sources():
+            if scope is not None and not scope.source(src.name):
+                continue
             entry: dict[str, Any] = {"name": src.name, "type": src.type}
             if src.type in SINGLE_TABLE_TYPES:
                 entry["table"] = main_table(src)
@@ -1041,6 +1150,9 @@ def create_app(
                 entry["tables"] = targets.tables(src)
             sources.append(entry)
         tables = queries.tables()
+        if scope is not None:
+            readable = queries.readable(scope.tables())
+            tables = [t for t in tables if t["table"] in readable]
         from eyetable import functions
 
         try:  # the functions too (as_of and the like); a problem reading them never hides the tables
@@ -1052,15 +1164,18 @@ def create_app(
                 "functions": jsonable_encoder(funcs)}
 
     @app.post("/api/query", dependencies=auth)
-    def query(body: QueryIn) -> dict[str, Any]:
+    def query(body: QueryIn, request: Request) -> dict[str, Any]:
         """Run one read-only query; file sources are queryable by their own names."""
+        scope = scope_of(request)
         try:
             if body.destination and body.destination != "eyetable":  # another destination's database
+                if scope is not None:  # it's read with the rights eyetable loads with, which see everything there
+                    raise HTTPException(403, OTHER_DATABASE)
                 from eyetable import destquery
 
                 result = destquery.run(store, body.destination, body.sql, body.limit, queries.timeout_ms / 1000)
             else:
-                result = queries.run(body.sql, body.limit, file_aliases())
+                result = queries.run(body.sql, body.limit, file_aliases(scope), scope.tables() if scope else None)
         except QueryError as exc:
             raise HTTPException(400, str(exc)) from None
         return jsonable_encoder({
@@ -1087,9 +1202,16 @@ def create_app(
             raise HTTPException(exc.status, str(exc)) from None
 
     @app.get("/api/destinations", dependencies=auth)
-    def list_destinations() -> list[dict[str, Any]]:
+    def list_destinations(request: Request) -> list[dict[str, Any]]:
         """Every destination (eyetable's own first), with the sources routed to each."""
-        return dest_call(dests.list)
+        found, scope = dest_call(dests.list), scope_of(request)
+        if scope is not None:  # just where the sources they see go
+            used = {(s.config or {}).get("destination") or "eyetable": True for s in store.list_sources() if scope.source(s.name)}
+            keep = ("id", "name", "kind", "builtin", "sources")
+            found = [{k: v for k, v in d.items() if k in keep} for d in found if d["id"] == "eyetable" or d["id"] in used]
+            for d in found:
+                d["sources"] = [s for s in d.get("sources") or [] if scope.source(s)]
+        return found
 
     @app.post("/api/destinations/test", dependencies=auth)
     def test_destination(body: DestinationTestIn) -> dict[str, Any]:
@@ -1148,11 +1270,11 @@ def create_app(
 
         return {**modeling.compile_model(row_or_sql, dialect, columns_of, key_of), "dialect": dialect}
 
-    def run_model_sql(sql: str, destination: str, limit: int):
+    def run_model_sql(sql: str, destination: str, limit: int, scope: access_mod.Scope | None = None):
         from eyetable import destquery
 
         if destination == "eyetable":
-            return queries.run(sql, limit, file_aliases())
+            return queries.run(sql, limit, file_aliases(scope), scope.tables() if scope else None)
         return destquery.run(store, destination, sql, limit, queries.timeout_ms / 1000)
 
     def model_call(fn: Callable[[], Any]) -> Any:
@@ -1187,10 +1309,11 @@ def create_app(
         return row
 
     @app.get("/api/models", dependencies=auth)
-    def list_models() -> list[dict[str, Any]]:
+    def list_models(request: Request) -> list[dict[str, Any]]:
         """Every model: its name, the database it's on, and its SQL."""
         return jsonable_encoder([{"name": r.name, "destination": r.destination, "sql": r.sql, "created_by": r.created_by,
-                                  "updated_at": r.updated_at} for r in store.list_models()])
+                                  "updated_at": r.updated_at} for r in store.list_models()
+                                 if scope_of(request) is None or sees_model(scope_of(request), r.sql, r.destination)])
 
     @app.get("/api/models/{name}", dependencies=auth)
     def get_model(name: str, request: Request) -> dict[str, Any]:
@@ -1246,7 +1369,7 @@ def create_app(
         def go() -> dict[str, Any]:
             model = compile_model(row.sql, row.destination)
             sql = modeling.query_page_sql(model, model["dialect"], query["dimensions"], query["measures"], page)
-            result = run_model_sql(sql, row.destination, modeling.PAGE_SIZE)
+            result = run_model_sql(sql, row.destination, modeling.PAGE_SIZE, scope_of(request))
             rows = [dict(zip(result.columns, [_json_safe(v) for v in r])) for r in result.rows[:modeling.PAGE_SIZE]]
             first = (page - 1) * modeling.PAGE_SIZE
             more = result.truncated or len(result.rows) > modeling.PAGE_SIZE
@@ -1270,10 +1393,18 @@ def create_app(
         if existing and not body.replace:
             raise HTTPException(409, f"there's already a model named {name}; save again to replace it")
         destination = (body.destination or "eyetable").strip() or "eyetable"
+        scope = scope_of(request)
+        if scope is not None:
+            if destination != "eyetable":
+                raise HTTPException(403, OTHER_DATABASE)
+            if existing and not sees_model(scope, existing.sql, existing.destination):
+                raise HTTPException(409, f"the name {name} is taken; pick another")
+            if not sees_model(scope, body.sql, destination):
+                raise HTTPException(404, "the model names a table that isn't there, or that you don't see")
 
         def go() -> dict[str, Any]:
             model = compile_model(body.sql, destination)
-            run_model_sql(modeling.rows_sql(model, model["dialect"]), destination, 1)
+            run_model_sql(modeling.rows_sql(model, model["dialect"]), destination, 1, scope)
             store.save_model(name, destination, body.sql.strip().rstrip(";").strip(), user_of(request))
             return model_view(store.get_model(name))
         return model_call(go)
@@ -1285,7 +1416,7 @@ def create_app(
         return {"removed": row.name}
 
     @app.post("/api/models/{name}/query", dependencies=auth)
-    def query_model(name: str, body: ModelQueryIn) -> dict[str, Any]:
+    def query_model(name: str, body: ModelQueryIn, request: Request) -> dict[str, Any]:
         """A few of the model's columns: grouped by `dimensions`, with `measures` ({field, agg}) that count
         each table's row once however many rows it was joined to. What a visualization asks for."""
         row = get_model_row(name)
@@ -1295,7 +1426,7 @@ def create_app(
             sql = modeling.query_sql(model, model["dialect"], body.dimensions,
                                      [{"field": m.field, "agg": m.agg, "as": m.as_} for m in body.measures],
                                      [f.model_dump() for f in body.filters], [o.model_dump() for o in body.order])
-            result = run_model_sql(sql, row.destination, body.limit)
+            result = run_model_sql(sql, row.destination, body.limit, scope_of(request))
             return {"columns": result.columns, "rows": [[_json_safe(v) for v in r] for r in result.rows],
                     "row_count": len(result.rows), "truncated": result.truncated, "limit": body.limit,
                     "elapsed_ms": result.elapsed_ms, "sql": sql}
@@ -1317,8 +1448,10 @@ def create_app(
         return jumps.describe(store.get_jump_host(name), jumps_used(name))
 
     @app.get("/api/jumps", dependencies=auth)
-    def list_jumps() -> list[dict[str, Any]]:
+    def list_jumps(request: Request) -> list[dict[str, Any]]:
         """The jump boxes, each with its public key (for authorized_keys) and what goes through it."""
+        if scope_of(request) is not None:
+            return []
         return jump_call(lambda: [jumps.describe(r, jumps_used(r.name)) for r in store.list_jump_hosts()])
 
     @app.post("/api/jumps", dependencies=auth)
@@ -1410,11 +1543,16 @@ def create_app(
             raise HTTPException(exc.status, str(exc)) from None
 
     @app.get("/api/objects", dependencies=auth)
-    def list_objects() -> dict[str, Any]:
+    def list_objects(request: Request) -> dict[str, Any]:
         """The saved views and procedures, or why saving isn't available."""
         if author is None or author.problem:
             return {"ready": False, "schema": author.schema if author else None, "objects": [],
                     "problem": author.problem if author else "saving views and procedures isn't set up (see the README)"}
+        scope = scope_of(request)
+        if scope is not None:  # to look at, not to save: a procedure runs with rights that see everything
+            readable = queries.readable(scope.tables())
+            return authored(lambda: {"ready": False, "schema": author.schema, "problem": "ask a power user to save a view",
+                                     "objects": [o.as_dict() for o in author.objects() if o.kind == "view" and o.ref in readable]})
         return authored(lambda: {"ready": True, "schema": author.schema, "problem": None,
                                  "objects": [o.as_dict() for o in author.objects()]})
 
@@ -1502,11 +1640,28 @@ def create_app(
             raise HTTPException(404, f"no group {group_id}") from None
 
     @app.get("/api/groups", dependencies=auth)
-    def list_groups() -> list[dict[str, Any]]:
-        return jsonable_encoder([groups.summary(g) for g in store.list_groups()])
+    def list_groups(request: Request) -> list[dict[str, Any]]:
+        scope = scope_of(request)
+        return jsonable_encoder([group_view(g, scope) for g in store.list_groups()
+                                 if scope is None or sees_members(scope, g.members)])
+
+    def group_view(group, scope: access_mod.Scope | None) -> dict[str, Any]:
+        out = groups.summary(group)
+        if scope is not None and out["last_run"] and not runs_seen([out["last_run"]], scope):
+            out["last_run"] = None  # it loaded something they don't see
+        return out
+
+    def runs_seen(runs: list, scope: access_mod.Scope | None) -> list:
+        return [r for r in runs if scope is None or all(scope.source(str(x.get("source"))) for x in r.results)]
+
+    def members_allowed(request: Request, members: list[str]) -> None:
+        scope = scope_of(request)
+        if scope is not None and not sees_members(scope, [m.strip() for m in members if m.strip()]):
+            raise HTTPException(403, "pick only sources and tags whose data you see")
 
     @app.post("/api/groups", dependencies=auth)
-    def create_group(body: GroupIn) -> dict[str, Any]:
+    def create_group(body: GroupIn, request: Request) -> dict[str, Any]:
+        members_allowed(request, body.members)
         try:
             group = groups.create(body.name, body.members, body.schedule, body.enabled, body.notify)
         except ValueError as exc:  # includes ScheduleError
@@ -1514,8 +1669,9 @@ def create_app(
         return jsonable_encoder(groups.summary(group))
 
     @app.put("/api/groups/{group_id}", dependencies=auth)
-    def update_group(group_id: int, body: GroupIn) -> dict[str, Any]:
+    def update_group(group_id: int, body: GroupIn, request: Request) -> dict[str, Any]:
         get_group(group_id)
+        members_allowed(request, body.members)
         try:
             group = groups.update(group_id, body.name, body.members, body.schedule, body.enabled,
                                   body.notify if "notify" in body.model_fields_set else KEEP)
@@ -1568,22 +1724,22 @@ def create_app(
             raise HTTPException(404, f"no group run {run_id}") from None
 
     @app.get("/api/groups/{group_id}/runs", dependencies=auth)
-    def group_runs(group_id: int, limit: int = 10) -> list[dict[str, Any]]:
+    def group_runs(group_id: int, request: Request, limit: int = 10) -> list[dict[str, Any]]:
         get_group(group_id)
-        return jsonable_encoder(store.list_group_runs(group_id, max(1, min(limit, 100))))
+        return jsonable_encoder(runs_seen(store.list_group_runs(group_id, max(1, min(limit, 100))), scope_of(request)))
 
     # -- background jobs (loads that can outlast a web request) ------------------
     jobs: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
     job_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="eyetable-job")
 
-    def start_job(kind: str, work: Callable[[], Any]) -> str:
+    def start_job(kind: str, work: Callable[[], Any], by: str | None = None) -> str:
         job_id = secrets.token_hex(8)
         with jobs_lock:
             for old in [k for k, j in jobs.items() if j["status"] != "running"][:-50]:  # keep the latest 50
                 del jobs[old]
             jobs[job_id] = {"id": job_id, "kind": kind, "status": "running", "started_at": dt.datetime.now(dt.timezone.utc),
-                            "finished_at": None, "result": None, "error": None}
+                            "finished_at": None, "result": None, "error": None, "by": by}
 
         def run() -> None:
             try:
@@ -1608,6 +1764,8 @@ def create_app(
     @app.post("/api/queue", dependencies=auth, status_code=202)
     def queue_load(body: QueueIn, request: Request) -> dict[str, Any]:
         """Queue a full or incremental reload of a source, or of one of its tables."""
+        if scope_of(request) is not None and not scope_of(request).source(body.source):
+            raise HTTPException(404, f"no source named {body.source!r}")
         get_source(body.source)
         try:
             item, added = load_queue.add(body.source, body.table, body.incremental, sign_ins(body),
@@ -1617,18 +1775,20 @@ def create_app(
         return jsonable_encoder({"item": item, "added": added})
 
     @app.get("/api/queue", dependencies=auth)
-    def list_queue() -> dict[str, Any]:
-        return jsonable_encoder({"items": load_queue.list()})
+    def list_queue(request: Request) -> dict[str, Any]:
+        scope = scope_of(request)
+        return jsonable_encoder({"items": [i for i in load_queue.list() if scope is None or scope.source(i["source"])]})
 
     @app.get("/api/runs", dependencies=auth)
-    def search_runs(source: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
+    def search_runs(request: Request, source: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
                     status: str | None = None, limit: int = 200) -> dict[str, Any]:
         """Past loads (every load is recorded, whatever started it), newest first: filtered by a
         source or table name (part of it), when they started (since/until, ISO times), and status."""
         if status and status not in ("succeeded", "failed", "running"):
             raise HTTPException(400, "status is succeeded, failed or running")
         limit = max(1, min(limit, 1000))
-        runs = store.search_runs(source, since, until, status, limit + 1)
+        scope = scope_of(request)
+        runs = store.search_runs(source, since, until, status, limit + 1, scope.sources if scope else None)
         return jsonable_encoder({"runs": runs[:limit], "more": len(runs) > limit})
 
     def hook_caller_allowed(request: Request) -> None:
@@ -1706,8 +1866,14 @@ def create_app(
         return {"ok": True}
 
     @app.delete("/api/queue", dependencies=auth)
-    def clear_queue() -> dict[str, Any]:
+    def clear_queue(request: Request) -> dict[str, Any]:
         """Take every finished load off the list."""
+        scope = scope_of(request)
+        if scope is not None:
+            done = [i["id"] for i in load_queue.list() if scope.source(i["source"]) and i["status"] not in ("queued", "running")]
+            for item_id in done:
+                load_queue.dismiss(item_id)
+            return {"cleared": len(done)}
         return {"cleared": load_queue.clear_finished()}
 
     # -- key candidates and natural keys (keys.py) ------------------------------
@@ -1724,10 +1890,11 @@ def create_app(
         return jsonable_encoder(keys.key_info(store, loaded_table(table)))
 
     @app.post("/api/tables/{table}/keys/scan", dependencies=auth, status_code=202)
-    def scan_table_keys(table: str) -> dict[str, Any]:
+    def scan_table_keys(table: str, request: Request) -> dict[str, Any]:
         """Scan a table again, in the background (a big table can take a while)."""
         loaded_table(table)
-        return {"job_id": start_job("key-scan", lambda: jsonable_encoder(keys.scan_and_save(store, table)))}
+        return {"job_id": start_job("key-scan", lambda: jsonable_encoder(keys.scan_and_save(store, table)),
+                                    by=user_of(request))}
 
     @app.put("/api/tables/{table}/key", dependencies=auth)
     def set_table_key(table: str, body: KeyIn) -> dict[str, Any]:
@@ -2032,7 +2199,7 @@ def create_app(
         return jsonable_encoder({"source": source_summary(store.get_source(name)), "result": result.__dict__})
 
     @app.post("/api/sources/{name}/run", dependencies=auth, status_code=202)
-    def run_source(name: str, body: ReloadIn | None = None) -> dict[str, Any]:
+    def run_source(name: str, request: Request, body: ReloadIn | None = None) -> dict[str, Any]:
         """Reload a source in the background, for a set that can outlast a web request."""
         curl_source(name)
         incremental_ = bool(body and body.incremental)
@@ -2045,7 +2212,7 @@ def create_app(
             return jsonable_encoder({"source": source_summary(store.get_source(name)), "rows": sum(r.rows for r in results),
                                      "results": [r.__dict__ for r in results]})
 
-        return {"job_id": start_job("reload", work)}
+        return {"job_id": start_job("reload", work, by=user_of(request))}
 
     @app.post("/api/gsheets", dependencies=auth)
     def load_gsheet(body: SheetIn) -> dict[str, Any]:
