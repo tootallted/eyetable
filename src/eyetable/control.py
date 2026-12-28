@@ -20,6 +20,7 @@ from typing import Any
 
 import sqlalchemy as sa
 
+from eyetable import billing
 from eyetable.credentials import decrypt_secrets, encrypt_secret
 from eyetable.people import PeopleTables, make_people_tables
 from eyetable.store import UTCDateTime
@@ -68,6 +69,31 @@ class Control(PeopleTables):
             sa.Column("token_hash", sa.String(64), nullable=False, unique=True),  # the token itself is shown once
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("created_by", sa.String(254)),
+        )
+        # What each tenant is billed (billing.py); no row: the defaults
+        self.billing_plans = sa.Table(
+            "billing_plans",
+            self.metadata,
+            sa.Column("tenant_id", sa.Integer, primary_key=True, autoincrement=False),
+            sa.Column("base_cents", sa.Integer, nullable=False),
+            sa.Column("included", sa.Integer, nullable=False),
+            sa.Column("extra_cents", sa.Integer, nullable=False),
+            sa.Column("notice_days", sa.Integer, nullable=False),
+            sa.Column("cancelled_at", UTCDateTime()),
+            sa.Column("cancelled_by", sa.String(254)),
+            sa.Column("last_day", sa.Date),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # Each month's most sources at once, with that month's prices
+        self.billing_months = sa.Table(
+            "billing_months",
+            self.metadata,
+            sa.Column("tenant_id", sa.Integer, primary_key=True, autoincrement=False),
+            sa.Column("month", sa.String(7), primary_key=True),  # 2027-01
+            sa.Column("sources", sa.Integer, nullable=False),
+            sa.Column("base_cents", sa.Integer, nullable=False),
+            sa.Column("included", sa.Integer, nullable=False),
+            sa.Column("extra_cents", sa.Integer, nullable=False),
         )
         self.server_state = sa.Table(
             "server_state",
@@ -161,6 +187,8 @@ class Control(PeopleTables):
         if t["users"]:
             raise UsersError(f"{t['name']} still has {t['users']} user{'s' if t['users'] != 1 else ''}; move or remove them first", 409)
         with self.db.begin() as conn:
+            for table in (self.billing_plans, self.billing_months):
+                conn.execute(sa.delete(table).where(table.c.tenant_id == tenant_id))
             conn.execute(sa.delete(self.tenants).where(self.tenants.c.id == tenant_id))
         return t
 
@@ -178,6 +206,45 @@ class Control(PeopleTables):
             raise UsersError("this tenant has no database yet", 409)
         opened = decrypt_secrets({"logins": row.logins, "key": row.secret_key}, self.secret_key)
         return opened["logins"], opened["key"]
+
+    # -- billing (billing.py) --------------------------------------------------------
+
+    def billing_plan(self, tenant_id: int) -> dict[str, Any]:
+        p = self.billing_plans
+        with self.db.connect() as conn:
+            row = conn.execute(sa.select(p).where(p.c.tenant_id == tenant_id)).mappings().first()
+        return dict(row) if row else {**billing.DEFAULTS, "tenant_id": tenant_id, "cancelled_at": None, "cancelled_by": None, "last_day": None}
+
+    def save_billing_plan(self, tenant_id: int, **values: Any) -> dict[str, Any]:
+        """Change some of a tenant's billing. New prices count for the current month too, but not for one that's over."""
+        t = self.tenant(tenant_id)
+        if t["home"]:
+            raise UsersError("the home tenant isn't billed", 409)
+        p, m = self.billing_plans, self.billing_months
+        new = {**self.billing_plan(tenant_id), **values, "updated_at": _now()}
+        prices = {k: new[k] for k in ("base_cents", "included", "extra_cents")}
+        with self.db.begin() as conn:
+            if not conn.execute(sa.update(p).where(p.c.tenant_id == tenant_id).values(**values, updated_at=new["updated_at"])).rowcount:
+                conn.execute(sa.insert(p).values(**new))
+            conn.execute(sa.update(m).where(m.c.tenant_id == tenant_id, m.c.month == billing.month_of(billing.today())).values(**prices))
+        return new
+
+    def count_sources(self, tenant_id: int, sources: int) -> None:
+        """They have this many sources connected now: the month keeps the most it has seen."""
+        m, plan, month = self.billing_months, self.billing_plan(tenant_id), billing.month_of(billing.today())
+        this = sa.and_(m.c.tenant_id == tenant_id, m.c.month == month)
+        with self.db.begin() as conn:
+            seen = conn.execute(sa.select(m.c.sources).where(this)).scalar()
+            if seen is None:
+                conn.execute(sa.insert(m).values(tenant_id=tenant_id, month=month, sources=sources,
+                                                 **{k: plan[k] for k in ("base_cents", "included", "extra_cents")}))
+            elif sources > seen:
+                conn.execute(sa.update(m).where(this).values(sources=sources))
+
+    def billing_history(self, tenant_id: int) -> list[dict[str, Any]]:
+        m = self.billing_months
+        with self.db.connect() as conn:
+            return [dict(r) for r in conn.execute(sa.select(m).where(m.c.tenant_id == tenant_id).order_by(m.c.month.desc())).mappings()]
 
     # -- people --------------------------------------------------------------------
 

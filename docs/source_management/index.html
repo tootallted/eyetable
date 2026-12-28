@@ -702,8 +702,8 @@
   .from-box .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   #audit-list { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
   .lim, .mx-more { flex-basis: 100%; display: grid; gap: 10px; }
-  .lim[hidden], #use-panel[hidden] { display: none; }
-  #use-panel { display: grid; gap: 10px; }
+  .lim[hidden], #use-panel[hidden], #bill-panel[hidden] { display: none; }
+  #use-panel, #bill-panel { display: grid; gap: 10px; }
   .use-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .use-line .lbl { width: 90px; font-weight: 600; font-size: 13px; }
   .use-line input { flex: 1 1 220px; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
@@ -1311,6 +1311,8 @@
       </div>
       <div><button class="btn small" id="use-toggle" type="button" aria-expanded="false">Use the data in Power BI or an AI assistant</button></div>
       <div id="use-panel" hidden></div>
+      <div class="power-only" id="bill-box" hidden><button class="btn small" id="bill-toggle" type="button" aria-expanded="false">Billing and your account</button></div>
+      <div id="bill-panel" class="power-only" hidden></div>
       <div class="power-only"><button class="btn small" id="audit-toggle" type="button" aria-expanded="false">Show who changed what</button></div>
       <div id="audit-panel" class="power-only" hidden>
         <div class="runs-filters">
@@ -5627,6 +5629,8 @@
       } else {
         top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
       }
+      $('bill-box').hidden = !(me.tenant && !me.tenant.home);  // the home one isn't billed
+      if ($('bill-box').hidden) $('bill-panel').hidden = true;
       if (me.tenants && me.tenants.length > 1) {  // a super admin: which tenant's eyetable this tab shows
         var pick = el('select', { 'aria-label': 'Tenant', title: 'Which tenant\u2019s eyetable this tab shows' });
         me.tenants.forEach(function (t) {
@@ -7167,6 +7171,44 @@
       $('use-panel').hidden = !open;
       $('use-toggle').setAttribute('aria-expanded', String(open));
       if (open) loadUse();
+    });
+
+    // -- what this customer is billed, and cancelling (API: /api/billing; billing.py) ----------
+    function dollars(n) { return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: n % 1 ? 2 : 0 }); }
+    function dayText(iso) { return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { dateStyle: 'long' }); }
+    function loadBill() {
+      var box = $('bill-panel');
+      function fail(err) { box.appendChild(banner('warn', err.message)); }
+      return api('/api/billing').then(function (r) {
+        clear(box);
+        var now = r.months[0];
+        box.appendChild(el('p', { text: r.name + ' pays ' + r.said + '.' }));
+        box.appendChild(el('p', { text: 'Connected now: ' + (r.systems.length ? r.systems.length + ' (' + r.systems.join(', ') + ')' : 'nothing yet') + '. This month so far: ' + dollars(now.total) + '.' }));
+        box.appendChild(el('p', { class: 'hint', text: 'A source is a system you connect, however many tables come from it. A month counts the most you had connected at once during it.' }));
+        if (r.months.length > 1) {
+          box.appendChild(el('div', { class: 'table-wrap' }, [el('table', null, [
+            el('thead', null, [el('tr', null, ['Month', 'Sources', 'Over what\u2019s included', 'Total'].map(function (h) { return el('th', { text: h }); }))]),
+            el('tbody', null, r.months.map(function (m) { return el('tr', null, [m.month, String(m.sources), String(m.over), dollars(m.total)].map(function (v) { return el('td', { text: v }); })); }))])]));
+        }
+        if (r.cancelled) box.appendChild(banner('warn', 'Cancelled by ' + r.cancelled.by + '. Everything works through ' + dayText(r.cancelled.last_day) + '; then it\u2019s paused, and your data is kept.'));
+        if (!r.yours) {
+          box.appendChild(el('p', { class: 'hint', text: 'Only one of ' + r.name + '\u2019s own power users can ' + (r.cancelled ? 'take the cancellation back.' : 'cancel the account.') }));
+          return;
+        }
+        var b = el('button', { type: 'button', class: 'btn small' + (r.cancelled ? ' primary' : ' danger'), text: r.cancelled ? 'Keep the account' : 'Cancel the account' });
+        b.addEventListener('click', function () {
+          if (!r.cancelled && !confirm('Cancel ' + r.name + '\u2019s account? It keeps working for the ' + r.notice_days + '-day notice period, and is billed until then. After that nobody can sign in and nothing loads. You can take this back until the last day.')) return;
+          b.disabled = true;
+          api('/api/billing/' + (r.cancelled ? 'keep' : 'cancel'), { method: 'POST' }).then(loadBill, function (err) { b.disabled = false; fail(err); });
+        });
+        box.appendChild(el('div', null, [b]));
+      }, function (err) { clear(box); fail(err); });
+    }
+    $('bill-toggle').addEventListener('click', function () {
+      var open = $('bill-panel').hidden;
+      $('bill-panel').hidden = !open;
+      $('bill-toggle').setAttribute('aria-expanded', String(open));
+      if (open) loadBill();
     });
 
     // -- who changed what (API: /api/audit; audit.py), as text -----------------------------

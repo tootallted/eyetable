@@ -31,6 +31,8 @@
   .hint { color: var(--muted); font-size: 13px; margin: 0; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   input[type=text], input[type=email], select { font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+  .bill-field { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .bill-field input { width: 130px; font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
   input[type=email] { min-width: 260px; }
   .btn { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -138,6 +140,19 @@
     <div class="actions"><button class="btn" type="button" id="see-cancel">Cancel</button><button class="btn primary" type="submit" id="see-ok"></button></div>
   </form>
 </dialog>
+<dialog id="bill" aria-labelledby="bill-title">
+  <form method="dialog" id="bill-form">
+    <h2 id="bill-title"></h2>
+    <label class="bill-field">Base, a month ($) <input type="number" id="bill-base" min="0" max="1000000" step="0.01" required></label>
+    <label class="bill-field">Sources included <input type="number" id="bill-included" min="0" max="10000" step="1" required></label>
+    <label class="bill-field">Each source more, a month ($) <input type="number" id="bill-extra" min="0" max="1000000" step="0.01" required></label>
+    <label class="bill-field">Days of notice to cancel <input type="number" id="bill-notice" min="0" max="730" step="1" required></label>
+    <p class="hint">New prices count for the whole of this month. Months that are over, and a cancellation already made, stay as they were.</p>
+    <div class="table-wrap" id="bill-months"></div>
+    <div class="banner err" id="bill-problem" hidden></div>
+    <div class="actions"><button class="btn" type="button" id="bill-close">Close</button><button class="btn primary" type="submit" id="bill-save">Save</button></div>
+  </form>
+</dialog>
 <script>
 (function () {
   'use strict';
@@ -237,7 +252,7 @@
   function renderTenants(r) {
     $('tenants-card').hidden = false;
     $('users-title').textContent = 'Users of ' + data.tenant.name;
-    fill($('tenants'), ['Tenant', 'Status', 'Users', 'Private addresses it may reach', ''], r.tenants.map(function (t) {
+    fill($('tenants'), ['Tenant', 'Status', 'Users', 'Billing', 'Private addresses it may reach', ''], r.tenants.map(function (t) {
       var here = t.id === data.tenant.id, path = '/api/admin/tenants/' + t.id, acts = [];
       if (t.status === 'active' && !here) acts.push(button('Show', 'Show its people here, and its eyetable in Source management', function () { choose(t); }, 'primary'));
       if (t.status === 'pending') {
@@ -248,6 +263,7 @@
         var name = prompt('New name for ' + t.name, t.name);
         if (name && name.trim() !== t.name) act(b, function () { return put(path, { name: name.trim() }); }, 'Renamed to ' + name.trim() + '.');
       }));
+      if (t.billing) acts.push(button('Billing', 'What ' + t.name + ' is billed, and its notice period', function () { openBill(t); }));
       if (!t.home && t.status !== 'pending') {
         acts.push(button('Addresses', 'Which private addresses its sources may reach from this server', function (b) {
           var a = prompt('Private addresses ' + t.name + '\u2019s sources may reach from this server, as host:port, separated by commas. ' +
@@ -269,10 +285,45 @@
       }
       var status = t.status === 'paused' ? 'Paused' : t.status === 'pending' ? 'Not set up' : t.running ? 'Running' : 'Couldn\u2019t start: see the server\u2019s log';
       return el('tr', null, [el('td', null, [el('span', { text: t.name }), here ? el('span', { class: 'on-tag', text: 'Shown' }) : null]),
-        el('td', { text: status + (t.home ? ' (home)' : '') }), el('td', { text: String(t.users) }),
+        el('td', { text: status + (t.home ? ' (home)' : '') }), el('td', { text: String(t.users) }), billCell(t),
         el('td', { class: 'mono', text: t.home ? 'Any' : t.allow.join(', ') || 'None' }), el('td', null, [el('div', { class: 'actions' }, acts)])]);
     }), 'No tenants yet.');
   }
+  // What a tenant is billed (billing.py): its own figures, which only this page changes.
+  function dollars(n) { return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: n % 1 ? 2 : 0 }); }
+  function billCell(t) {
+    var b = t.billing, m = b && b.months[0];
+    if (!b) return el('td', { class: 'muted', text: 'Not billed' });
+    return el('td', null, [el('div', { text: m ? dollars(m.total) + ' for ' + m.month : dollars(b.base) + ' a month' }),
+      m ? el('div', { class: 'hint', text: m.sources + ' source' + (m.sources === 1 ? '' : 's') + ', ' + b.included + ' included' }) : null,
+      b.cancelled ? el('div', { class: 'none-yet', text: 'Cancelled: last day ' + new Date(b.cancelled.last_day + 'T00:00:00').toLocaleDateString(undefined, { dateStyle: 'medium' }) }) : null]);
+  }
+  var billOf = null;
+  function openBill(t) {
+    var b = t.billing;
+    billOf = t;
+    $('bill-title').textContent = 'What ' + t.name + ' is billed';
+    $('bill-base').value = b.base; $('bill-included').value = b.included; $('bill-extra').value = b.extra; $('bill-notice').value = b.notice_days;
+    $('bill-problem').hidden = true;
+    fill($('bill-months'), ['Month', 'Most sources', 'Base', 'Over', 'Total'], b.months.map(function (m) {
+      return el('tr', null, [m.month, String(m.sources), dollars(m.base), m.over + ' \u00d7 ' + dollars(m.extra), dollars(m.total)].map(function (v) { return el('td', { text: v }); }));
+    }), 'Nothing counted yet.');
+    $('bill').showModal();
+  }
+  $('bill-close').addEventListener('click', function () { $('bill').close(); });
+  $('bill-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var t = billOf, save = $('bill-save');
+    save.disabled = true;
+    put('/api/admin/tenants/' + t.id + '/billing', { base: $('bill-base').value, included: Number($('bill-included').value), extra: $('bill-extra').value,
+      notice_days: Number($('bill-notice').value) }).then(function (r) {
+      save.disabled = false;
+      $('bill').close();
+      say('ok', t.name + ' pays ' + r.billing.said + '.');
+      return loadTenants();
+    }, function (err) { save.disabled = false; $('bill-problem').textContent = err.message; $('bill-problem').hidden = false; });
+  });
+
   function renderTokens(tokens) {
     $('tokens-card').hidden = false;
     $('tokens-title').textContent = 'API tokens of ' + data.tenant.name;

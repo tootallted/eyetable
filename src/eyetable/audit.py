@@ -70,6 +70,11 @@ def _tenant(p: dict, b: dict) -> str:
     return f"Changed tenant {p['tenant_id']}: {_names(did)}"
 
 
+def _billing(p: dict, b: dict) -> str:
+    said = {"base": "a month ${}", "included": "sources included {}", "extra": "each source more ${}", "notice_days": "days of notice {}"}
+    return f"Changed what tenant {p['tenant_id']} is billed: {_names(said[k].format(b[k]) for k in said if b.get(k) is not None)}"
+
+
 def rows_said(rules: Any) -> str:
     """Row limits in words: Unit North, South and Type DME; or ..."""
     if not rules:
@@ -95,6 +100,9 @@ CHANGES: dict[tuple[str, str], Callable[[dict, dict], str]] = {
     ("POST", "/api/admin/tenants"): lambda p, b: f"Added the tenant {b.get('name')}",
     ("POST", "/api/admin/tenants/{tenant_id}/create"): lambda p, b: f"Made the eyetable of tenant {p['tenant_id']}",
     ("PUT", "/api/admin/tenants/{tenant_id}"): _tenant,
+    ("PUT", "/api/admin/tenants/{tenant_id}/billing"): _billing,
+    ("POST", "/api/billing/cancel"): lambda p, b: "Cancelled the account",
+    ("POST", "/api/billing/keep"): lambda p, b: "Took back the cancellation of the account",
     ("DELETE", "/api/admin/tenants/{tenant_id}"): lambda p, b: f"Removed tenant {p['tenant_id']}",
     ("POST", "/api/admin/tokens"): lambda p, b: f"Made the API token {b.get('name')} ({_role(b.get('role', 'power'))})",
     ("DELETE", "/api/admin/tokens/{token_id}"): lambda p, b: f"Removed API token {p['token_id']}",
