@@ -35,9 +35,9 @@ def test_a_history_table_view_shows_only_current_versions(store):
     keys.choose_key(store, "parts__data", ["id"])
     engine.ingest_upload("parts", "p.csv", b"id,name\n1,bolt\n2,nut\n", mode="replace")
     engine.ingest_upload("parts", "p.csv", b"id,name\n1,BOLT\n3,washer\n", mode="replace")
-    assert len(store.read_table("parts__data")) == 4  # bolt (closed), BOLT, nut (missing from the load: kept), washer
+    assert len(store.read_table("parts__data")) == 4  # bolt (closed), BOLT, nut (missing from the full load: closed), washer
     current = view_rows(store, "parts__data_current")
-    assert sorted((r["id"], r["name"]) for r in current) == [(1, "BOLT"), (2, "nut"), (3, "washer")]
+    assert sorted((r["id"], r["name"]) for r in current) == [(1, "BOLT"), (3, "washer")]
     assert all(r["ET_isCurrent"] == 1 for r in current)
     keys.clear_key(store, "parts__data")
     engine.ingest_upload("parts", "p.csv", b"id,name\n9,pin\n", mode="replace")  # replaced: no history any more
