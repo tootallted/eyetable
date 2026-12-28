@@ -65,6 +65,7 @@ _CONNECT = "connecting a system that needs a password, key or sign-in"
 POWER_ONLY = tuple((re.compile(p), methods, what) for p, methods, what in (
     (r"^/api/destinations(/|$)", None, "changing destinations"),
     (r"^/api/sources/[^/]+/destination$", None, "choosing where a source's data goes"),
+    (r"^/api/saved-secrets(/|$)", None, "changing saved secrets"),
     (r"^/api/jumps(/|$)", None, "changing jump boxes"),
     (r"^/api/sources/[^/]+/jump$", None, "changing how a source is reached"),
     (r"^/api/db/(inspect|load)$", None, _CONNECT),

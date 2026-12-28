@@ -702,8 +702,13 @@
   .from-box .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   #audit-list { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
   .lim, .mx-more { flex-basis: 100%; display: grid; gap: 10px; }
-  .lim[hidden], #use-panel[hidden], #bill-panel[hidden] { display: none; }
-  #use-panel, #bill-panel { display: grid; gap: 10px; }
+  .lim[hidden], #use-panel[hidden], #bill-panel[hidden], #saved-panel[hidden] { display: none; }
+  .saved-one { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .saved-due { color: var(--warn); background: var(--warn-soft); padding: 0 8px; border-radius: 999px; font-size: 12.5px; }
+  .saved-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+  .saved-form .field { flex: 1 1 150px; min-width: 0; }
+  .saved-form .field input { width: 100%; }
+  #use-panel, #bill-panel, #saved-panel { display: grid; gap: 10px; }
   .use-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .use-line .lbl { width: 90px; font-weight: 600; font-size: 13px; }
   .use-line input { flex: 1 1 220px; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
@@ -1311,6 +1316,8 @@
       </div>
       <div><button class="btn small" id="use-toggle" type="button" aria-expanded="false">Use the data in Power BI or an AI assistant</button></div>
       <div id="use-panel" hidden></div>
+      <div class="power-only"><button class="btn small" id="saved-toggle" type="button" aria-expanded="false">Saved passwords and keys</button></div>
+      <div id="saved-panel" class="power-only" hidden></div>
       <div class="power-only" id="bill-box" hidden><button class="btn small" id="bill-toggle" type="button" aria-expanded="false">Billing and your account</button></div>
       <div id="bill-panel" class="power-only" hidden></div>
       <div class="power-only"><button class="btn small" id="audit-toggle" type="button" aria-expanded="false">Show who changed what</button></div>
@@ -2612,6 +2619,17 @@
       return input;
     }
 
+    // Choosing a saved secret for one place of a source (Saved passwords and keys): for power users, once there are any
+    function ssSaved(place, what) {
+      var d = ss.data, now = d.uses && d.uses[place];
+      if (!(d.saved && d.saved.length)) return now ? el('p', { class: 'hint', text: what + ': the saved secret ' + now + '.' }) : null;
+      var pick = el('select', { 'data-place': place }, [el('option', { value: '', text: now ? now + ' (in use)' : 'Its own' })].concat(
+        d.saved.filter(function (n) { return n !== now; }).map(function (n) { return el('option', { value: n, text: n }); })));
+      pick.addEventListener('change', ssChanged);
+      ss.inputs.use.push(pick);
+      return setField('Saved secret for ' + what, pick, now ? 'Typing one above gives this source its own again.' : null);
+    }
+
     function ssFile(name, accept) {
       var input = el('input', { type: 'file', accept: accept });
       input.addEventListener('change', function () {
@@ -2630,7 +2648,7 @@
 
     function renderSettings() {
       var d = ss.data, body = clear($('ss-body'));
-      ss.inputs = {};
+      ss.inputs = { use: [] };
       var editable = d.type === 'dbtable' || d.type === 'curl' || d.type === 'file';
       $('src-settings').hidden = ['dbtable', 'curl', 'gsheet', 'file'].indexOf(d.type) < 0;
       $('ss-actions').hidden = !editable;
@@ -2647,6 +2665,7 @@
         body.appendChild(el('div', { class: 'curl-settings' }, d.tables > 1 ? passwordField : passwordField.concat([
           setField('Schema', i.schema), setField((d.kind === 'view' ? 'View' : 'Table'), i.table)
         ])));
+        if (!d.entra) { var one = ssSaved('password', d.format === 'dynamics' ? 'the client secret' : 'the password'); if (one) body.appendChild(one); }
         if (d.entra) {
           var signIn = el('div');
           body.appendChild(signIn);
@@ -2662,6 +2681,7 @@
               ? setField('New token for ' + sec.where, i.secrets[sec.name], 'Just the token: \u201c' + sec.scheme + ' \u201d is kept in front of it.')
               : setField('New value for ' + sec.where, i.secrets[sec.name]);
           })));
+          d.secrets.forEach(function (sec) { var one = ssSaved(sec.name, sec.where); if (one) body.appendChild(one); });
         } else {
           body.appendChild(el('p', { class: 'hint', text: 'This request has no stored tokens, keys or passwords.' }));
         }
@@ -2794,6 +2814,9 @@
         }
         if (i.removeCert && i.removeCert.checked) out.remove_certificate = true;
       }
+      var use = {};
+      (i.use || []).forEach(function (pick) { if (pick.value) use[pick.getAttribute('data-place')] = pick.value; });
+      if (Object.keys(use).length) out.use = use;
       Object.keys(out).forEach(function (k) { if (out[k] === null) delete out[k]; });
       return out;
     }
@@ -7171,6 +7194,82 @@
       $('use-panel').hidden = !open;
       $('use-toggle').setAttribute('aria-expanded', String(open));
       if (open) loadUse();
+    });
+
+    // -- saved passwords and keys (API: /api/saved-secrets; saved.py): entered, never shown ----------
+    function loadSaved(note) {
+      var box = $('saved-panel');
+      function said(kind, text) { var b = banner(kind, text); box.insertBefore(b, box.firstChild); b.scrollIntoView({ block: 'nearest' }); }
+      function fail(err) { said('err', err.message); }
+      function send(path, method, body, done) {
+        return api('/api/saved-secrets' + path, { method: method, headers: JSON_HEADERS, body: body ? JSON.stringify(body) : undefined }).then(function (r) { return loadSaved(done(r)); }, fail);
+      }
+      // the fields to add or change one; `button` says what pressing it does
+      function form(s, button, go) {
+        var f = {
+          name: el('input', { type: 'text', maxlength: '64', autocomplete: 'off', spellcheck: 'false', placeholder: 'erp_password' }),
+          value: el('input', { type: 'password', autocomplete: 'new-password' }),
+          note: el('input', { type: 'text', maxlength: '200', autocomplete: 'off', placeholder: 'Who to ask for a new one' }),
+          expires: el('input', { type: 'date' })
+        };
+        if (s && s.name) { f.value.placeholder = 'Leave blank to keep it'; f.note.value = s.note || ''; f.expires.value = s.expires_on || ''; }
+        var label = function (text, input) { return el('label', { class: 'field' }, [text + ' ', input]); };
+        var b = el('button', { type: 'submit', class: 'btn small primary', text: button });
+        var out = el('form', { class: 'saved-form' }, [s && s.name ? null : label('Name', f.name), s && s.own ? null : label(s && s.name ? 'New password or key' : 'Password or key', f.value),
+          label('Note', f.note), label('Expires', f.expires), b].filter(Boolean));
+        out.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var body = { value: f.value.value || null, note: f.note.value.trim() || null, expires_on: f.expires.value || null };
+          if (!(s && s.name)) body.name = f.name.value.trim();
+          b.disabled = true;
+          go(body).then(function () { b.disabled = false; });
+        });
+        return out;
+      }
+      function opener(text, make) {  // a button that shows a form under it, or hides it
+        var holder = el('div'), b = el('button', { type: 'button', class: 'btn small', text: text });
+        b.addEventListener('click', function () { if (holder.firstChild) clear(holder); else { holder.appendChild(make()); var i = holder.querySelector('input'); if (i) i.focus(); } });
+        return [b, holder];
+      }
+      function users(list) { return list.map(function (u) { return u.name + (u.kind === 'destination' ? ' (destination)' : '') + ', ' + u.what; }).join('; '); }
+      return api('/api/saved-secrets').then(function (r) {
+        clear(box);
+        box.appendChild(el('p', { class: 'hint', text: 'Keep a password, key or token here once, and use it in as many sources as need it. Changing it here changes it for all of them. It\u2019s kept encrypted and never shown again.' }));
+        r.secrets.forEach(function (s) {
+          var change = opener('Change', function () { return form(s, 'Save', function (body) {
+            return send('/' + s.name, 'PUT', body, function (x) { return ['ok', s.name + ' is saved.' + (body.value && x.used_by.length ? ' ' + x.used_by.join(', ') + ' use' + (x.used_by.length === 1 ? 's' : '') + ' the new one from now on.' : '')]; }); }); });
+          var acts = [change[0]];
+          if (!s.used_by.length) {
+            var drop = el('button', { type: 'button', class: 'btn small danger', text: 'Remove' });
+            drop.addEventListener('click', function () { if (confirm('Remove ' + s.name + '? Nothing uses it.')) send('/' + s.name, 'DELETE', null, function () { return ['ok', 'Removed ' + s.name + '.']; }); });
+            acts.push(drop);
+          }
+          var last = s.used_by.map(function (u) { return u.last_used; }).filter(Boolean).sort().pop();
+          box.appendChild(el('div', { class: 'saved-one' }, [
+            el('div', { class: 'mx-line' }, [el('strong', { text: s.name }), s.expires && s.expires !== 'later' ? el('span', { class: 'saved-due', text: s.expires === 'expired' ? 'Expired' : 'Expires soon' }) : null].concat(acts).filter(Boolean)),
+            el('div', { class: 'hint', text: 'Changed ' + fmtTime(s.changed_at) + (s.changed_by ? ' by ' + s.changed_by : '') + (s.expires_on ? '. Expires ' + dayText(s.expires_on) : '') + (last ? '. Last used by a load ' + fmtTime(last) : '') + '.' + (s.note ? ' ' + s.note : '') }),
+            el('div', { class: 'hint', text: s.used_by.length ? 'Used by: ' + users(s.used_by) : 'Not used by anything yet. Choose it under a source\u2019s connection settings.' }), change[1]]));
+        });
+        var add = opener('Add one', function () { return form(null, 'Save', function (body) { return send('', 'POST', body, function (x) { return ['ok', x.name + ' is saved.']; }); }); });
+        box.appendChild(el('div', null, [add[0]])); box.appendChild(add[1]);
+        if (r.own.length) {
+          box.appendChild(el('strong', { text: 'Kept inside a source' }));
+          box.appendChild(el('p', { class: 'hint', text: 'Give one a name to keep it here instead. Everything listed with it has the same one, and moves with it.' }));
+          r.own.forEach(function (o) {
+            var u = o.used_by[0], name = opener('Give it a name', function () { return form({ own: true }, 'Save it here', function (body) {
+              body.origin = { kind: u.kind, name: u.name, place: u.place };
+              return send('', 'POST', body, function (x) { return ['ok', x.name + ' is saved, and used by ' + x.used_by.join(', ') + '.']; }); }); });
+            box.appendChild(el('div', { class: 'saved-one' }, [el('div', { class: 'mx-line' }, [el('span', { text: users(o.used_by) }), name[0]]), name[1]]));
+          });
+        }
+        if (note) said(note[0], note[1]);
+      }, function (err) { clear(box); fail(err); });
+    }
+    $('saved-toggle').addEventListener('click', function () {
+      var open = $('saved-panel').hidden;
+      $('saved-panel').hidden = !open;
+      $('saved-toggle').setAttribute('aria-expanded', String(open));
+      if (open) loadSaved();
     });
 
     // -- what this customer is billed, and cancelling (API: /api/billing; billing.py) ----------

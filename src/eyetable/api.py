@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import sqlglot
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -41,7 +41,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import audit, billing, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, targets
+from eyetable import audit, billing, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, saved, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -155,6 +155,7 @@ class SettingsIn(BaseModel):
     table: str | None = Field(default=None, max_length=256)
     command: str | None = Field(default=None, max_length=100_000)  # curl: a whole new command
     secrets: dict[str, str] | None = None  # curl: secret_N -> new value
+    use: dict[str, str] | None = None  # "password" or secret_N -> the saved secret to use there
     certificate: CertificateIn | None = None  # curl: a new client certificate
     remove_certificate: bool = False
     folder: str | None = Field(default=None, max_length=1000)  # file: the folder on the server holding its files
@@ -381,6 +382,26 @@ class ModelApiIn(BaseModel):
     # what the API returns, as picked in the model window: grouped by these, with these aggregates
     dimensions: list[str] | None = Field(default=None, max_length=50)
     measures: list["ModelMeasureIn"] | None = Field(default=None, max_length=50)
+
+
+class SecretOriginIn(BaseModel):
+    kind: Literal["source", "destination"]
+    name: str = Field(max_length=64)
+    place: str = Field(max_length=40)
+
+
+class SavedSecretIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    value: str | None = Field(default=None, max_length=20_000)
+    note: str | None = Field(default=None, max_length=200)
+    expires_on: dt.date | None = None
+    origin: SecretOriginIn | None = None  # take the one a source keeps now, for it and all with the same one
+
+
+class SavedSecretChangeIn(BaseModel):
+    value: str | None = Field(default=None, max_length=20_000)  # blank keeps it
+    note: str | None = Field(default=None, max_length=200)
+    expires_on: dt.date | None = None
 
 
 class DataKeyIn(BaseModel):
@@ -1193,7 +1214,7 @@ def create_app(
             return any(holds_secret(v) for v in config.values())
         if isinstance(config, list):
             return any(holds_secret(v) for v in config)
-        return isinstance(config, str) and (config.startswith(ENC_PREFIX) or bool(env_refs(config)))
+        return isinstance(config, str) and (config.startswith((ENC_PREFIX, saved.PREFIX)) or bool(env_refs(config)))
 
     def command_secret(command: str | None) -> bool:
         """Whether a curl command carries a password or key, or names one (${NAME})."""
@@ -1227,8 +1248,9 @@ def create_app(
                 identity.update(host=cert.get("host"), port=cert.get("port"), has_ca=bool(cert.get("ca")))
             secrets = secret_places(c)
             for secret in secrets:  # say when a "Bearer " goes in front, so just the token can be pasted
+                now = saved.read(c["variables"][secret["name"]])
                 try:
-                    scheme = auth_scheme(decrypt_secrets(c["variables"][secret["name"]], engine.secret_key))
+                    scheme = now[1] if now else auth_scheme(decrypt_secrets(c["variables"][secret["name"]], engine.secret_key))
                 except ValueError:
                     scheme = None
                 secret["scheme"] = scheme.strip() if scheme else None
@@ -1247,36 +1269,70 @@ def create_app(
                 except filesets.FileSetProblem as exc:
                     out.update(files=[], file_count=0, files_error=str(exc))
         out["name"] = src.name
+        out["uses"] = saved.used_in(c)
         return out
 
     @app.get("/api/sources/{name}/settings", dependencies=auth)
-    def source_settings(name: str) -> dict[str, Any]:
+    def source_settings(name: str, request: Request) -> dict[str, Any]:
         """How a source connects, with passwords, tokens and keys left out."""
-        return jsonable_encoder(settings_of(get_source(name)))
+        names = [s["name"] for s in store.list_saved()] if users_mod.is_power(request.state.role) else []
+        return jsonable_encoder({**settings_of(get_source(name)), "saved": names})
+
+    # -- saved secrets (saved.py): in, never out --------------------------------------------
+
+    saved_secrets = saved.SavedSecrets(store, lambda: engine.secret_key)
+
+    def saved_call(fn: Callable[[], Any]) -> Any:
+        try:
+            return jsonable_encoder(fn())
+        except saved.SavedSecretError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @app.get("/api/saved-secrets", dependencies=auth)
+    def list_saved_secrets(request: Request) -> dict[str, Any]:
+        """Each saved secret by name: what uses it, when it was last changed and used, and when it expires. Also which
+        sources keep one of their own. Never a value."""
+        power_only(request, "saved secrets")
+        return saved_call(saved_secrets.list)
+
+    @app.post("/api/saved-secrets", dependencies=auth)
+    def add_saved_secret(body: SavedSecretIn, request: Request) -> dict[str, Any]:
+        return saved_call(lambda: saved_secrets.add(body.name, body.value, body.note, body.expires_on, user_of(request),
+                                                    body.origin.model_dump() if body.origin else None))
+
+    @app.put("/api/saved-secrets/{name}", dependencies=auth)
+    def change_saved_secret(name: str, body: SavedSecretChangeIn, request: Request) -> dict[str, Any]:
+        return saved_call(lambda: saved_secrets.change(name, body.value, body.note, body.expires_on, user_of(request)))
+
+    @app.delete("/api/saved-secrets/{name}", dependencies=auth)
+    def remove_saved_secret(name: str) -> dict[str, Any]:
+        return saved_call(lambda: saved_secrets.remove(name))
 
     @app.put("/api/sources/{name}/settings", dependencies=auth)
     def change_settings(name: str, body: SettingsIn, request: Request) -> dict[str, Any]:
         """Change how a source connects. With test (the default), nothing is saved unless it works."""
         src = get_source(name)
-        if src.type != "file" and (src.type != "curl" or holds_secret(src.config) or body.secrets or body.certificate
+        if src.type != "file" and (src.type != "curl" or holds_secret(src.config) or body.secrets or body.use or body.certificate
                                    or command_secret(body.command)):
             power_only(request, "changing a connection that has a password, key or sign-in")
         if env_refs([body.folder, body.pattern]):
             power_only(request, "using a saved setting (${NAME})")
         try:
             if src.type == "dbtable":
-                warnings = engine.update_db_source(name, body.connection, body.password, body.schema_, body.table, body.test)
+                warnings = engine.update_db_source(name, body.connection, body.password, body.schema_, body.table, body.test, body.use)
             elif src.type == "curl":
                 certificate = body.certificate.read() if body.certificate else None
                 warnings = engine.update_curl_source(name, body.command, body.secrets, certificate,
-                                                     body.remove_certificate, body.test)
+                                                     body.remove_certificate, body.test, body.use)
             elif src.type == "file":
                 name, warnings = engine.update_file_source(name, body.folder, body.pattern, body.name, body.test)
             else:
                 raise HTTPException(400, f"a {src.type} source's settings can't be changed here")
         except ValueError as exc:
             raise problem(exc) from None
-        return jsonable_encoder({**settings_of(store.get_source(name)), "warnings": warnings, "tested": body.test})
+        return jsonable_encoder({**settings_of(store.get_source(name)), "warnings": warnings, "tested": body.test, "saved": [s["name"] for s in store.list_saved()] if users_mod.is_power(request.state.role) else []})
 
     def db_source(name: str):
         src = get_source(name)

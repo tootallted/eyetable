@@ -17,6 +17,7 @@ user manual; read the section for the feature you are touching before changing i
     `CHANGES` (never quoting a secret) or `QUIET`
   - `modeling.py` — a model's SQL, each row counted once, and people's row limits (`conditions`); `cubes.py` — its kept totals.
     Every way of asking a model goes through `api.ask_model`, which applies the limits
+  - `saved.py` — saved secrets, by name, shared by sources; the places that may hold one are in it, and typed text never is one
   - `billing.py` — what each tenant is billed, and cancelling with notice (kept in the control database)
   - `odata.py`, `mcp.py`, `exports.py` — reading models and tables from Power BI and AI assistants, with a data key, as its owner
   - `dynamics.py` — Business Central and Dynamics 365 as a "dbtable" source, through their web APIs

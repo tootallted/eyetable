@@ -91,6 +91,28 @@ points, so it can only use settings that were allowed for sources:
 A source that names any other setting fails with a message saying which one.
 `eyetable serve` lists such sources when it starts.
 
+### Saved passwords and keys
+
+**Saved passwords and keys**, in Load queue, keeps a password, API key, token or
+client secret once, under a name, for every source and destination that uses it.
+Changing it there changes it for all of them. Power users only.
+
+* **To start from what you have:** it lists the secrets kept inside sources now,
+  the same ones together. **Give it a name** moves one there, for everything that
+  has it.
+* **To use one in a source:** choose it under the source's connection settings.
+  It's tried first, and nothing is saved unless it works. Typing a password there
+  gives the source its own again.
+* **It shows** what uses each, when and by whom it was last changed, when a load
+  last used it, and a note. It never shows the secret.
+* **Expiry dates:** give one a date, and it's marked from 30 days before. It's only
+  a reminder; nothing stops working that day.
+* One that's in use can't be removed.
+
+Changing one isn't tried on its sources first, so load one of them afterwards.
+Client certificates and jump box keys aren't kept here. Who saved, replaced or
+removed one is in [the change log](#who-changed-what), without the secret.
+
 ### Replacing the encryption key
 
 Secrets entered on the page (passwords, tokens, API keys, certificates, Google and
