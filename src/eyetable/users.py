@@ -110,36 +110,39 @@ def allowed_for(role: str | None, method: str, path: str) -> str | None:
 class Directory:
     """The users, their roles and customers (eyetable.users, customers, user_customers)."""
 
-    def __init__(self, store: CoreStore):
+    def __init__(self, store: CoreStore, people: Any = None):
+        """`people` is where the users are kept, when that isn't eyetable's own database: a tenant's
+        part of the server's directory (control.TenantPeople)."""
         self.store = store
+        self.people = people or store
 
     # -- reading -------------------------------------------------------------------
 
     def role_of(self, email: str) -> str | None:
-        return self.store.get_user_role(email.strip().lower())
+        return self.people.get_user_role(email.strip().lower())
 
     def access_of(self, email: str, role: str | None) -> access_mod.Access:
         """Which data they see. Power users and super admins see everything."""
         if role in access_mod.SEES_ALL_ROLES:
             return access_mod.EVERYTHING
         email = email.strip().lower()
-        if self.store.get_user_role(email) is None:  # on the older EYETABLE_ALLOWED_USERS list, not in the table
+        if self.people.get_user_role(email) is None:  # on the older EYETABLE_ALLOWED_USERS list, not in the table
             return access_mod.EVERYTHING
-        return access_mod.load(self.store.get_user_access(email))
+        return access_mod.load(self.people.get_user_access(email))
 
     def any_users(self) -> bool:
-        return self.store.count_users() > 0
+        return self.people.count_users() > 0
 
     def customers(self) -> list[dict[str, Any]]:
-        members = self.store.customer_members()
-        admins = [u["email"] for u in self.store.list_users() if u["role"] == "admin"]
-        return [{**c, "members": sorted(set(members.get(c["id"], [])) | set(admins))} for c in self.store.list_customers()]
+        members = self.people.customer_members()
+        admins = [u["email"] for u in self.people.list_users() if u["role"] == "admin"]
+        return [{**c, "members": sorted(set(members.get(c["id"], [])) | set(admins))} for c in self.people.list_customers()]
 
     def users(self) -> list[dict[str, Any]]:
-        everyone = self.store.list_customers()
+        everyone = self.people.list_customers()
         out = []
-        for u in self.store.list_users():
-            listed = self.store.user_customer_ids(u["email"])
+        for u in self.people.list_users():
+            listed = self.people.user_customer_ids(u["email"])
             all_ = u["role"] == "admin"
             from eyetable.passwords import describe
 
@@ -163,20 +166,20 @@ class Directory:
         role = parse_role(role)
         if role != "admin" and self.role_of(email) == "admin" and self._admins() == [email]:
             raise UsersError(f"{email} is the only super admin; make someone else one first", 409)
-        known = {c["id"] for c in self.store.list_customers()}
+        known = {c["id"] for c in self.people.list_customers()}
         ids = sorted(set(customer_ids or []))
         unknown = [i for i in ids if i not in known]
         if unknown:
             raise UsersError(f"no customer with id {', '.join(map(str, unknown))}", 404)
         if access is not None:
             # a tag they already have stays, even if no source has it now
-            before = access_mod.load(self.store.get_user_access(email))
+            before = access_mod.load(self.people.get_user_access(email))
             tags = {t for t, _ in self.store.all_tags()} | before.tags | before.minus
             try:
                 access = access_mod.clean(access, tags).as_dict()
             except access_mod.AccessError as exc:
                 raise UsersError(str(exc)) from None
-        self.store.save_user(email, role, None if role == "admin" else ids, name, access)
+        self.people.save_user(email, role, None if role == "admin" else ids, name, access)
         return self.user(email)
 
     def set_disabled(self, email: str, disabled: bool, by: str | None = None) -> dict:
@@ -190,7 +193,7 @@ class Directory:
             raise UsersError("you can't disable yourself", 409)
         if disabled and user["role"] == "admin" and self._admins() == [email]:
             raise UsersError(f"{email} is the only super admin; make someone else one first", 409)
-        self.store.set_user_disabled(email, disabled)
+        self.people.set_user_disabled(email, disabled)
         return self.user(email)
 
     def remove_user(self, email: str) -> dict:
@@ -200,28 +203,28 @@ class Directory:
             raise UsersError(f"{email} isn't a user", 404)
         if user["role"] == "admin" and self._admins() == [email]:
             raise UsersError(f"{email} is the only super admin; make someone else one first", 409)
-        self.store.delete_user(email)
+        self.people.delete_user(email)
         return user
 
     def save_customer(self, name: str, customer_id: int | None = None) -> dict:
         name = (name or "").strip()
         if not name or len(name) > 80:
             raise UsersError("a customer needs a name of 1 to 80 characters")
-        clash = [c for c in self.store.list_customers() if c["name"].lower() == name.lower() and c["id"] != customer_id]
+        clash = [c for c in self.people.list_customers() if c["name"].lower() == name.lower() and c["id"] != customer_id]
         if clash:
             raise UsersError(f"there's already a customer named {clash[0]['name']}", 409)
-        if customer_id is not None and not any(c["id"] == customer_id for c in self.store.list_customers()):
+        if customer_id is not None and not any(c["id"] == customer_id for c in self.people.list_customers()):
             raise UsersError(f"no customer with id {customer_id}", 404)
-        cid = self.store.save_customer(name, customer_id)
+        cid = self.people.save_customer(name, customer_id)
         return next(c for c in self.customers() if c["id"] == cid)
 
     def remove_customer(self, customer_id: int) -> dict:
         customer = next((c for c in self.customers() if c["id"] == customer_id), None)
         if customer is None:
             raise UsersError(f"no customer with id {customer_id}", 404)
-        self.store.delete_customer(customer_id)
+        self.people.delete_customer(customer_id)
         return customer
 
     def _admins(self) -> list[str]:
         """The admins who can sign in (a disabled admin doesn't count)."""
-        return [u["email"] for u in self.store.list_users() if u["role"] == "admin" and not u.get("disabled")]
+        return [u["email"] for u in self.people.list_users() if u["role"] == "admin" and not u.get("disabled")]

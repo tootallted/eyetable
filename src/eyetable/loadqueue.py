@@ -200,6 +200,10 @@ class LoadQueue:
 
     # -- running -------------------------------------------------------------------
 
+    def stop(self) -> None:
+        """Start no more loads; one that's running finishes."""
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
     def _run(self, item_id: str) -> None:
         with self._lock:
             item = self._find(item_id)

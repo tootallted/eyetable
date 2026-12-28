@@ -14,6 +14,8 @@ user manual; read the section for the feature you are touching before changing i
   - `connectors/` — one connector per source kind (`base.py` defines the interface: discover + read)
   - `loadqueue.py`, `schedule.py`, `groups.py`, `incremental.py`, `resume.py` — queued, scheduled, incremental and resumable loads
   - `credentials.py`, `keys.py`, `signin.py`, `entra.py`, `google_auth.py` — secrets and sign-in
+  - `tenants.py`, `control.py`, `provision.py`, `serving.py`, `people.py`, `network.py` — several tenants in one server: each has
+    its own `create_app` over its own database. Never share state between them; a new API route must pass `tests/test_tenants.py`
 - `docs/` — GitHub Pages site. `docs/source_management/index.html` is the whole
   source management page (one large HTML file with inline JS), also served by the API.
 - `tests/` — pytest; runs against SQLite and a mocked HTTP transport (no Postgres, no network).

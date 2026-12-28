@@ -188,17 +188,3 @@ class EntraTokens:
         if state is None:
             raise KeyError("no such sign-in (eyetable may have restarted); start again")
         return {k: state[k] for k in ("status", "account", "error", "expires_at")}
-
-
-_provider: EntraTokens | None = None
-
-
-def set_provider(tokens: EntraTokens) -> None:
-    global _provider
-    _provider = tokens
-
-
-def provider() -> EntraTokens:
-    if _provider is None:
-        raise ValueError("Microsoft sign-in isn't available here; connect through the eyetable API")
-    return _provider
