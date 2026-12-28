@@ -181,6 +181,13 @@ def prepare(text: str, secret_key: str | None) -> Prepared:
     text = (text or "").strip()
     if not text:
         raise ConnectionError_("paste a connection string")
+    from eyetable import dynamics
+
+    if dynamics.is_dynamics(text):  # Business Central or Dynamics 365, through their web APIs
+        found, secret = dynamics.prepare(parse_odbc(text))
+        if secret:
+            found.config["password"] = encrypt_secret(secret, secret_key)
+        return found
     text = re.sub(r"^jdbc:", "", text, flags=re.I)
     jdbc = text.lower().startswith("sqlserver://")
     warnings: list[str] = []
@@ -335,6 +342,8 @@ def make_engine(config: dict[str, Any], password: str | None = None, login_timeo
     """An engine for a (decrypted) connection config, and any warnings. `fast`: send many rows in one
     round trip on SQL Server (for loading into a destination). With config["jump"], the database is
     reached through that jump box (jumpbox.py)."""
+    if "dynamics" in config:
+        raise ConnectionError_("Dynamics can only be loaded from; pick a database here")
     password = password if password is not None else config.get("password")
     warnings: list[str] = []
     network = network or Network()
@@ -476,7 +485,7 @@ def list_objects(engine: sa.Engine) -> list[dict[str, Any]]:
 
 def suggested_name(database: str, schema: str, name: str) -> str:
     parts = [database] if database else []
-    if schema.lower() not in ("dbo", "public", "main"):
+    if schema.lower() not in ("dbo", "public", "main", "v2.0", "dataverse"):
         parts.append(schema)
     parts.append(name)
     return source_name("_".join(sanitize(p) for p in parts))

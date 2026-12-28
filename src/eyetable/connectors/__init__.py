@@ -24,6 +24,10 @@ def build_connector(type_: str, config: dict[str, Any], network: Network | None 
         raise ValueError(f"unknown source type {type_!r}; known: {', '.join(sorted(CONNECTORS))}") from None
     if network is not None and network.guard is not None and type_ not in ("curl", "dbtable", "file"):
         raise ValueError(f"{type_} sources aren't available here")  # what a tenant's guard doesn't cover
+    if type_ == "dbtable" and "dynamics" in config:
+        from eyetable.dynamics import DynamicsConnector
+
+        return DynamicsConnector(config, network=network)
     if cls in (CurlConnector, PostmanConnector, DbTableConnector):  # they open connections of their own
         return cls(config, network=network)
     return cls(config)
