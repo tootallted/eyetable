@@ -1100,6 +1100,52 @@ eyetable keeps a small profile of each column for this (`eyetable.table_shapes`)
 how full it is, what kind of values, their usual size, and fingerprints of some
 of them, not the values.
 
+### Where a column comes from
+
+In the query window, open a table's columns and press **from** beside one. You
+get its path as plain text, from the source on, each step further in; **Copy**
+puts it on the clipboard:
+
+```
+amount_usd in eyetable_views.big_orders comes from:
+
+orders: Business Central Production (contoso.com), v2.0.salesInvoices, column totalAmount
+  -> eyetable_raw.orders__data, column totalamount (loaded by orders, last on 2026-12-23 22:00 UTC)
+      -> eyetable_raw.orders__data_current, column totalamount (its current rows)
+          -> eyetable_views.big_orders, column amount_usd (view, worked out: totalamount * 1.1)
+```
+
+A column made from several others lists each path, numbered. **from** beside a
+saved view, or **Where from** in a model, does all its columns at once.
+
+It's read from the views' own SQL each time, so it's never out of date. It
+follows what a value is made of, not what a view filters, joins or sorts by. It
+stops, and says so, at a table a procedure filled (a procedure's SQL isn't
+followed) and at anything it can't read. People who see only some of the data
+get this only for what they see. For scripts: `GET /api/lineage?table=&column=`,
+or `?model=`.
+
+### Who changed what
+
+**Show who changed what**, under Show earlier runs, lists each change made
+through the page or the API as text: when, who, what, and for tags, keys,
+incremental columns, groups and people's roles and access, what it was before.
+Saved views, procedures and models keep the SQL they were saved with. Filter by
+any words and by time, and **Copy** what's shown. Power users and super admins
+see it; each tenant has its own.
+
+* Sign-ins are in it, and wrong passwords for people who are users.
+* A change that was refused or failed isn't. A load that started and then failed
+  is, and its result is under earlier runs.
+* Passwords, connection strings, curl commands, tokens and keys are never written
+  to it: it says *Changed erp: its password*, not to what. SQL is kept as typed,
+  so don't put a password in a view.
+* Changes made with the `eyetable` command on the server aren't in it, nor are
+  scheduled loads, which nobody pressed.
+
+It's kept in `eyetable.audit_log` and never trimmed. For scripts:
+`GET /api/audit?text=&since=&until=&limit=`.
+
 ### Tags
 
 Give any source tags such as `#base` or `#finance`: in **Sources**, click

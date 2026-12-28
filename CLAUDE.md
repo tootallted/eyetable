@@ -13,6 +13,8 @@ user manual; read the section for the feature you are touching before changing i
   - `engine.py` — discover / ingest orchestration; `store.py` — the core database (`eyetable` meta schema, `eyetable_raw` data schema)
   - `connectors/` — one connector per source kind (`base.py` defines the interface: discover + read)
   - `drift.py` — what changed since a table's last load, as warnings with what to do; `Held` when a load must not go in
+  - `lineage.py` — where a column comes from, as text; `audit.py` — the change log: a new route that changes something goes in its
+    `CHANGES` (never quoting a secret) or `QUIET`
   - `dynamics.py` — Business Central and Dynamics 365 as a "dbtable" source, through their web APIs
   - `loadqueue.py`, `schedule.py`, `groups.py`, `incremental.py`, `resume.py` — queued, scheduled, incremental and resumable loads
   - `credentials.py`, `keys.py`, `signin.py`, `entra.py`, `google_auth.py` — secrets and sign-in

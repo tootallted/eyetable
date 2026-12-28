@@ -436,6 +436,17 @@ class CoreStore(PeopleTables):
             sa.Column("warnings", JSONType),
             sa.Column("changed_at", UTCDateTime()),
         )
+        # Who changed what (see audit.py). Only ever added to.
+        self.audit_log = sa.Table(
+            "audit_log",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("at", UTCDateTime(), nullable=False, index=True),
+            sa.Column("who", sa.String(320), nullable=False),
+            sa.Column("action", sa.Text, nullable=False),
+            sa.Column("was", sa.Text),
+            sa.Column("sql", sa.Text),
+        )
         self.hidden_tables = sa.Table(
             "hidden_tables",
             self.metadata,
@@ -1099,6 +1110,27 @@ class CoreStore(PeopleTables):
         with self.db.connect() as conn:
             rows = conn.execute(sa.select(self.table_shapes.c.table_name, self.table_shapes.c.warnings)).all()
         return {r.table_name: r.warnings for r in rows if r.warnings}
+
+    # -- the change log (audit.py) ---------------------------------------------------
+
+    def add_audit(self, who: str, action: str, was: str | None = None, sql: str | None = None) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.insert(self.audit_log).values(at=_now(), who=who[:320], action=action, was=was, sql=sql))
+
+    def list_audit(self, text: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
+                   limit: int = 200) -> list[dict[str, Any]]:
+        """Changes, newest first; `text` is part of who, what it was or what it became."""
+        c = self.audit_log.c
+        query = sa.select(self.audit_log).order_by(c.id.desc()).limit(limit)
+        for word in (text or "").lower().split():
+            like = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            query = query.where(sa.or_(*(sa.func.lower(x).like(like, escape="\\") for x in (c.who, c.action, c.was))))
+        if since is not None:
+            query = query.where(c.at >= since)
+        if until is not None:
+            query = query.where(c.at <= until)
+        with self.db.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(query)]
 
     # -- renaming a source ---------------------------------------------------------
 
