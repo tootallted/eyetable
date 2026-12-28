@@ -38,7 +38,7 @@ from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
 from eyetable import dbconnect, entra, filesets, hooks, jumpbox, keys, modeling, targets
 from eyetable.loadqueue import LoadQueue
-from eyetable.curl import auth_scheme, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
+from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
 from eyetable.google_auth import GoogleAuthError, GoogleConnection
 from eyetable import notify
@@ -50,7 +50,7 @@ from eyetable import passwords
 from eyetable.ratelimit import SlidingWindow, client_ip
 from eyetable.schedule import ScheduleError, describe, next_runs, normalize
 from eyetable.statements import count as statement_count
-from eyetable.credentials import decrypt_secrets, encrypt_secret
+from eyetable.credentials import ENC_PREFIX, decrypt_secrets, encrypt_secret, env_refs
 from eyetable.tls import client_cert, describe as describe_certificate
 from eyetable.store import GroupNotFound
 from eyetable.store import SourceNotFound
@@ -501,6 +501,11 @@ def create_app(
         if refused:
             raise HTTPException(403, refused)
 
+    def power_only(request: Request, what: str) -> None:
+        """Refuse a developer, for what depends on more than the address (users.POWER_ONLY has the rest)."""
+        if not users_mod.is_power(getattr(request.state, "role", None)):
+            raise HTTPException(403, users_mod.needs_power(what))
+
     def user_of(request: Request) -> str | None:
         return getattr(request.state, "user", None)
 
@@ -597,6 +602,7 @@ def create_app(
         me = directory.user(person.email) if person else None
         return {"email": person.email if person else None, "provider": person.provider if person else "token",
                 "name": person.name if person else None, "role": request.state.role,
+                "role_name": users_mod.ROLE_NAMES.get(request.state.role),
                 "customers": [c for c in directory.customers() if me is None or c["id"] in me["customers"]]
                 if (me or not person) else []}
 
@@ -614,7 +620,8 @@ def create_app(
     def admin_users() -> dict[str, Any]:
         """Every user (role, customers, last sign-in) and every customer (with its members)."""
         return users_call(lambda: {"users": directory.users(), "customers": directory.customers(),
-                                   "roles": list(users_mod.ROLES)})
+                                   "roles": list(users_mod.ROLES),
+                                   "role_names": users_mod.ROLE_NAMES, "role_what": users_mod.ROLE_WHAT})
 
     @app.put("/api/admin/users/{email}", dependencies=auth)
     def admin_save_user(email: str, body: UserIn, request: Request) -> dict[str, Any]:
@@ -823,6 +830,23 @@ def create_app(
             **({"request": components(src.config), "statements": src.config.get("statements")} if src.type == "curl" else {}),
         })
 
+    def holds_secret(config: Any) -> bool:
+        """Whether a source's config has a saved password, key or certificate, or names one (${NAME})."""
+        if isinstance(config, dict):
+            return any(holds_secret(v) for v in config.values())
+        if isinstance(config, list):
+            return any(holds_secret(v) for v in config)
+        return isinstance(config, str) and (config.startswith(ENC_PREFIX) or bool(env_refs(config)))
+
+    def command_secret(command: str | None) -> bool:
+        """Whether a curl command carries a password or key, or names one (${NAME})."""
+        if not command or not command.strip():
+            return False
+        try:
+            return bool(env_refs(command) or build_collection(parse_curl(command))[1])
+        except ValueError:
+            return False  # not a usable command: the request itself says why
+
     def settings_of(src) -> dict[str, Any]:
         """A source's connection settings for the page, secrets left out."""
         c = src.config
@@ -873,9 +897,14 @@ def create_app(
         return jsonable_encoder(settings_of(get_source(name)))
 
     @app.put("/api/sources/{name}/settings", dependencies=auth)
-    def change_settings(name: str, body: SettingsIn) -> dict[str, Any]:
+    def change_settings(name: str, body: SettingsIn, request: Request) -> dict[str, Any]:
         """Change how a source connects. With test (the default), nothing is saved unless it works."""
         src = get_source(name)
+        if src.type != "file" and (src.type != "curl" or holds_secret(src.config) or body.secrets or body.certificate
+                                   or command_secret(body.command)):
+            power_only(request, "changing a connection that has a password, key or sign-in")
+        if env_refs([body.folder, body.pattern]):
+            power_only(request, "using a saved setting (${NAME})")
         try:
             if src.type == "dbtable":
                 warnings = engine.update_db_source(name, body.connection, body.password, body.schema_, body.table, body.test)
@@ -912,9 +941,14 @@ def create_app(
         return jsonable_encoder({"label": src.config.get("label"), "objects": objects})
 
     @app.put("/api/sources/{name}/tables", dependencies=auth, status_code=202)
-    def choose_source_tables(name: str, body: TablesIn) -> dict[str, Any]:
+    def choose_source_tables(name: str, body: TablesIn, request: Request) -> dict[str, Any]:
         """Load exactly these tables and views from the source's database, in the background."""
-        db_source(name)
+        src = db_source(name)
+        if env_refs(body.model_dump()):
+            power_only(request, "using a saved setting (${NAME})")
+        kept = {(t.schema_, t.name) for t in body.tables}
+        if any((i["schema"], i["table"]) not in kept for i in dbconnect.db_tables(src.config)):
+            power_only(request, "taking a table out of a source, which deletes its loaded copy,")
         chosen = [{"schema": t.schema_, "name": t.name, "kind": t.kind} for t in body.tables]
         if not chosen:
             raise HTTPException(400, "choose at least one table or view")
@@ -948,9 +982,11 @@ def create_app(
         return preview_statements(src.config, checked_statements(src, body))
 
     @app.put("/api/sources/{name}/statements", dependencies=auth)
-    def save_set(name: str, body: StatementsIn) -> dict[str, Any]:
+    def save_set(name: str, body: StatementsIn, request: Request) -> dict[str, Any]:
         """Make the source run as this set from now on."""
         src = curl_source(name)
+        if env_refs(body.model_dump()):  # a set could otherwise put a saved setting into the request
+            power_only(request, "using a saved setting (${NAME}) in a request")
         plan = checked_statements(src, body)
         store.save_source(name, src.type, {**src.config, "statements": plan})
         return preview_statements(src.config, plan)
@@ -1128,10 +1164,10 @@ def create_app(
             raise HTTPException(400, str(exc)) from None
 
     def model_api(row, role: str | None) -> dict[str, Any]:
-        """The model's API: on or off, its path, and (for those who may change models) its key."""
+        """The model's API: on or off, its path, and (for power users) its key."""
         out: dict[str, Any] = {"enabled": bool(row.api_enabled), "path": f"/api/models/{row.name}/rows",
                                "page_size": modeling.PAGE_SIZE, "query": row.api_query}
-        if row.api_enabled and row.api_key and role != "reader":
+        if row.api_enabled and row.api_key and users_mod.is_power(role):
             out["key"] = decrypt_secrets({"k": row.api_key}, engine.secret_key)["k"]
         return out
 
@@ -1827,8 +1863,10 @@ def create_app(
 
     # -- curl commands -----------------------------------------------------------
     @app.post("/api/curl/inspect", dependencies=auth)
-    def inspect_curl(body: CurlIn) -> dict[str, Any]:
+    def inspect_curl(body: CurlIn, request: Request) -> dict[str, Any]:
         """Check a curl command: send it once, show its first page and how it pages. Saves nothing."""
+        if body.certificate or command_secret(body.curl):
+            power_only(request, users_mod._CONNECT)
         try:
             result, _ = curl_plan(body.curl, engine.secret_key, client=curl_client,
                                   certificate=body.client_certificate(), **body.paging())
@@ -1839,8 +1877,11 @@ def create_app(
         return out
 
     @app.post("/api/curl", dependencies=auth, status_code=202)
-    def load_curl(body: CurlLoadIn) -> dict[str, Any]:
+    def load_curl(body: CurlLoadIn, request: Request) -> dict[str, Any]:
         """Make a source from a curl command and load every page, in the background."""
+        if body.certificate or command_secret(body.curl) or (
+                store.source_exists(body.name) and holds_secret(store.get_source(body.name).config)):
+            power_only(request, users_mod._CONNECT)
         if body.mode not in ("replace", "append"):
             raise HTTPException(400, "mode must be replace or append")
         if not SOURCE_NAME.match(body.name):

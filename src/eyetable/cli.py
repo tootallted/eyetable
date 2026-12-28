@@ -471,24 +471,26 @@ def _directory():
 @users_app.command("add")
 def users_add(
     email: str,
-    role: Annotated[str, typer.Option(help="admin, operator or reader")] = "reader",
+    role: Annotated[str, typer.Option(help="super-admin, power-user, developer or read-only")] = "reader",
 ) -> None:
-    """Let someone sign in (or change their role). An admin belongs to every customer."""
-    from eyetable.users import UsersError
+    """Let someone sign in (or change their role). A super admin belongs to every customer."""
+    from eyetable.users import ROLE_NAMES, UsersError
 
     try:
         user = _directory().save_user(email, role)
     except UsersError as exc:
         raise typer.BadParameter(str(exc)) from None
-    console.print(f"{user['email']} is a{'n' if user['role'] == 'admin' else ''} {user['role']}")
+    console.print(f"{user['email']}: {ROLE_NAMES[user['role']]}")
 
 
 @users_app.command("list")
 def users_list() -> None:
     """Every user, their role and when they last signed in."""
+    from eyetable.users import ROLE_NAMES
+
     for u in _directory().users():
         seen = u["last_sign_in_at"].strftime("%Y-%m-%d %H:%M") + f" ({u['last_provider']})" if u["last_sign_in_at"] else "never signed in"
-        console.print(f"{u['email']:40} {u['role']:9} {seen}" + ("  DISABLED" if u["disabled"] else ""))
+        console.print(f"{u['email']:40} {ROLE_NAMES[u['role']]:12} {seen}" + ("  DISABLED" if u["disabled"] else ""))
 
 
 @users_app.command("remove")

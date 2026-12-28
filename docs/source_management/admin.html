@@ -70,12 +70,13 @@
   <section class="card" id="users-card" hidden>
     <h2>Users</h2>
     <p class="hint">Who may sign in (with Google, Microsoft or a password, using this address) and what they may do:
-      <b>Admin</b>: everything, including this page. <b>Operator</b>: load data and change sources.
-      <b>Reader</b>: look and query only. An admin belongs to every customer.
+      <b>Super admin</b>: everything, including this page. <b>Power user</b>: everything else, including saved passwords and
+      keys, destinations and deleting tables. <b>Developer</b>: load data, set keys and schedules, write models and views.
+      <b>Read-only</b>: look and query. A super admin belongs to every customer.
       A new user is emailed a temporary password, which they replace with their own the first time they sign in.</p>
     <form class="row" id="add-user">
       <input type="email" id="new-email" placeholder="name@example.com" required aria-label="Email address">
-      <select id="new-role" aria-label="Role"><option value="reader">Reader</option><option value="operator">Operator</option><option value="admin">Admin</option></select>
+      <select id="new-role" aria-label="Role"><option value="reader">Read-only</option><option value="operator">Developer</option><option value="power">Power user</option><option value="admin">Super admin</option></select>
       <button class="btn primary" type="submit">Add user</button>
     </form>
     <div class="table-wrap" id="users"></div>
@@ -141,7 +142,7 @@
   function load() {
     if (!token) { say('err', 'Sign in on the source management page first, then open Admin from there.'); return; }
     api('/api/session').then(function (me) {
-      $('who').textContent = (me.email || 'API token') + (me.role ? ' · ' + me.role : '');
+      $('who').textContent = (me.email || 'API token') + (me.role ? ' · ' + (me.role_name || me.role) : '');
     }, function () {});
     return api('/api/admin/users').then(function (d) {
       data = d;
@@ -149,7 +150,7 @@
       $('customers-card').hidden = false;
       render();
     }, function (err) {
-      say('err', err.status === 403 ? 'Only admins can see this page.' : err.status === 401
+      say('err', err.status === 403 ? 'Only super admins can see this page.' : err.status === 401
         ? 'Your sign-in has ended. Sign in again on the source management page.' : err.message);
     });
   }
@@ -169,7 +170,7 @@
     var head = el('tr', null, ['Email', 'Role', 'Customers', 'Password', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
     var rows = data.users.map(function (u) {
       var role = el('select', { 'aria-label': 'Role of ' + u.email }, data.roles.map(function (r) {
-        return el('option', { value: r, text: r.charAt(0).toUpperCase() + r.slice(1) });
+        return el('option', { value: r, text: data.role_names[r] || r, title: data.role_what[r] || '' });
       }));
       role.value = u.role;
       var save = el('button', { class: 'btn primary', type: 'button', text: 'Save' });
