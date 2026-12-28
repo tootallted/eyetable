@@ -165,6 +165,8 @@ def group_run_stats(run: Any) -> dict[str, Any]:
         "succeeded": sum(1 for r in results if r.get("status") == "succeeded"),
         "skipped": sum(1 for r in results if r.get("status") == "skipped"),
         "failed": sum(1 for r in results if r.get("status") == "failed"),
+        "held": sum(1 for r in results if r.get("status") == "held"),
+        "warnings": [(r.get("source", "?"), w) for r in results for w in r.get("warnings") or []],
         "seconds": (finished - run.started_at).total_seconds() if run.started_at else 0,
     }
 
@@ -175,8 +177,11 @@ def group_run_message(group_name: str, run: Any, how: str | None = None,
     zone = _zone(timezone)
     st = group_run_stats(run)
     outcome = STATUS_WORDS.get(run.status, run.status)
+    if st["warnings"]:  # it ran, but someone should know what changed
+        outcome += ", with something to look at"
     subject = f"eyetable: {group_name} {outcome}"
     counts = f"{st['succeeded']} succeeded" + (f", {st['failed']} failed" if st["failed"] else "") + \
+             (f", {st['held']} not loaded (see below)" if st["held"] else "") + \
              (f", {st['skipped']} skipped (hidden)" if st["skipped"] else "")
     facts = [
         ("Group", group_name),
@@ -190,11 +195,13 @@ def group_run_message(group_name: str, run: Any, how: str | None = None,
         ("Started by", how or TRIGGER_WORDS.get(run.trigger, run.trigger)),
         ("Run id", str(run.id)),
     ]
-    rows = [(r.get("source", "?"), r.get("status", "?"), int(r.get("tables") or 0), int(r.get("rows") or 0),
+    rows = [(r.get("source", "?"), "not loaded" if r.get("status") == "held" else r.get("status", "?"), int(r.get("tables") or 0), int(r.get("rows") or 0),
              r.get("load") or "", r.get("error") or "") for r in run.results or []]
 
     width = max(len(k) for k, _ in facts)
     text = [f"{k + ':':<{width + 1}} {v}" for k, v in facts]
+    if st["warnings"]:
+        text += ["", "Worth a look:"] + [f"  {source}: {w}" for source, w in st["warnings"]]
     if rows:
         text += ["", "By source:"]
         for source, status, tables, n, load, error in rows:
@@ -216,6 +223,9 @@ def group_run_message(group_name: str, run: Any, how: str | None = None,
         f'<h2 style="margin:0 0 12px;font-size:18px">{e(group_name)}: '
         f'<span style="color:{color}">{e(outcome)}</span></h2>'
         f'<table style="border-collapse:collapse;margin-bottom:16px">{fact_rows}</table>'
+        + ('<h3 style="margin:0 0 6px;font-size:15px;color:#9a6700">Worth a look</h3><ul style="margin:0 0 16px;padding-left:20px">'
+           + "".join(f'<li style="margin-bottom:6px"><strong>{e(source)}</strong>: {e(w)}</li>' for source, w in st["warnings"])
+           + "</ul>" if st["warnings"] else "")
         + (f'<table style="border-collapse:collapse;font-size:13px"><tr>'
            + "".join(f"<th {cell}>{h}</th>" for h in ("Source", "Status", "Tables", "Rows", "Load", "Error"))
            + f"</tr>{source_rows}</table>" if rows else "")

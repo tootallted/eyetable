@@ -70,7 +70,7 @@ def prepare(pairs: list[tuple[str, str]]) -> tuple[Prepared, str | None]:
         raise ConnectionError_(f"a Dynamics connection has no setting called {', '.join(unknown)}")
     blank = [k.strip() for k, v in pairs if re.fullmatch(r"\s*<.*>\s*", v)]
     if blank:
-        raise ConnectionError_(f"fill in {', '.join(blank)}: it still has the example in angle brackets")
+        raise ConnectionError_(f"fill in {', '.join(blank)} (the example in angle brackets is still there)")
     kind = _KINDS.get(given.get("dynamics", "").lower())
     if kind is None:
         raise ConnectionError_("say which: Dynamics=BusinessCentral or Dynamics=365")

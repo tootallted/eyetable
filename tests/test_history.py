@@ -247,7 +247,7 @@ def test_an_empty_or_failed_full_load_flags_nothing(engine, store, crm):
     engine.reload_source("crm")
     source_sql(crm, "DELETE FROM accounts;")
     [r] = engine.reload_source("crm")
-    assert r.status == "failed" and "no rows" in r.error
+    assert r.status == "held" and r.error is None and "no rows" in r.note
     source_sql(crm, "INSERT INTO accounts VALUES (1, 'Ada', 'Rome'), (1, 'Ada', 'Oslo');")
     [r] = engine.reload_source("crm")
     assert r.status == "failed"
