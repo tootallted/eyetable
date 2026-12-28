@@ -10,7 +10,7 @@ from rich.table import Table
 
 from eyetable.config import load_settings
 from eyetable.connectors.postman import import_postman, parse_pagination_option
-from eyetable.credentials import env_ref
+from eyetable.credentials import KEY_SETTING, OLD_KEY_SETTING, env_ref, env_refs, key_ring, own_setting
 from eyetable.engine import Engine
 from eyetable.store import CoreStore
 
@@ -19,6 +19,9 @@ source_app = typer.Typer(help="Register and manage data sources.", no_args_is_he
 app.add_typer(source_app, name="source")
 users_app = typer.Typer(help="Who may sign in to the source management page, and their role.", no_args_is_help=True)
 app.add_typer(users_app, name="users")
+secrets_app = typer.Typer(help="The key stored secrets are encrypted with, and the settings sources may use.",
+                          no_args_is_help=True)
+app.add_typer(secrets_app, name="secrets")
 console = Console()
 
 
@@ -30,6 +33,11 @@ def _engine() -> Engine:
 def _fail(message: str) -> None:
     console.print(f"[red]error:[/red] {message}")
     raise typer.Exit(1)
+
+
+def _usable(config: dict) -> list[str]:
+    """The settings a command typed on the server names, to approve for sources (never eyetable's own)."""
+    return [n for n in env_refs(config) if not own_setting(n)]
 
 
 def _pairs(items: list[str] | None, what: str) -> dict[str, str]:
@@ -80,7 +88,7 @@ def add_db(
     if schema:
         config["schemas"] = schema
     try:
-        _engine().add_source(name, "database", config, replace=replace)
+        _engine().add_source(name, "database", config, replace=replace, approve_env=_usable(config))
     except Exception as exc:
         _fail(str(exc))
     console.print(f"connected and registered database source [bold]{name}[/bold]")
@@ -117,7 +125,9 @@ def add_postman(
                 _fail(f"--paginate {item!r}: {exc}")
             config["pagination"][key] = settings
     try:
-        _engine().add_source(name, "postman", config, replace=replace)
+        _engine().add_source(name, "postman", config, replace=replace,
+                             approve_env=[*_usable({"names": [env_ref(n) for n in secrets]}),
+                                          *_usable(config["variables"])])
     except Exception as exc:
         if secrets:
             console.print("set these before registering: " + ", ".join(secrets))
@@ -261,6 +271,12 @@ def serve(
     max_mb = os.environ.get("EYETABLE_MAX_UPLOAD_MB")
     store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
     store.init()
+    from eyetable import vault
+
+    vault.note_served(store, key_ring())
+    for source, names in vault.refused_env(store).items():
+        console.print(f"[yellow]note:[/yellow] source {source} can't load: it uses {', '.join(names)}, which sources may not "
+                      "(see eyetable secrets status)")
     from eyetable.keys import keep_history_for_keyed
 
     turned_on, left = keep_history_for_keyed(store)  # every table with a natural key keeps history
@@ -313,7 +329,7 @@ def serve(
             store,
             os.environ.get("GOOGLE_CLIENT_ID"),
             os.environ.get("GOOGLE_CLIENT_SECRET"),
-            os.environ.get("EYETABLE_SECRET_KEY"),
+            key_ring(),
         ),
     )
     console.print(f"source management: [bold]http://{host}:{port}/source_management/[/bold]")
@@ -331,6 +347,96 @@ def serve(
     app_.state.group_runner.start()  # scheduled group runs happen inside this process
     console.print("scheduler: running (checks for due groups every 30 s)")
     uvicorn.run(app_, host=host, port=port)
+
+
+@secrets_app.command("status")
+def secrets_status() -> None:
+    """How many stored secrets each key opens, and the settings sources may use. Shows no secrets."""
+    from eyetable import vault
+
+    store = _engine().store
+    keys = key_ring()
+    if not keys:
+        _fail(f"{KEY_SETTING} is not set (.env)")
+    table = Table("stored in", "current key", "old key", "unreadable")
+    rows = vault.survey(store, keys)
+    for r in rows:
+        table.add_row(r["where"], str(r["current"]), str(r["old"]), str(r["unreadable"]))
+    console.print(table)
+    if any(r["old"] for r in rows):
+        console.print("some secrets still need the old key: restart eyetable, then run [bold]eyetable secrets rotate[/bold]")
+    elif "," in keys and not any(r["unreadable"] for r in rows):
+        console.print(f"nothing needs the old key any more: delete the {OLD_KEY_SETTING} line from .env")
+    console.print("settings sources may use: " + (", ".join(sorted(store.approved_env())) or "none"))
+    for source, names in vault.refused_env(store).items():
+        console.print(f"[yellow]refused:[/yellow] {source} uses {', '.join(names)}")
+
+
+@secrets_app.command("new-key")
+def secrets_new_key() -> None:
+    """Put a new encryption key in .env, keeping the present one as the old key. Step 1 of replacing it."""
+    import os
+
+    from cryptography.fernet import Fernet
+
+    from eyetable import vault
+    from eyetable.config import env_file, replace_in_env
+
+    store = _engine().store  # reads .env
+    keys = key_ring()
+    if not keys:
+        _fail(f"{KEY_SETTING} is not set (.env), so there is no key to replace")
+    rows = vault.survey(store, keys)
+    if any(r["old"] for r in rows):
+        _fail("the last replacement isn't finished: restart eyetable and run eyetable secrets rotate first")
+    path = env_file()
+    if path is None:
+        _fail(f"there is no .env file; set {KEY_SETTING} to a new key and {OLD_KEY_SETTING} to the present one by hand")
+    try:
+        # the old key goes in first: if writing stops halfway, nothing is lost
+        replace_in_env(path, KEY_SETTING, os.environ[KEY_SETTING],
+                       {OLD_KEY_SETTING: os.environ[KEY_SETTING], KEY_SETTING: Fernet.generate_key().decode()})
+    except (ValueError, OSError) as exc:
+        _fail(str(exc))
+    console.print(f"a new {KEY_SETTING} is in {path}; the one before it is now {OLD_KEY_SETTING}. Both open what's stored.\n"
+                  "1. Copy the new key somewhere safe, such as a password manager. Keep the old one too: backups need it.\n"
+                  "2. Restart eyetable.\n"
+                  "3. Run [bold]eyetable secrets rotate[/bold].")
+
+
+@secrets_app.command("rotate")
+def secrets_rotate(
+    force: Annotated[bool, typer.Option(help="Don't check that the server has been restarted with the new key.")] = False,
+) -> None:
+    """Encrypt every stored secret again with the current key. All of them or none. Step 2 of replacing it."""
+    from eyetable import vault
+
+    try:
+        done = vault.rotate(_engine().store, key_ring(), force=force)
+    except ValueError as exc:
+        _fail(str(exc))
+    console.print(f"{done} secret{'s' if done != 1 else ''} encrypted again with the current key")
+    if "," in (key_ring() or ""):
+        console.print(f"eyetable no longer needs the old key: delete the {OLD_KEY_SETTING} line from .env. Keep a copy of "
+                      "the old key for as long as you keep database backups made before today.")
+
+
+@secrets_app.command("allow")
+def secrets_allow(names: Annotated[list[str], typer.Argument(help="Environment settings, such as CRM_DB_PASSWORD.")]) -> None:
+    """Let sources use these settings as ${NAME}. A source can send them to wherever it points."""
+    try:
+        _engine().store.approve_env(names)
+    except ValueError as exc:
+        _fail(str(exc))
+    console.print(f"sources may use {', '.join(names)}")
+
+
+@secrets_app.command("disallow")
+def secrets_disallow(name: str) -> None:
+    """Stop sources using a setting. Ones that use it fail until it's allowed again."""
+    if not _engine().store.disallow_env(name):
+        _fail(f"{name} wasn't allowed")
+    console.print(f"sources may no longer use {name}")
 
 
 @app.command()

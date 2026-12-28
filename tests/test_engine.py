@@ -73,7 +73,7 @@ def test_failed_replace_keeps_previous_table(store, source_db):
 
 def test_secrets_resolved_only_at_connect_time(store, source_db):
     engine = Engine(store, environ={"CRM_URL": source_db})
-    engine.add_source("crm", "database", {"url": "${CRM_URL}"})
+    engine.add_source("crm", "database", {"url": "${CRM_URL}"}, approve_env=["CRM_URL"])
     assert store.get_source("crm").config == {"url": "${CRM_URL}"}
     assert len(engine.discover("crm")) == 3
 
@@ -105,7 +105,7 @@ def test_postman_source_end_to_end(store, collection, environment):
     config, secrets = import_postman("shop", collection, environment)
     env = {name: "secret" for name in secrets}
     engine = Engine(store, factory, environ=env)
-    engine.add_source("shop", "postman", config)
+    engine.add_source("shop", "postman", config, approve_env=secrets)
 
     engine.discover("shop")
     results = engine.ingest("shop")

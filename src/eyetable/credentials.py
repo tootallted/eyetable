@@ -2,14 +2,42 @@
 
 Source configs are stored in the core database with the references intact, so a
 password or API key only ever lives in the environment (or a .env file).
+
+A source can only use the settings approved for sources (CoreStore.approved_env), and
+never eyetable's own (OWN_SETTINGS): a source sends what it holds to wherever it
+points, so one that could name EYETABLE_SECRET_KEY could give it away.
 """
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+KEY_SETTING = "EYETABLE_SECRET_KEY"
+OLD_KEY_SETTING = "EYETABLE_SECRET_KEY_OLD"  # keys used before it, comma-separated: they still open stored secrets
+
+# eyetable's own settings: no source may use them, approved or not. Every setting the code reads
+# must be here (tests/test_vault.py checks).
+OWN_SETTINGS = frozenset({
+    KEY_SETTING, OLD_KEY_SETTING, "EYETABLE_DATABASE_URL", "EYETABLE_META_SCHEMA", "EYETABLE_DATA_SCHEMA",
+    "EYETABLE_QUERY_DATABASE_URL", "EYETABLE_QUERY_TIMEOUT_S", "EYETABLE_AUTHOR_DATABASE_URL", "EYETABLE_VIEWS_SCHEMA",
+    "EYETABLE_API_TOKEN", "EYETABLE_CORS_ORIGINS", "EYETABLE_HOOK_KEY", "EYETABLE_ALLOWED_USERS",
+    "EYETABLE_GOOGLE_SIGNIN_CLIENT_ID", "EYETABLE_MS_CLIENT_ID", "EYETABLE_MS_TENANT_ID", "EYETABLE_ENTRA_CLIENT_ID",
+    "EYETABLE_SESSION_HOURS", "EYETABLE_MAX_UPLOAD_MB", "EYETABLE_FILE_FOLDERS", "EYETABLE_SMTP_HOST",
+    "EYETABLE_SMTP_PORT", "EYETABLE_SMTP_USER", "EYETABLE_SMTP_PASSWORD", "EYETABLE_SMTP_FROM",
+    "EYETABLE_SMTP_SECURITY", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET",
+})
+
+
+def own_setting(name: str) -> bool:
+    return name.upper() in OWN_SETTINGS  # Windows doesn't tell EYETABLE_x from eyetable_x
+
+
+class SecretNotAllowedError(ValueError):
+    """A source names a setting it may not use."""
 
 
 class MissingSecretError(KeyError):
@@ -25,9 +53,30 @@ def env_ref(name: str) -> str:
     return "${" + name + "}"
 
 
-def resolve_env(value: Any, environ: Mapping[str, str] | None = None) -> Any:
-    """Return a copy of `value` with every `${NAME}` replaced from `environ`."""
+def env_refs(value: Any) -> set[str]:
+    """Every NAME that `value` refers to as `${NAME}`."""
+    if isinstance(value, str):
+        return set(_ENV_REF.findall(value))
+    if isinstance(value, dict):
+        return set().union(*(env_refs(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(*(env_refs(v) for v in value))
+    return set()
+
+
+def resolve_env(value: Any, environ: Mapping[str, str] | None = None, allowed: Collection[str] = ()) -> Any:
+    """Return a copy of `value` with every `${NAME}` replaced from `environ`. Each name must be in
+    `allowed` (the settings approved for sources), and not one of eyetable's own."""
     environ = os.environ if environ is None else environ
+    names = env_refs(value)
+    own = sorted(n for n in names if own_setting(n))
+    if own:
+        raise SecretNotAllowedError(f"{', '.join(own)} {'is' if len(own) == 1 else 'are'} eyetable's own, so a source can't use "
+                                    f"{'it' if len(own) == 1 else 'them'}")
+    refused = sorted(n for n in names if n not in allowed)
+    if refused:
+        raise SecretNotAllowedError(f"{', '.join(refused)} {'is' if len(refused) == 1 else 'are'}n't approved for sources to use; "
+                                    f"on the eyetable server, run: eyetable secrets allow {' '.join(refused)}")
     missing: set[str] = set()
 
     def sub(match: re.Match) -> str:
@@ -64,30 +113,39 @@ class SecretKeyError(ValueError):
     pass
 
 
-def _fernet(key: str | None):
-    from cryptography.fernet import Fernet
+def key_ring(environ: Mapping[str, str] | None = None) -> str | None:
+    """The key secrets are encrypted with, then any older ones that still open them: "new,old"."""
+    environ = os.environ if environ is None else environ
+    key = (environ.get(KEY_SETTING) or "").strip()
+    old = [k.strip() for k in (environ.get(OLD_KEY_SETTING) or "").split(",") if k.strip()]
+    return ",".join([key, *(k for k in old if k != key)]) if key else None
 
-    if not key:
+
+def fernet(keys: str | None):
+    """Encrypts with the first of `keys` (see key_ring), and opens what any of them encrypted."""
+    from cryptography.fernet import Fernet, MultiFernet
+
+    if not keys:
         raise SecretKeyError("EYETABLE_SECRET_KEY is not set (.env), so secrets can't be encrypted or read")
-    return Fernet(key.encode())
+    return MultiFernet([Fernet(k.strip().encode()) for k in keys.split(",")])
 
 
 def encrypt_secret(value: str, key: str | None) -> str:
-    return ENC_PREFIX + _fernet(key).encrypt(value.encode()).decode()
+    return ENC_PREFIX + fernet(key).encrypt(value.encode()).decode()
 
 
 def decrypt_secrets(value: Any, key: str | None) -> Any:
     """A copy of `value` with every encrypted string decrypted."""
     from cryptography.fernet import InvalidToken
 
-    fernet = None
+    opener = None
 
     def walk(v: Any) -> Any:
-        nonlocal fernet
+        nonlocal opener
         if isinstance(v, str) and v.startswith(ENC_PREFIX):
-            fernet = fernet or _fernet(key)
+            opener = opener or fernet(key)
             try:
-                return fernet.decrypt(v[len(ENC_PREFIX):].encode()).decode()
+                return opener.decrypt(v[len(ENC_PREFIX):].encode()).decode()
             except InvalidToken:
                 raise SecretKeyError("a stored secret can't be decrypted (EYETABLE_SECRET_KEY changed?)") from None
         if isinstance(v, dict):

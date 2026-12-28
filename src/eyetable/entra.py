@@ -24,7 +24,7 @@ import struct
 import threading
 from typing import Any, Callable
 
-from cryptography.fernet import Fernet
+from eyetable.credentials import fernet
 
 DEFAULT_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
 SQL_COPT_SS_ACCESS_TOKEN = 1256
@@ -98,7 +98,7 @@ class EntraTokens:
                  app_factory: Callable[..., Any] | None = None):
         self.store = store
         self.client_id = client_id or DEFAULT_CLIENT_ID
-        self._fernet = Fernet(secret_key.encode()) if secret_key else None
+        self._fernet = fernet(secret_key) if secret_key else None
         self._app_factory = app_factory
         self._lock = threading.Lock()
         self._flows: dict[str, dict[str, Any]] = {}
