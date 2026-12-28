@@ -42,6 +42,7 @@ from eyetable.types import infer_columns, merge_kinds
 JSONType = sa.JSON().with_variant(JSONB(), "postgresql")
 
 ID_COLUMN = "ET_id"
+CUBE_PREFIX = "et_cube_"  # models' kept totals (cubes.py)
 TIMESTAMP_COLUMN = "ET_timestamp"
 SOURCE_COLUMN = "ET_source"
 RUN_ID_COLUMN = "ET_run_id"
@@ -377,9 +378,37 @@ class CoreStore(PeopleTables):
             sa.Column("api_enabled", sa.Boolean),  # its rows at GET /api/models/<name>/rows?key=...
             sa.Column("api_key", sa.Text),  # that key, encrypted
             sa.Column("api_query", JSONType),  # what it returns: {dimensions, measures}, as picked in the model window
+            sa.Column("limit_by", JSONType),  # the columns people's row limits are set on (model_access)
             sa.Column("created_by", sa.String(254)),
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # Which rows of a model each person sees: [{field: [values] or null for all}, ...]; a row is
+        # seen if any one of them lets it through. Nobody here (but power users) sees no rows.
+        self.model_access = sa.Table(
+            "model_access",
+            self.metadata,
+            sa.Column("model", sa.String(63), primary_key=True),
+            sa.Column("email", sa.String(254), primary_key=True),
+            sa.Column("rules", JSONType, nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # Each model's kept totals (cubes.py): where they are, and how they were made.
+        self.model_fast = sa.Table(
+            "model_fast",
+            self.metadata,
+            sa.Column("model", sa.String(63), primary_key=True),
+            sa.Column("enabled", sa.Boolean, nullable=False),
+            sa.Column("keep", JSONType),  # columns to keep totals by, whatever their number of values
+            sa.Column("sql", sa.Text),  # the model's, when they were made
+            sa.Column("destination", sa.String(40)),
+            sa.Column("state", sa.String(16)),  # working, ready or failed
+            sa.Column("problem", sa.Text),
+            sa.Column("stale", sa.Boolean, nullable=False),
+            sa.Column("cube", JSONType),
+            sa.Column("built_at", UTCDateTime()),
+            sa.Column("built_run", sa.BigInteger),  # the last run whose rows are in them
+            sa.Column("took_ms", sa.BigInteger),
         )
         # One row at most: the Microsoft Entra sign-ins database connections use
         # (MSAL's token cache, encrypted; see entra.py).
@@ -924,7 +953,7 @@ class CoreStore(PeopleTables):
             conn.execute(sa.insert(self.models).values(  # its API (switch and key) stays as it was
                 name=name, destination=destination, sql=sql, created_by=old.created_by if old else created_by,
                 api_enabled=old.api_enabled if old else False, api_key=old.api_key if old else None,
-                api_query=old.api_query if old else None,
+                api_query=old.api_query if old else None, limit_by=old.limit_by if old else None,
                 created_at=old.created_at if old else now, updated_at=now))
 
     def set_model_api(self, name: str, enabled: bool, key_encrypted: str | None, query: dict[str, Any] | None) -> None:
@@ -935,6 +964,77 @@ class CoreStore(PeopleTables):
     def delete_model(self, name: str) -> None:
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.models).where(self.models.c.name == name))
+            conn.execute(sa.delete(self.model_access).where(self.model_access.c.model == name))
+        self.delete_model_fast(name)
+
+    def set_model_limits(self, name: str, fields: list[str]) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.models).where(self.models.c.name == name).values(limit_by=fields or None, updated_at=_now()))
+
+    def model_rules(self, name: str) -> dict[str, list[dict[str, Any]]]:
+        """Each person's row limits on a model."""
+        c = self.model_access.c
+        with self.db.connect() as conn:
+            return {r.email: r.rules for r in conn.execute(sa.select(self.model_access).where(c.model == name).order_by(c.email))}
+
+    def models_for(self, email: str) -> set[str]:
+        """The models someone was given rows of."""
+        c = self.model_access.c
+        with self.db.connect() as conn:
+            return {r.model for r in conn.execute(sa.select(self.model_access).where(c.email == email.strip().lower())) if r.rules}
+
+    def save_model_rules(self, name: str, email: str, rules: list[dict[str, Any]]) -> None:
+        email, c = email.strip().lower(), self.model_access.c
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.model_access).where(c.model == name, c.email == email))
+            if rules:
+                conn.execute(sa.insert(self.model_access).values(model=name, email=email, rules=rules, updated_at=_now()))
+
+    def forget_person(self, email: str) -> None:
+        """Take away what someone was given here by name, so adding them again starts from nothing."""
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.model_access).where(self.model_access.c.email == email.strip().lower()))
+
+    def list_model_fast(self) -> list[Any]:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.model_fast)).all()
+
+    def get_model_fast(self, name: str) -> Any:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.model_fast).where(self.model_fast.c.model == name)).first()
+
+    def save_model_fast(self, name: str, **values: Any) -> None:
+        t = self.model_fast
+        with self.db.begin() as conn:
+            if not conn.execute(sa.update(t).where(t.c.model == name).values(**values)).rowcount:
+                conn.execute(sa.insert(t).values(**{"model": name, "enabled": True, "stale": False, **values}))
+
+    def stale_models(self) -> None:
+        """Every model's totals are worked out again: something other than a load may have changed its tables."""
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.model_fast).values(stale=True))
+
+    def delete_model_fast(self, name: str) -> None:
+        kept = self.get_model_fast(name)
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.model_fast).where(self.model_fast.c.model == name))
+        if kept is not None:
+            self.drop_cube_tables(p["name"] for p in (kept.cube or {}).get("parts", []))
+
+    def drop_cube_tables(self, names: Iterable[str]) -> None:
+        with self.db.begin() as conn:
+            for name in names:
+                if name.startswith(CUBE_PREFIX):
+                    conn.execute(sa.text(f"DROP TABLE IF EXISTS {self.qualified(self.ref(self.meta_schema, name))}"))
+
+    def last_good_run(self, sources: set[str] | None) -> int:
+        """The last run that loaded something: of these sources, or (None) of any."""
+        c = self.runs.c
+        query = sa.select(sa.func.max(c.id)).where(c.status == "succeeded")
+        if sources is not None:
+            query = query.where(c.source.in_(sorted(sources)))
+        with self.db.connect() as conn:
+            return conn.execute(query).scalar() or 0
 
     # -- jump boxes (jumpbox.py) ----------------------------------------------
 
@@ -1749,7 +1849,7 @@ class CoreStore(PeopleTables):
     def is_work_table(table: str) -> bool:
         """eyetable's in-between tables (staging, incoming rows), which get no view."""
         name = table.rsplit(".", 1)[-1]
-        return name.endswith(("__stg", "__incoming")) or name.startswith("et_reorder_")
+        return name.endswith(("__stg", "__incoming")) or name.startswith(("et_reorder_", CUBE_PREFIX))
 
     def as_of_function(self, table: str) -> str:
         """On SQL Server, the ref of a history table's as-of function: dbo.parts__data_as_of. Postgres has

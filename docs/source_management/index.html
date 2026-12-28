@@ -701,6 +701,17 @@
   .from-box { padding: 10px 14px; }
   .from-box .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   #audit-list { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
+  .lim, .mx-more { flex-basis: 100%; display: grid; gap: 10px; }
+  .lim[hidden] { display: none; }
+  .mx-more ul { margin: 6px 0; padding-left: 18px; }
+  .mx-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .lim-p { border-top: 1px solid var(--border); padding-top: 8px; display: grid; gap: 8px; }
+  .lim-line { display: flex; flex-wrap: wrap; gap: 12px; }
+  .lim-line fieldset { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; min-width: 180px; max-width: 100%; }
+  .lim-line label { display: block; font-size: 13px; }
+  .lim-v { max-height: 190px; overflow: auto; margin-top: 4px; }
+  .lim-e { display: grid; gap: 8px; }
+  .warn-t { font-size: 12.5px; color: var(--warn, #8a5a00); }
   pre.plain-text { font: 12.5px/1.55 var(--mono); white-space: pre; overflow: auto; margin: 10px 0 0; }
   .tbl-cols .t { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
   .dock-tables .none { padding: 8px 14px; color: var(--muted); }
@@ -4235,15 +4246,18 @@
       var out = el('div', { class: 'mx-out' });
       box.appendChild(el('div', { class: 'mx' }, [
         el('div', { class: 'mx-head' }, [el('h3', { text: 'Model ' + m.name }), el('span', { class: 'muted', text: 'on ' + m.destination }),
-          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, fromButton({ model: m.name }, 'Where from'), edit, drop]),
+          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, m.sql === null ? null : fromButton({ model: m.name }, 'Where from'), edit, drop]),
         m.problem ? banner('err', 'This model can\u2019t be used now: ' + m.problem) : null,
         el('div', { class: 'mx-tables', text: m.tables.map(function (t) {
           return t.label + (t.alias !== t.label ? ' (' + t.alias + ')' : '') + ': each row counted once by ' + (t.key_kind === 'all columns' ? 'all its columns' : t.row_key.join(', '));
         }).join(' \u00b7 ') }),
-        modelApi(m),
+        modelFast(m),
+        document.body.classList.contains('role-reader') || document.body.classList.contains('role-operator') ? null : modelLimits(m),
+        m.sql === null ? null : modelApi(m),
         modelFields(m, picks),
         out
       ]));
+      if (m.sql === null) { edit.hidden = true; drop.hidden = true; }  // given some of its rows, not its tables
       showSys.addEventListener('change', function () { picks.system = showSys.checked; renderModelExplorer(m); });
       run.addEventListener('click', function () { runModel(m, picks, out, run); });
       edit.addEventListener('click', function () {
@@ -4324,6 +4338,149 @@
       return box;
     }
 
+    // Its totals, worked out after each load, so a report doesn't add up every row each time (cubes.py)
+    function modelFast(m) {
+      var f = m.fast || {}, box = el('div', { class: 'mx-api' }, [el('span', { class: 'lbl', text: 'Speed' })]);
+      var say = !f.enabled ? 'Off: every question adds up the real rows.'
+        : f.state === 'failed' ? 'Its totals couldn\u2019t be worked out, so every question adds up the real rows. ' + (f.problem || '')
+        : f.state === 'ready' ? 'Totals ready, as of ' + fmtTime(f.built_at) + '.'
+        : f.built_at ? 'Refreshing its totals; until then they\u2019re as of ' + fmtTime(f.built_at) + '.'
+        : 'Working out its totals. Questions use the real rows until they\u2019re ready.';
+      box.appendChild(el('span', { class: f.state === 'failed' && f.enabled ? 'err' : 'muted', text: say }));
+      if (m.sql === null || document.body.classList.contains('role-reader')) return box;
+      var send = function (body, btn) {
+        btn.disabled = true;
+        api('/api/models/' + encodeURIComponent(m.name) + '/fast', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) })
+          .then(function (r) { m.fast = r; box.replaceWith(modelFast(m)); }, function (err) { btn.disabled = false; box.appendChild(el('span', { class: 'err', text: err.message })); });
+      };
+      var now = el('button', { type: 'button', class: 'btn small change', text: 'Refresh now' });
+      now.addEventListener('click', function () { send({}, now); });
+      var flip = el('button', { type: 'button', class: 'btn small change', text: f.enabled ? 'Turn off' : 'Turn on' });
+      flip.addEventListener('click', function () { send({ enabled: !f.enabled }, flip); });
+      if (f.enabled) box.appendChild(now);
+      box.appendChild(flip);
+      if (f.enabled && f.by && f.by.length) {
+        var keep = el('input', { type: 'text', value: (f.keep || []).join(', '), placeholder: 'another column, comma-separated', 'aria-label': 'Also keep totals by', spellcheck: 'false' });
+        var save = el('button', { type: 'button', class: 'btn small change', text: 'Save' });
+        save.addEventListener('click', function () { send({ keep: keep.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean) }, save); });
+        box.appendChild(el('details', { class: 'mx-more' }, [el('summary', { text: 'What\u2019s fast' }),
+          el('ul', null, f.by.map(function (b) { return el('li', { text: b.table + '\u2019s numbers, by any of: ' + b.columns.join(', ') + ' (' + plural(b.rows, 'row') + ' kept)' }); })
+            .concat((f.left_out || []).map(function (t) { return el('li', { text: t + '.' }); }))),
+          el('p', { class: 'hint', text: 'Anything else is counted from the real rows the first time it\u2019s asked, then kept until the next load.' }),
+          el('div', { class: 'mx-line' }, [el('span', { text: 'Also keep totals by' }), keep, save])]));
+      }
+      return box;
+    }
+
+    // Which rows each person sees, by the columns chosen for this model (power users and super admins only)
+    function modelLimits(m) {
+      var box = el('div', { class: 'mx-api' }, [el('span', { class: 'lbl', text: 'Rows' })]);
+      var by = m.limit_by || [];
+      var open = el('button', { type: 'button', class: 'btn small', text: by.length ? 'Who sees what' : 'Limit rows by person' });
+      box.appendChild(el('span', { class: 'muted', text: by.length ? 'Each person sees only the rows they\u2019re given, by ' + by.join(' and ') + '. Power users and super admins see every row.'
+        : 'Everyone who can open this model sees every row.' }));
+      box.appendChild(open);
+      var panel = el('div', { class: 'lim', hidden: '' });
+      box.appendChild(panel);
+      open.addEventListener('click', function () {
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) load();
+      });
+      var path = '/api/models/' + encodeURIComponent(m.name) + '/limits';
+      function fail(err) { clear(panel).appendChild(el('span', { class: 'err', text: err.message })); }
+      function load() { panel.textContent = 'Loading\u2026'; api(path).then(render, fail); }
+
+      function render(r) {
+        clear(panel);
+        var picks = r.fields.slice(), chips = el('div', { class: 'mx-line' }), add = el('select', { 'aria-label': 'Add a column to limit rows by' });
+        add.appendChild(el('option', { value: '', text: 'Add a column\u2026' }));
+        m.fields.forEach(function (f) { if (!f.hidden && !f.system && picks.indexOf(f.name) < 0) add.appendChild(el('option', { value: f.name, text: f.name })); });
+        var saveFields = function (next) {
+          var given = r.people.some(function (p) { return p.rules.length; });
+          if (given && !confirm('Changing the columns clears the rows people were given on this model. Go on?')) { add.value = ''; return; }
+          api(path, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ fields: next }) }).then(function (x) { m.limit_by = x.fields; render(x); }, fail);
+        };
+        chips.appendChild(el('span', { text: 'Limit by' }));
+        picks.forEach(function (n) {
+          var b = el('button', { type: 'button', class: 'hash', text: n + ' \u00d7', title: 'Stop limiting by ' + n });
+          b.addEventListener('click', function () { saveFields(picks.filter(function (x) { return x !== n; })); });
+          chips.appendChild(b);
+        });
+        add.addEventListener('change', function () { if (add.value) saveFields(picks.concat([add.value])); });
+        chips.appendChild(add);
+        panel.appendChild(chips);
+        if (r.problem) panel.appendChild(el('span', { class: 'err', text: r.problem }));
+        if (!picks.length) return;
+        if (!r.people.length) { panel.appendChild(el('span', { class: 'muted', text: 'There\u2019s nobody to give rows to yet: a super admin adds developers and read-only people under Users.' })); return; }
+        r.people.forEach(function (p) { panel.appendChild(person(r, p)); });
+      }
+
+      var show = function (v) { return v === null ? '(blank)' : String(v); };
+      function said(r, rules) {
+        return !rules.length ? 'no rows' : rules.map(function (u) {
+          return r.fields.map(function (f) { return f + ': ' + (u[f] === null ? 'any' : u[f].map(show).join(', ')); }).join('; ');
+        }).join('  or  ');
+      }
+
+      function person(r, p) {
+        var edit = el('button', { type: 'button', class: 'btn small', text: 'Change' });
+        var row = el('div', { class: 'lim-p' }, [el('div', { class: 'mx-line' }, [el('strong', { text: p.email }), el('span', { class: 'muted', text: 'sees ' + said(r, p.rules) }), edit])]);
+        if (p.sees_tables) row.appendChild(el('span', { class: 'warn-t', text: 'They can also open this model\u2019s tables, which aren\u2019t limited. To hold them to these rows, take the tables\u2019 tags away from them under Users.' }));
+        edit.addEventListener('click', function () { edit.hidden = true; row.appendChild(editor(r, p)); });
+        return row;
+      }
+
+      // One or more lines, each a set of ticks per column; a row is seen if any line lets it through
+      function editor(r, p) {
+        var lines = p.rules.length ? p.rules.map(function (u) { return Object.assign({}, u); }) : [{}];
+        r.fields.forEach(function (f) { lines.forEach(function (u) { if (!(f in u)) u[f] = []; }); });
+        var out = el('div', { class: 'lim-e' });
+        function draw() {
+          clear(out);
+          lines.forEach(function (u, n) {
+            if (n) out.appendChild(el('div', { class: 'muted', text: 'or' }));
+            out.appendChild(el('div', { class: 'lim-line' }, r.fields.map(function (f, i) {
+              var values = [];
+              r.values.forEach(function (v) { if (values.indexOf(v[i]) < 0) values.push(v[i]); });
+              (u[f] || []).forEach(function (v) { if (values.indexOf(v) < 0) values.push(v); });
+              var all = el('input', { type: 'checkbox' });
+              all.checked = u[f] === null;
+              all.addEventListener('change', function () { u[f] = all.checked ? null : []; draw(); });
+              var find = el('input', { type: 'search', placeholder: 'Find', 'aria-label': 'Find a value of ' + f });
+              var list = el('div', { class: 'lim-v' }, values.map(function (v) {
+                var c = el('input', { type: 'checkbox' });
+                c.checked = u[f] === null || u[f].indexOf(v) >= 0;
+                c.disabled = u[f] === null;
+                c.addEventListener('change', function () { u[f] = c.checked ? u[f].concat([v]) : u[f].filter(function (x) { return x !== v; }); });
+                return el('label', null, [c, ' ' + show(v)]);
+              }));
+              find.addEventListener('input', function () {
+                Array.prototype.forEach.call(list.children, function (x) { x.hidden = x.textContent.toLowerCase().indexOf(find.value.trim().toLowerCase()) < 0; });
+              });
+              return el('fieldset', null, [el('legend', { text: f }), el('label', null, [all, ' All, now and later']), values.length > 12 ? find : null, list]);
+            })));
+          });
+          var more = el('button', { type: 'button', class: 'btn small', text: 'Add another set', title: 'They see a row if any one set lets it through' });
+          more.addEventListener('click', function () { var u = {}; r.fields.forEach(function (f) { u[f] = []; }); lines.push(u); draw(); });
+          var save = el('button', { type: 'button', class: 'btn small primary', text: 'Save' }), none = el('button', { type: 'button', class: 'btn small', text: 'No rows' });
+          var send = function (rules) {
+            api(path + '/' + encodeURIComponent(p.email), { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ rules: rules }) }).then(load, function (err) { out.appendChild(el('span', { class: 'err', text: err.message })); });
+          };
+          save.addEventListener('click', function () {
+            var bad = lines.filter(function (u) { return r.fields.some(function (f) { return u[f] !== null && !u[f].length; }); });
+            if (bad.length) { out.appendChild(el('span', { class: 'err', text: 'Tick something under each column, or All. No rows takes everything away.' })); return; }
+            send(lines);
+          });
+          none.addEventListener('click', function () { send([]); });
+          out.appendChild(el('div', { class: 'mx-line' }, [save, more, none]));
+          if (r.more) out.appendChild(el('span', { class: 'hint', text: 'There are more values than fit here; the first 10,000 combinations are shown.' }));
+        }
+        draw();
+        return out;
+      }
+      return box;
+    }
+
     function modelFields(m, picks) {
       var rows = [], last = null;
       m.fields.forEach(function (f) {
@@ -4376,9 +4533,9 @@
         body: JSON.stringify({ dimensions: dims, measures: measures, limit: Number($('q-limit').value) }) })
         .then(function (r) {
           clear($('q-status')).appendChild(el('span', { class: 'ok', text: plural(r.row_count, 'row') +
-            (r.truncated ? ' shown; the ' + fmtInt(r.limit) + '-row limit was reached' : '') + ' \u00b7 ' + r.elapsed_ms + ' ms \u00b7 model ' + m.name }));
+            (r.truncated ? ' shown; the ' + fmtInt(r.limit) + '-row limit was reached' : '') + ' \u00b7 ' + r.elapsed_ms + ' ms \u00b7 model ' + m.name + (r.as_of ? ' \u00b7 as of ' + fmtTime(r.as_of) : '') }));
           renderModelResult(out, m, r, dims, measures);
-          out.appendChild(el('details', { class: 'mx-sql' }, [el('summary', { text: 'The SQL it ran' }), el('pre', { text: r.sql })]));
+          if (r.sql) out.appendChild(el('details', { class: 'mx-sql' }, [el('summary', { text: 'The SQL it ran' }), el('pre', { text: r.sql })]));
         }, function (err) {
           clear($('q-status')).appendChild(el('span', { class: 'err', text: err.message }));
         })

@@ -15,6 +15,8 @@ user manual; read the section for the feature you are touching before changing i
   - `drift.py` — what changed since a table's last load, as warnings with what to do; `Held` when a load must not go in
   - `lineage.py` — where a column comes from, as text; `audit.py` — the change log: a new route that changes something goes in its
     `CHANGES` (never quoting a secret) or `QUIET`
+  - `modeling.py` — a model's SQL, each row counted once, and people's row limits (`conditions`); `cubes.py` — its kept totals.
+    Every way of asking a model goes through `api.ask_model`, which applies the limits
   - `dynamics.py` — Business Central and Dynamics 365 as a "dbtable" source, through their web APIs
   - `loadqueue.py`, `schedule.py`, `groups.py`, `incremental.py`, `resume.py` — queued, scheduled, incremental and resumable loads
   - `credentials.py`, `keys.py`, `signin.py`, `entra.py`, `google_auth.py` — secrets and sign-in

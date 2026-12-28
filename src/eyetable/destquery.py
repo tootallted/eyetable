@@ -78,7 +78,8 @@ def schema(store: CoreStore, dest_id: str) -> dict[str, Any]:
             "functions": funcs}
 
 
-def run(store: CoreStore, dest_id: str, sql: str, limit: int = 1000, timeout_s: float = 30) -> QueryResult:
+def run(store: CoreStore, dest_id: str, sql: str, limit: int = 1000, timeout_s: float = 30,
+        most: int = MAX_LIMIT) -> QueryResult:
     sql = clean(sql)
     if not sql:
         raise QueryError("write a query first")
@@ -88,7 +89,7 @@ def run(store: CoreStore, dest_id: str, sql: str, limit: int = 1000, timeout_s: 
                          "that changes nothing" + (f" (this one starts with {keyword.upper()})" if keyword else ""))
     ds = _store(store, dest_id)
     sql = rewrite_aliases(sql, aliases(store, dest_id), ds.qualified)
-    limit = max(1, min(int(limit), MAX_LIMIT))
+    limit = max(1, min(int(limit), most))
     start = time.perf_counter()
     conn = ds.db.connect()
     raw = conn.connection.dbapi_connection

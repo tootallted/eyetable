@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from eyetable import dbconnect, serving
 from eyetable.config import Settings
+from eyetable.cubes import FastModels
 from eyetable.control import Control, TenantPeople
 from eyetable.credentials import OWN_SETTINGS
 from eyetable.network import BlockedAddress, Guard, Network, is_public
@@ -33,6 +34,7 @@ class World:
         self.control = Control(at("control"), KEY)
         self.control.init()
         self.ids = {"home": self.control.add_tenant("Home Co", home=True)["id"]}
+        monkeypatch.setattr(FastModels, "start", lambda self: None)  # a refresh in the middle of a test would look like a change
         monkeypatch.setattr(serving, "QueryRunner", lambda store, r, t, l: _Runner(store, None, t))
         for name in ("red", "blue"):
             t = self.control.add_tenant(f"{name.title()} Co")
@@ -69,6 +71,7 @@ class World:
         assert c.post("/api/jumps", headers=h, json={"name": f"{name}jump", "host": f"{name}.example.com", "port": 22, "username": "u"}).status_code == 200
         r = c.post("/api/models/m/api", headers=h, json={"enabled": True, "dimensions": ["ledger_what"]})
         assert r.status_code == 200, r.text
+        assert self.door.tenants.app(self.ids[name]).state.fast_models.refresh_due() == 1
 
 
 class _Runner(serving.QueryRunner):
@@ -149,6 +152,22 @@ def test_a_tenants_eyetable_checks_for_itself(world):
             assert r.status_code == (200 if other == name else 401)
         token = w.control.add_token(w.ids["red"], "etl", "power")
         assert direct.get("/api/sources", headers={"Authorization": f"Bearer {token}"}).status_code == (200 if name == "red" else 401)
+
+
+def test_kept_totals_and_row_limits_are_each_tenants_own(world):
+    w = world
+    ask = {"json": {"dimensions": ["ledger_what"], "measures": []}}
+    for name in w.ids:
+        r = w.c.post("/api/models/m/query", headers=w.as_(f"reader@{name}.co"), **ask).json()
+        assert r["rows"] == [[f"{name}-secret"]] and r["as_of"]
+    red = w.as_("power@red.co")
+    assert w.c.put("/api/models/m/limits", headers=red, json={"fields": ["ledger_what"]}).status_code == 200
+    assert w.c.post("/api/models/m/query", headers=w.as_("reader@red.co"), **ask).json()["rows"] == []
+    assert w.c.post("/api/models/m/query", headers=w.as_("reader@blue.co"), **ask).json()["rows"] == [["blue-secret"]]
+    rules = {"json": {"rules": [{"ledger_what": None}]}}
+    assert w.c.put("/api/models/m/limits/reader@red.co", headers=red, **rules).status_code == 200
+    assert w.c.put("/api/models/m/limits/reader@blue.co", headers=red, **rules).status_code == 404  # someone else's person
+    assert [p["email"] for p in w.c.get("/api/models/m/limits", headers=red).json()["people"]] == ["operator@red.co", "reader@red.co"]
 
 
 def test_published_models_and_their_keys(world):
