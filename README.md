@@ -48,7 +48,7 @@ ones you want into a core Postgres database where every run is logged.
 ### Columns on every ingested row
 
 However a table is ingested, every row gets these columns. `ET_id` comes first,
-then the source's own columns, then `ET_timestamp`, `ET_source` and `ET_run_id`
+then the source's own columns, then `ET_timestamp`, `ET_source`, `ET_run_id` and `ET_TOMBSTONE`
 (a column that first turns up partway through a load is still put before them).
 Tables made before this order take it on their next replace (a **Reload**); an
 append adds new columns at the end until then.
@@ -59,6 +59,7 @@ append adds new columns at the end until then.
 | `ET_timestamp` | `timestamptz` | when the row was written                                            |
 | `ET_source`    | `varchar`     | `<source> - <schema.table>` for databases, `<source> - <endpoint URL>` for APIs |
 | `ET_run_id`    | `bigint`      | the ingestion run in `eyetable.runs` that wrote the row             |
+| `ET_TOMBSTONE` | `bigint`      | 0; 1 once a full load no longer has the row (see *Deleted rows*)    |
 
 `replace` builds a new table, so `ET_id` starts again at 1; `append` continues
 the sequence. API endpoints are recorded without their query string, which can
@@ -75,6 +76,63 @@ only when the engine connects. Put the values in your shell or a `.env` file.
 * `source add-db --password-env CRM_DB_PASSWORD` stores `${CRM_DB_PASSWORD}`.
 * Postman environment values marked **secret** are replaced on import with
   `${EYETABLE_<SOURCE>_<KEY>}`; the command tells you which to set.
+
+**Which settings a source may use.** A source sends what it holds to wherever it
+points, so it can only use settings that were allowed for sources:
+
+* The two commands above allow the settings they name. For any other, run
+  `eyetable secrets allow CRM_DB_PASSWORD` on the server
+  (`eyetable secrets disallow` takes it back). It can't be done from the page.
+* eyetable's own settings, such as `EYETABLE_SECRET_KEY` or
+  `EYETABLE_DATABASE_URL`, can never be used by a source or allowed for one.
+* When eyetable is updated to have this list, it starts with the settings your
+  sources already use, so they keep loading.
+
+A source that names any other setting fails with a message saying which one.
+`eyetable serve` lists such sources when it starts.
+
+### Saved passwords and keys
+
+**Saved passwords and keys**, in Load queue, keeps a password, API key, token or
+client secret once, under a name, for every source and destination that uses it.
+Changing it there changes it for all of them. Power users only.
+
+* **To start from what you have:** it lists the secrets kept inside sources now,
+  the same ones together. **Give it a name** moves one there, for everything that
+  has it.
+* **To use one in a source:** choose it under the source's connection settings.
+  It's tried first, and nothing is saved unless it works. Typing a password there
+  gives the source its own again.
+* **It shows** what uses each, when and by whom it was last changed, when a load
+  last used it, and a note. It never shows the secret.
+* **Expiry dates:** give one a date, and it's marked from 30 days before. It's only
+  a reminder; nothing stops working that day.
+* One that's in use can't be removed.
+
+Changing one isn't tried on its sources first, so load one of them afterwards.
+Client certificates and jump box keys aren't kept here. Who saved, replaced or
+removed one is in [the change log](#who-changed-what), without the secret.
+
+### Replacing the encryption key
+
+Secrets entered on the page (passwords, tokens, API keys, certificates, Google and
+Microsoft sign-ins, jump box keys) are kept in the core database, encrypted with
+`EYETABLE_SECRET_KEY` from `.env`. **Keep a copy of that key somewhere safe**, such
+as a password manager: without it, those secrets can't be read. To replace it:
+
+1. `eyetable secrets new-key` puts a new key in `.env` and keeps the present one as
+   `EYETABLE_SECRET_KEY_OLD`. Both open what's stored. Save a copy of the new key.
+2. Restart eyetable, so it knows the new key.
+3. `eyetable secrets rotate` encrypts everything again with the new key. It does all
+   of it or none, and refuses if eyetable hasn't been restarted yet.
+4. Delete the `EYETABLE_SECRET_KEY_OLD` line. Keep a copy of the old key for as long
+   as you keep database backups made before the change: they still need it.
+
+With [tenants](#tenants), this also covers the tenants' logins and keys. What a
+tenant's own eyetable stores is encrypted with that tenant's key, which stays as it is.
+
+`eyetable secrets status` shows how many secrets each key opens, and which settings
+sources may use. None of these commands shows a key or a secret.
 
 ## Quickstart (Windows)
 
@@ -277,6 +335,49 @@ shows what's *loaded as* what; picking those again replaces or appends.
 
 API: `POST /api/db/inspect` (lists, saves nothing), `POST /api/db/load`
 (returns a job id).
+
+### Business Central and Dynamics 365
+
+Both load like a database: under **Connection string**, press **Business Central**
+or **Dynamics 365**, fill in the parts in angle brackets, **Connect**, and pick
+the tables. Incremental loads, natural keys, groups and schedules work as they do
+for any database table. eyetable only ever reads.
+
+```
+Dynamics=BusinessCentral;Tenant=contoso.com;Environment=Production;Company=CRONUS;ClientId=…;ClientSecret=…
+Dynamics=365;Url=https://contoso.crm.dynamics.com;Tenant=contoso.com;ClientId=…;ClientSecret=…
+```
+
+**What the customer's Microsoft administrator does first**, once:
+
+1. In the Microsoft Entra admin center, make an app registration for eyetable, and
+   a client secret. Send you the tenant, the application (client) ID and the
+   secret's **Value**. Secrets expire, so note the date.
+2. For **Business Central**: give the app the application permission
+   `API.ReadWrite.All` (Dynamics 365 Business Central) and grant admin consent.
+   Then in Business Central, open **Microsoft Entra Applications**, add the client
+   ID, enable it, and give it permission sets that can only read.
+3. For **Dynamics 365**: in the Power Platform admin center, open the environment,
+   add the app as an **application user**, and give it a security role that can
+   read the tables you need.
+
+Good to know:
+
+* **Incremental column:** `lastModifiedDateTime` in Business Central, `modifiedon`
+  in Dynamics 365. With a natural key (`id`, or the table's own ID), changed rows
+  replace the old ones. Neither says what was deleted; a full load finds that.
+* **One company per source.** For a second Business Central company, connect again.
+* **Custom APIs** in Business Central: add `Api=publisher/group/version`, several
+  separated by commas. Include `v2.0` to keep the standard tables too.
+* **Invoice and order lines:** Business Central only gives these with their
+  documents, so eyetable reads the documents to get them. Their incremental loads
+  still read every document, and keep only the newer lines.
+* **Choices and lookups** in Dynamics 365 get a second column with the label:
+  `statuscode` and `statuscodename`, `ownerid` and `owneridname`.
+* **Busy times:** Microsoft limits how fast anyone may read. eyetable waits as
+  long as it's told and carries on; the load's log says so.
+* Dynamics 365 can also be read through its SQL endpoint with your own Microsoft
+  sign-in; see [Microsoft Entra sign-in](#microsoft-entra-sign-in-mfa).
 
 ### API requests from a curl command
 
@@ -754,14 +855,40 @@ What a load does to each row:
   way. Its current version is closed: ET_isCurrent 0, ET_todate now (the same
   time as the new version's ET_fromdate).
 * **An unchanged row** is left as it is.
-* **A row that's missing from the load** is left as it is. Nothing is deleted
-  or closed because a row is gone from the source.
+* **A row that's missing from the load** is never removed. If the load was
+  a full one, the row is closed and flagged as deleted (see *Deleted rows*);
+  after an incremental load it's left as it is.
 * A column first seen in a load is added to the table.
 
 The first load after the key is saved makes the table's rows their first
 versions. A load whose rows repeat a key, or have no value in it, is refused
 and changes nothing. Each load's queue item says how many rows were new,
-changed and unchanged.
+changed and unchanged, and how many were deleted in the source.
+
+**Deleted rows: `ET_TOMBSTONE`.** Every row a load brings in has
+`ET_TOMBSTONE` 0. When a **full load** of a history table finishes and a key
+isn't in it, that key is gone from the source. Its current row gets
+`ET_TOMBSTONE` 1 and is closed: `ET_isCurrent` 0, `ET_todate` now. The row stays
+in the table, with its values as they were.
+
+* **A deleted row isn't current**, so the `_current` view leaves it out, and
+  `as_of` shows it only for times before it was found deleted.
+* **To list what was deleted, and when:**
+  `SELECT * FROM parts__data WHERE "ET_TOMBSTONE" = 1`. The time is
+  that of the full load that first missed the row.
+* **A key that comes back**, in a full or incremental load, gets a new current
+  version, even if nothing in it changed, and its old row's flag goes back to 0.
+* **Incremental loads never flag a row.** They read only new rows, so a missing
+  one means nothing. Neither does reloading a table built from several uploaded
+  files, or a load that fails: a failed load changes nothing.
+* **A full load that returns no rows at all is refused** for a history table, so
+  an empty reply can't flag every row.
+* **A source that reads a moving window**, such as the last 30 days, flags rows
+  once they fall out of the window, since a full load no longer has them.
+* **A table without a natural key** has the column, always 0. Its full loads
+  replace the whole table, so a deleted row is simply gone; there's no key to
+  notice it by. Choose a natural key to have deletes flagged.
+* Tables loaded before this column existed get it on their next load.
 
 Key checks and scans look only at the current versions (`ET_isCurrent = 1`).
 To see a key as it was at time `t`, query the table with
@@ -959,6 +1086,87 @@ API: `PUT /api/tables/<table>/incremental` with `{"column": "..."}`, and
 `DELETE /api/tables/<table>/incremental`. Load with
 `POST /api/sources/<name>/reload` and `{"incremental": true, "table": "..."}`;
 both fields are optional.
+
+### When a source changes, or a load looks wrong
+
+After each load eyetable compares it with the ones before, and warns when
+something changed. A warning doesn't stop the load or make it fail.
+
+| What changed | What eyetable does | What it asks of you |
+| --- | --- | --- |
+| A column is new | Adds it | Nothing |
+| A column is gone | Drops it with the full load; keeps it, empty, if the table keeps history or a view uses it | Fix whatever used it, or put it back |
+| A column seems to be renamed (the same values under a new name) | As above, and names both | Point things at the new name |
+| Numbers now have text among them | Widens the column to text | Fix the odd values, or change what sums it |
+| Almost every heading changed | Loads it | Check the heading row, and that it's the right file |
+| The incremental column is gone | Loads in full instead, each time | Choose another incremental column |
+| Part of the natural key is gone, a history table's source gives no rows at all, or values no longer fit a column a view uses | **Loads nothing and leaves the table as it was** | What to do is in the warning |
+| Far fewer or more rows (under half, or over three times), or none | Loads it. On a table that keeps history, the rows that didn't come are **not** marked as deleted | Check the source; if it's right, press **That's expected** and the next full load marks them |
+| Columns hold something else: another column's values, words for numbers, nearly all empty, 100 times the size | Loads it | Usually, put a file's columns back in order and load it again |
+
+The last two are a rough check on purpose, a sentence or two per load. It looks
+at a sample of each load, needs at least 20 values to judge a column, and checks
+row counts on full loads only. A table's first load is what the next is compared
+with, so nothing is said until its second.
+
+**Where it shows:** a **LOOK** button by the table in Sources (press it for what
+changed and what to do), the load queue, *Worth a look* under earlier runs, and
+at the top of a group's result email, whose subject then ends *with something to
+look at*. There's nothing to set up beyond the group's email addresses.
+
+**Clearing it:** a load that looks wrong is mentioned every time until one looks
+right again. If it's how things are from now on, press **That's expected**. A
+changed column is said once, and stays under LOOK until you press **Got it**.
+
+eyetable keeps a small profile of each column for this (`eyetable.table_shapes`):
+how full it is, what kind of values, their usual size, and fingerprints of some
+of them, not the values.
+
+### Where a column comes from
+
+In the query window, open a table's columns and press **from** beside one. You
+get its path as plain text, from the source on, each step further in; **Copy**
+puts it on the clipboard:
+
+```
+amount_usd in eyetable_views.big_orders comes from:
+
+orders: Business Central Production (contoso.com), v2.0.salesInvoices, column totalAmount
+  -> eyetable_raw.orders__data, column totalamount (loaded by orders, last on 2026-12-23 22:00 UTC)
+      -> eyetable_raw.orders__data_current, column totalamount (its current rows)
+          -> eyetable_views.big_orders, column amount_usd (view, worked out: totalamount * 1.1)
+```
+
+A column made from several others lists each path, numbered. **from** beside a
+saved view, or **Where from** in a model, does all its columns at once.
+
+It's read from the views' own SQL each time, so it's never out of date. It
+follows what a value is made of, not what a view filters, joins or sorts by. It
+stops, and says so, at a table a procedure filled (a procedure's SQL isn't
+followed) and at anything it can't read. People who see only some of the data
+get this only for what they see. For scripts: `GET /api/lineage?table=&column=`,
+or `?model=`.
+
+### Who changed what
+
+**Show who changed what**, under Show earlier runs, lists each change made
+through the page or the API as text: when, who, what, and for tags, keys,
+incremental columns, groups and people's roles and access, what it was before.
+Saved views, procedures and models keep the SQL they were saved with. Filter by
+any words and by time, and **Copy** what's shown. Power users and super admins
+see it; each tenant has its own.
+
+* Sign-ins are in it, and wrong passwords for people who are users.
+* A change that was refused or failed isn't. A load that started and then failed
+  is, and its result is under earlier runs.
+* Passwords, connection strings, curl commands, tokens and keys are never written
+  to it: it says *Changed erp: its password*, not to what. SQL is kept as typed,
+  so don't put a password in a view.
+* Changes made with the `eyetable` command on the server aren't in it, nor are
+  scheduled loads, which nobody pressed.
+
+It's kept in `eyetable.audit_log` and never trimmed. For scripts:
+`GET /api/audit?text=&since=&until=&limit=`.
 
 ### Tags
 
@@ -1214,7 +1422,8 @@ In a group's editor, **Email results to** takes one address or several,
 separated by commas (semicolons and spaces work too). After every run of that
 group finishes, whether from **Full load**, **Incremental** or its schedule,
 eyetable emails those addresses. The subject says whether the run succeeded,
-partly failed or failed, e.g. *eyetable: Finance morning succeeded*. The email
+partly failed or failed, e.g. *eyetable: Finance morning succeeded*, and
+whether there is something to look at. The email
 gives:
 
 * the group's name and the result
@@ -1357,6 +1566,54 @@ LEFT OUTER JOIN invoiceline l ON l.invnumber = h.invnumber
 * **Kept as SQL:** a model is kept as its SQL and worked out again each time,
   so new columns show up.
 
+**Fast, on a lot of rows.** After each load, eyetable works a model's totals out
+once and keeps them (`cubes.py`), so "all invoices" adds up a small table of
+totals instead of every row. Nothing to set up; **Speed** in the model's window
+shows when they were last worked out and what they cover.
+
+* **What's fast:** sums, averages, counts, smallest and largest, grouped or
+  filtered by any of the columns listed under **What's fast**. eyetable picks
+  them: text, dates and whole numbers with at most 5,000 different values, as
+  many as fit in 50,000 rows of totals. Name others under **Also keep totals
+  by**. The columns of its published API and row limits are always tried first.
+* **Never wrong to be fast:** a table's numbers are only kept by columns with
+  one value for each of its rows. An invoice has one customer but many items, so
+  invoice totals *by item* are counted from the real rows. So is anything else
+  the totals can't answer exactly, such as a count of different invoice numbers.
+  Those answers are then kept until the next load.
+* **How fresh:** they're worked out again when a source the model uses has
+  loaded and nothing else is loading (or after 15 minutes of loading). Until
+  that's done, answers are from before that load, and say *as of* when.
+* **Changes no load made,** such as a procedure run from the query window, also
+  refresh them. After a change made in another tool, press **Refresh now**.
+* If they can't be worked out, the window says why, and questions use the real
+  rows.
+* For scripts: `POST /api/models/<name>/fast` with `{"enabled", "keep"}`, both
+  optional; `{}` refreshes.
+
+**Which rows each person sees.** Under **Rows** in a model's window, a power user
+picks the columns to limit by, such as business unit and claim type, then for
+each person ticks the values they may see, or **All, now and later**.
+
+* **Between columns it's "and":** four units and only DME means DME claims in
+  those four units. **Add another set** adds an "or": DME in the North, and
+  anything in the South.
+* **Starts from nothing:** once a model has row limits, developers and read-only
+  people see none of its rows until they're given some. Power users and super
+  admins see every row.
+* **It opens the model, not its tables.** Someone with no tags at all can be
+  given rows of a model; they see its columns, not its SQL or tables. The other
+  way round, someone whose tags show them the tables could still query those in
+  full: the page says so beside their name. Take those tags away to hold them to
+  their rows.
+* **Everywhere the model is asked:** the window, `query` and `rows`. A shared
+  `?key=` address stops working, since a key doesn't say who is asking.
+* **Changing the columns** clears what people were given, so an old choice never
+  shows too much. Only power users can change or remove a model with limits.
+* For scripts: `GET` and `PUT /api/models/<name>/limits` (`{"fields": [...]}`),
+  `PUT /api/models/<name>/limits/<email>` with `{"rules": [{"unit": ["North"],
+  "claim": null}]}`, where `null` is every value.
+
 **Exploring a model:** click it under **Models** in the table list. For each
 column you can tick **Group by** or pick an aggregate (Sum, Average, Count,
 Count distinct, Min, Max). Then press **Run model**; **The SQL it ran** shows
@@ -1409,7 +1666,7 @@ GET https://<the API's address>/api/models/invoices/rows?key=<its key>
   * **New key** replaces it and **Turn off** ends it; either way the old URL
     stops working at once.
   * A wrong key counts toward the address's sign-in lockout.
-  * Readers see that a model has an API, but not its key.
+  * Read-only users and developers see that a model has an API, but not its key.
   * A sign-in or the API token (`Authorization: Bearer …`) also works
     without the key.
 * **The URL changes** when the API's public address does, after a restart on
@@ -1429,7 +1686,7 @@ It answers `{columns, rows, sql, ...}`.
 * **Filters:** the operators are `=`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `like`,
   `is null` and `is not null`. Filters apply to the joined rows before
   anything is counted. Values are quoted by the SQL writer, never pasted in.
-* **Readers** may query models, but only operators and admins save or remove
+* **Read-only users** may query models, but only the other roles save or remove
   them.
 * **The other endpoints:** `GET /api/models`, `GET /api/models/<name>` (its
   tables, row identities and fields), `POST /api/models`
@@ -1517,6 +1774,54 @@ API: `GET/POST /api/objects`, `GET/DELETE /api/objects/<name>`,
 `POST /api/objects/deploy`, `POST /api/objects/<name>/call`,
 `POST /api/objects/kind`.
 
+### Using the data elsewhere: Power BI, Excel and AI assistants
+
+Every model and every loaded table can be read from other tools as soon as it's
+there; there's nothing to publish. Under **Use the data in Power BI or an AI
+assistant** (in Load queue), each person makes a **data key** and copies the
+address.
+
+A data key reads as the person who made it: the same tables, and the same rows of
+a model with row limits, as they are at that moment. It can't change anything or
+sign in to the page. It's shown once and only its fingerprint is kept. It stops
+when it's removed, or when its owner is disabled, removed or moved.
+
+**Power BI** (and Excel): *Get data*, *OData feed*, paste the address ending in
+`/api/odata`, choose **Basic**, and give your email and the key as the password.
+
+* **Tables** come with their current rows, without the `ET_` columns. A source's
+  only table goes by the source's name.
+* **A model's rows are the joined ones, but its amounts come once.** Power BI adds
+  up rows itself, so an invoice's total repeated on five lines would count five
+  times. In the feed, each table's amounts are on the first of its row's copies
+  and blank on the rest, so Sum, Average and Count of them come out right. Split
+  by something on the *lines*, such as item, an invoice's own total counts under
+  its first line only; use the lines' amounts for that.
+* **What's an amount:** a number that isn't what the tables are joined on, a row
+  limit, or named like a label (`id`, `key`, `code`, `no`, `number`, `year`,
+  `month`...). Labels stay on every row.
+* **A whole model with row limits in one report:** the report has the rows of
+  whoever's key loaded it, for everyone who opens it. For each viewer to see only
+  their own, use Power BI's own row-level security, or give each their own copy.
+* **Big tables** are read in one go, up to half an hour. The filters and column
+  choices Power BI passes on are done by the database; the rest Power BI does.
+* The address changes when eyetable's public address does (a quick tunnel's, after
+  a restart), so a scheduled refresh needs a permanent one.
+
+**AI assistants:** the address ending in `/api/mcp` is an MCP server, for Claude or
+any assistant that takes one. It lists what the person sees with its column names,
+describes a model or table, and asks it for totals, grouped and filtered. Each
+table's row counts once, and models' kept totals answer first. There's no way to
+send it SQL.
+
+* Give it the key as `Authorization: Bearer <key>`. For one that takes only an
+  address, end the address with `?key=<key>`, and treat that as a password.
+* **Names matter:** an assistant goes by what tables and columns are called, so
+  `invoices.total` gets better answers than `tbl7.c3`. In a model, give a column a
+  better name with `AS`.
+* What an assistant reads goes to whoever runs it, so check that's allowed for
+  data such as patients' before connecting one.
+
 ### Run webhook
 
 Processes outside eyetable can record their runs in `eyetable.runs`, so they
@@ -1574,7 +1879,9 @@ password. Once you're in, the header shows:
 * the address you signed in with, and **with Google**, **with Microsoft** or
   **with password**
 * your role
-* **Admin**, for admins, which opens the admin page
+* **Admin**, for super admins, which opens the admin page
+* the tenant, if the server has several (see [Tenants](#tenants)). A super admin
+  picks which one the tab shows
 * **Sign out**
 
 **Administrator: use the API token**, tucked under the sign-in buttons, connects
@@ -1587,13 +1894,74 @@ removed user's session stops working straight away.
 
 | Role | May |
 |---|---|
-| **Admin** | everything, including the admin page (users and customers) |
-| **Operator** | everything else: load data, change sources, groups, destinations, views |
-| **Reader** | look and query only. The page hides Load data and the load buttons, and the API refuses anything that would change something. |
+| **Super admin** | everything, including the admin page (tenants and users) |
+| **Power user** | everything else, including the things only they and super admins may do (below) |
+| **Developer** | load data, set natural keys and schedules, write models and views |
+| **Read-only** | look and query only. The page hides Load data and the load buttons, and the API refuses anything that would change something. |
 
-The API token counts as an admin.
+The API token counts as a super admin.
 
-**Customers.** These live in `eyetable.customers`, and
+**Only power users and super admins** may:
+
+* add, change or remove a saved password, token, API key, certificate or
+  Microsoft or Google sign-in. That includes connecting a new database, and
+  loading from an API that needs a key
+* change destinations and jump boxes, and which ones a source uses
+* take a table out of a database source, which deletes its loaded copy
+* clear a natural key, which ends that table's history
+* publish a model, which makes a key that opens it, and see that key
+
+A developer can still use what a power user has connected: reload it, load more
+of its tables, and change its keys, history and schedules. They can add CSV
+files, spreadsheets and APIs that need no key.
+
+Before there were four roles, these were Admin, Operator and Reader. Admins are
+now super admins, operators are developers (with the limits above) and readers
+are read-only. Make anyone who still needs an operator's old rights a power user.
+The API and the database keep the short names `admin`, `power`, `operator` and
+`reader`; `eyetable users add --role` takes either.
+
+**What each person sees.** Developers and read-only users see the data an admin
+chose for them. Super admins and power users always see everything. When you add
+someone, the admin page asks, and says how many tables each choice shows:
+
+| Choice | They see |
+|---|---|
+| **Everything** (`#all`) | every table, and any added later |
+| **Everything except…** | all tags but the ones you pick, and any tag added later |
+| **Only specific tags** | tables with any of the tags you pick |
+| **Nothing yet** (already selected) | nothing, until you choose |
+
+* **A tag you leave out always wins.** With everything except `#finance`, a table
+  tagged both `#toys` and `#finance` is hidden.
+* **Untagged tables** are seen only by people who see everything, so one that
+  someone forgot to tag doesn't leak. The admin page lists the untagged sources.
+* **It covers everything built on a table:** its views, models, groups, loads and
+  logs. A saved view or model shows only to people who see every table under it.
+  A model published with a key is open to anyone with that key.
+* **A limited developer** can load, key and schedule the sources they see, and
+  save models over them. Adding or renaming sources, changing tags or a
+  database source's tables, and saving views stay with people who see
+  everything.
+* **Tables on another destination** can be loaded and used in models, but not
+  queried directly by someone limited.
+* **Names aren't secret.** Someone who runs queries can find the names of hidden
+  tables and their columns in Postgres's own catalog, but never their rows.
+* Users from before this keep seeing everything. A change applies at once.
+* From the command line: `eyetable users add ann@example.com --role read-only
+  --see "all,-finance"` (or `all`, `"toys,sales"`, `nothing`).
+
+**Queries by people who see only some data** need a database role of their own,
+so that Postgres itself refuses a hidden table. Until it's set up, they can use
+the page but not the query window or models:
+
+1. Add `EYETABLE_LIMITED_DATABASE_URL` to `.env`, like the one in
+   `.env.example`, with a password of its own.
+2. Run `scripts/setup-postgres.ps1` as an administrator.
+3. Restart eyetable.
+
+**Customers.** For a server without tenants. With [tenants](#tenants), each
+customer is a tenant instead. Otherwise these live in `eyetable.customers`, and
 `eyetable.user_customers` says which customers each user belongs to. An admin
 belongs to every customer without being listed. Sources aren't tied to
 customers yet.
@@ -1684,7 +2052,7 @@ How the sign-in itself works:
   tenant's published keys, its audience (the app registration), its tenant and
   its expiry. The person is the token's sign-in name (`preferred_username`).
 * Only users in `eyetable.users` get in. The older `EYETABLE_ALLOWED_USERS`
-  list still works: its addresses, and `@domain` entries, count as operators
+  list still works: its addresses, and `@domain` entries, count as developers
   unless they're in the users table.
 * A sign-in gets a **session** the page uses in place of the token, for
   `EYETABLE_SESSION_HOURS` (12 by default). It is signed with a key made from
@@ -1732,6 +2100,93 @@ API: `GET /api/signin` (what the page may offer), `POST /api/session` with
 or a Microsoft ID token), and `GET /api/session` (who you are).
 `/api/gsheets`, `/api/gsheets/inspect`, reloads, the queue and group runs take
 `microsoft_token` next to `google_token`.
+
+### Tenants
+
+One server can serve several organizations. Each tenant gets an eyetable of its
+own: its own database, database logins, encryption key, sources, schedules, load
+queue, jump boxes and people. Your own organization is the **home** tenant, and
+its data stays exactly where it is.
+
+**Who gets where.** A person belongs to one tenant and always lands there,
+whatever they ask for. A super admin belongs to none: they pick a tenant in the
+header, and each browser tab can show a different one. People see only their own
+tenant's name, never who else is on the server.
+
+**Turning it on**, once, on the server:
+
+1. Add `EYETABLE_PROVISION_DATABASE_URL` to `.env`, as in `.env.example`, with a
+   password of its own. Back up `.env` and the database.
+2. Run `scripts/setup-postgres.ps1` as an administrator, and stop eyetable.
+3. Run `eyetable tenants setup --name "Your organization"`. It lists what will
+   change and asks first. Then it makes the shared directory (a small database of
+   tenants and people), copies your users there, and turns each customer into a
+   tenant that isn't set up yet.
+4. Start eyetable.
+
+Someone who was in one customer moves to that tenant, and can't use eyetable
+until it's set up. Someone in several stays in the home tenant, and is listed so
+you can choose: `eyetable tenants move ann@example.com "Acme"`.
+
+**Adding a tenant.** On the admin page, **Add tenant** (or **Set up**, for one on
+the list) makes everything in one step and starts it. **Show** it, then add its
+people below, each with a role and the tags they see. From the command line it's
+`eyetable tenants add "Acme"`, and `eyetable users add … --tenant "Acme"`.
+
+**Pausing a tenant** stops its sign-ins, webhooks and schedules at once. A load
+that's already running finishes. Its data stays, and **Resume** brings it back.
+eyetable never deletes a tenant's data.
+
+**API tokens.** A tenant's scripts and webhooks use a token from the admin page,
+which opens only that tenant with the role you give it. It's shown once and kept
+only as a hash. `EYETABLE_API_TOKEN` and `EYETABLE_HOOK_KEY` still work, for the
+home tenant; with the first, the header `X-Eyetable-Tenant: <id>` picks another.
+A tenant's published models have `/t/<code>` before their address.
+
+**Billing.** Each tenant but the home one has a monthly base price that includes
+some sources, and a price for each source over that: $2,500, 3 and $100 unless you
+change them. On the admin page, **Billing** changes any of them for one customer,
+at any time.
+
+* **A source is a system**, however many tables come from it: each database and
+  each API is one, all their Google Sheets together are one, and so are their Excel
+  files online and the files they upload.
+* **A month counts the most sources connected at once** during it, and is billed
+  whole. New prices count for all of the current month; months that are over keep
+  the prices they had.
+* The tenant's power users see their plan, what's counted and each month's total
+  under **Billing and your account**, in Load queue. Nobody else there does.
+* eyetable works out the figures. It doesn't send invoices or take payments.
+
+**Cancelling.** The customer does it: one of their own power users, signed in,
+presses **Cancel the account**. A super admin or a script can't do it for them. It
+keeps working for the notice period (30 days unless you change it for them), and
+they can take it back until the last day. Then it's paused, with its data kept.
+Super admins are emailed, if email is set up, and the admin page shows the last
+day. To end one sooner, pause it; to bring one back, resume it.
+
+**What a tenant's eyetable can't do**, that the home one can:
+
+* load from folders on the server
+* use `${NAME}` settings from `.env`; its passwords are entered on the page
+* reach private addresses, such as the server itself or its network. A super
+  admin can allow one, as `host:port`, under **Addresses**. A tenant's own jump
+  box is reached the same way: its address must be public or allowed. What the
+  jump box connects to on its own network isn't restricted.
+* connect to anything but Postgres, MySQL and SQL Server
+
+**How it's kept apart.** No tenant's database logins may connect to another's
+database, the home one or the directory; Postgres refuses. Databases are named by
+number, not by customer. A front door sends each request to its tenant, and that
+tenant's eyetable then checks the caller again, against its own people only.
+`tests/test_tenants.py` signs in to one tenant and tries every API address there
+is, plainly and claiming to be another; `tests/test_tenants_pg.py` does the same
+to Postgres. Run both before changing anything here.
+
+**What they share.** The computer, the Postgres server, the server's email
+settings and one `EYETABLE_API_TOKEN`, which opens every tenant, so guard it. The
+tenants' logins and keys are in the directory, encrypted with
+`EYETABLE_SECRET_KEY`. Back up every `eyetable…` database, not just the first.
 
 ### Public access from the GitHub Pages page
 
@@ -1834,7 +2289,9 @@ eyetable source add-postman shop .\shop.postman_collection.json `
 ```
 
 Tests run against SQLite and a mocked HTTP transport, so they need no Postgres
-server or network.
+server or network. A few check what Postgres itself refuses; they run only when
+`EYETABLE_TEST_PG_URL` is a superuser's URL on a **throwaway** server, since they
+drop databases named `eyetable_t<number>`, `eyetable_control` and `et_…`.
 
 ## Not built yet
 

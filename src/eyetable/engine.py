@@ -8,16 +8,16 @@ import os
 import threading
 import traceback
 from contextlib import contextmanager
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from eyetable import filesets, gsheets, incremental, keys, loadlog, targets
+from eyetable import drift, filesets, gsheets, incremental, keys, loadlog, saved, targets
 from eyetable import resume as resuming
 from eyetable.connectors import Connector, build_connector
 from eyetable.connectors.file import DATASET_KEY, FileConnector
-from eyetable.credentials import decrypt_secrets, resolve_env
+from eyetable.credentials import decrypt_secrets, env_refs, key_ring, resolve_env
 from eyetable.identifiers import SOURCE_NAME, table_name
 from eyetable.models import ColumnInfo, DatasetInfo
 from eyetable.statements import expand as expand_statements
@@ -42,7 +42,7 @@ class RunResult:
     run_id: int
     dataset_key: str
     table: str
-    status: str  # "succeeded" | "failed" | "skipped" (the table is hidden in Sources)
+    status: str  # "succeeded" | "failed" | "held" (nothing loaded, on purpose: drift.py) | "skipped" (the table is hidden in Sources)
     rows: int
     error: str | None = None
     upload_id: int | None = None
@@ -51,6 +51,7 @@ class RunResult:
     replaced: int = 0  # older copies of rows an incremental load replaced (by natural key)
     detail: str | None = None  # a failure's full traceback, for the load queue's details
     note: str | None = None  # how it was read, when that's worth saying (in parts, say)
+    warnings: list[str] = field(default_factory=list)  # what changed since the load before (drift.py)
     # a failed full load of an API source that kept its complete pages: what a retry needs
     # ({key, table, state, rows, pages, where}; see Engine.resume)
     resume: dict[str, Any] | None = None
@@ -90,6 +91,7 @@ def _csv_snapshot(headers: list[str], records: list[dict[str, Any]]) -> bytes:
     return out.getvalue().encode("utf-8")
 
 
+MAX_WARNINGS = 10  # kept on a table until someone has seen them
 SAMPLE_ROWS = 20  # how many rows a sample loads (Engine.sample_table)
 
 class Engine:
@@ -99,6 +101,7 @@ class Engine:
         connector_factory: ConnectorFactory = build_connector,
         environ: Mapping[str, str] | None = None,
         scan_keys: str = "inline",
+        server_files: bool = True,
     ):
         """`scan_keys`: after each load, scan the table for key candidates "inline" (before
         the load returns), in the "background" (the API server, so a load isn't held up), or "off"."""
@@ -107,6 +110,7 @@ class Engine:
         self.store = store
         self._factory = connector_factory
         self._environ = environ
+        self.server_files = server_files  # whether sources may read folders on the server (filesets.py)
         if self.secret_key and not store.secret_key:
             store.secret_key = self.secret_key  # to open destinations' stored connections
         self._scan_keys = scan_keys
@@ -126,6 +130,8 @@ class Engine:
     @staticmethod
     def _counted(table: str, batches):
         progress = getattr(_local, "progress", None)
+        watch = _local.watch = drift.Watch()  # what this load's rows look like, for _done
+        batches = watch.over(batches)
         if progress is None and resuming.current() is None:
             return batches
 
@@ -162,27 +168,63 @@ class Engine:
 
     @property
     def secret_key(self) -> str | None:
-        """EYETABLE_SECRET_KEY: encrypts secrets kept in source configs."""
-        return (self._environ if self._environ is not None else os.environ).get("EYETABLE_SECRET_KEY")
+        """EYETABLE_SECRET_KEY: encrypts secrets kept in source configs (and any older keys that still
+        open them, see credentials.key_ring)."""
+        return key_ring(self._environ)
 
-    def _open(self, type_: str, config: dict[str, Any]) -> Connector:
-        return self._factory(type_, decrypt_secrets(resolve_env(config, self._environ), self.secret_key))
+    def _resolve(self, config: dict[str, Any], also: Collection[str] = ()) -> dict[str, Any]:
+        """A source's config with its ${NAME} references filled in, from the settings approved for sources."""
+        if not env_refs(config):
+            return config
+        return resolve_env(config, self._environ, self.store.approved_env() | set(also))
+
+    def _open(self, type_: str, config: dict[str, Any], also: Collection[str] = ()) -> Connector:
+        opened = saved.open_config(self.store, self._resolve(config, also), self.secret_key)
+        if self._factory is build_connector:
+            return build_connector(type_, opened, self.store.network)
+        return self._factory(type_, opened)
 
     def connector(self, source: str) -> Connector:
         src = self.store.get_source(source)
-        return self._open(src.type, src.config)
+        opened = self._open(src.type, src.config)
+        uses = saved.used_in(src.config)
+        if uses:
+            try:
+                self.store.note_saved_use(uses.values(), f"source:{source}")
+            except Exception:  # two loads at once; the other one wrote it
+                log.debug("couldn't note what %s used", source, exc_info=True)
+        return opened
+
+    def _use_saved(self, config: dict[str, Any], uses: dict[str, str] | None) -> dict[str, Any]:
+        """The config with these places ({place: name}) using saved secrets instead of their own."""
+        from eyetable.curl import auth_scheme
+
+        for place, name in (uses or {}).items():
+            if self.store.saved_value(name) is None:
+                raise ValueError(f"there's no saved secret named {name}")
+            held = config.get("password") if place == "password" else (config.get("variables") or {}).get(place)
+            if place != "password" and held is None:
+                raise ValueError(f"the request has no {place}")
+            now = saved.read(held)
+            scheme = now[1] if now else auth_scheme(decrypt_secrets(held, self.secret_key)) if place != "password" else None
+            config = saved.put(config, place, saved.ref(name, scheme))
+        return config
 
     def add_source(
-        self, name: str, type_: str, config: dict[str, Any], replace: bool = False, verify: bool = True
+        self, name: str, type_: str, config: dict[str, Any], replace: bool = False, verify: bool = True,
+        approve_env: Collection[str] = (),
     ) -> None:
-        """Register a source. `config` may hold `${NAME}` secret references."""
+        """Register a source. `config` may hold `${NAME}` secret references, to settings approved for
+        sources; `approve_env` approves more, for someone who controls the server itself."""
         if not SOURCE_NAME.match(name):
             raise ValueError("source names are lowercase letters, digits and _, starting with a letter")
         if not replace and self.store.source_exists(name):
             raise ValueError(f"source {name!r} already exists (pass replace=True to overwrite)")
         if verify:
-            with self._open(type_, config) as conn:
+            with self._open(type_, config, also=approve_env) as conn:
                 conn.test()
+        if approve_env:
+            self.store.approve_env(approve_env)
         self.store.save_source(name, type_, config)
 
     def ingest_upload(
@@ -193,6 +235,7 @@ class Engine:
         mode: str = "replace",
         create: bool = False,
         keep_file: bool = True,
+        whole: bool = True,
     ) -> RunResult:
         """Load an uploaded file into a file source's table.
 
@@ -214,7 +257,7 @@ class Engine:
             if config.get("pattern") and keep_file:
                 raise ValueError(f"{source} reads {config['pattern']} from {config.get('folder')} on the server; "
                                  "put the file in that folder and reload, rather than uploading it")
-        conn = FileConnector(resolve_env(config, self._environ), content=content, filename=filename)
+        conn = FileConnector(self._resolve(config), content=content, filename=filename)
         [dataset] = conn.discover()  # parses, raising on an unreadable file
         if create:
             self.add_source(source, "file", config)
@@ -227,16 +270,16 @@ class Engine:
             self.store.link_upload(upload_id, run_id)
         try:
             rows = self.store.write(
-                table, self._counted(table, conn.read(DATASET_KEY)), mode, run_id, origin=f"{source} - {conn.origin(DATASET_KEY)}"
+                table, self._counted(table, conn.read(DATASET_KEY)), mode, run_id, origin=f"{source} - {conn.origin(DATASET_KEY)}",
+                whole=whole,
             )
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, DATASET_KEY, table, "failed", 0, error, upload_id, detail=traceback.format_exc())
-        self.store.finish_run(run_id, "succeeded", rows)
+            failed = self._failed(run_id, table, exc)
+            return RunResult(run_id, DATASET_KEY, table, **failed, upload_id=upload_id, detail=traceback.format_exc())
+        done = self._done(run_id, table, rows, full=mode == "replace")
         self.store.save_catalog(source, [dataset])
         self.scan_keys(table)
-        return RunResult(run_id, DATASET_KEY, table, "succeeded", rows, upload_id=upload_id, note=self._merge_note(None))
+        return RunResult(run_id, DATASET_KEY, table, "succeeded", upload_id=upload_id, **done)
 
     def plan_gsheet(self, book: gsheets.Workbook) -> SheetLoad:
         """What loading this spreadsheet would do, tab by tab, without changing anything."""
@@ -301,7 +344,8 @@ class Engine:
             load.results.append(self._load_sheet_tab(book, tab, plan.source, plan.table, tab_mode))
         return load
 
-    def _load_sheet_tab(self, book: gsheets.Workbook, tab: gsheets.Tab, source: str, table: str, mode: str) -> RunResult:
+    def _load_sheet_tab(self, book: gsheets.Workbook, tab: gsheets.Tab, source: str, table: str, mode: str,
+                        extra: list[dict[str, str]] | None = None) -> RunResult:
         label = f"{book.title} / {tab.title}"
         upload_id = self.store.save_upload(source, f"{label}.csv", _csv_snapshot(tab.headers, tab.records), mode)
         run_id = self.store.start_run(source, DATASET_KEY, table, mode)
@@ -310,10 +354,9 @@ class Engine:
         try:
             rows = self.store.write(table, self._counted(table, batches), mode, run_id, origin=f"{source} - {label}")
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, tab.title, table, "failed", 0, error, upload_id, detail=traceback.format_exc())
-        self.store.finish_run(run_id, "succeeded", rows)
+            failed = self._failed(run_id, table, exc)
+            return RunResult(run_id, tab.title, table, **failed, upload_id=upload_id, detail=traceback.format_exc())
+        done = self._done(run_id, table, rows, full=mode == "replace", extra=extra)
         self.scan_keys(table)
         kinds = infer_columns(tab.records)
         self.store.save_catalog(source, [DatasetInfo(
@@ -323,7 +366,7 @@ class Engine:
             detail={"spreadsheet_id": book.spreadsheet_id, "file_title": book.title, "tab_title": tab.title,
                     "url": book.url, "upload_id": upload_id},
         )])
-        return RunResult(run_id, tab.title, table, "succeeded", rows, upload_id=upload_id, note=self._merge_note(None))
+        return RunResult(run_id, tab.title, table, "succeeded", upload_id=upload_id, **done)
 
     def load_curl(
         self,
@@ -357,7 +400,7 @@ class Engine:
         if existing and existing.type != "curl":
             raise ValueError(f"{name!r} is already a {existing.type} source; pick another name")
         req, config, secrets = curl.prepare(text, self.secret_key, certificate)
-        response, payload, _ = curl.probe(req, config, secrets, client, certificate)
+        response, payload, _ = curl.probe(req, config, secrets, client, certificate, self.store.network)
         curl.settle(req, config, response, payload, all_pages=all_pages, page_size=page_size,
                     next_field=next_field, records_field=records_field)
         self.store.save_source(name, "curl", config)
@@ -372,6 +415,7 @@ class Engine:
         schema: str | None = None,
         table: str | None = None,
         test: bool = True,
+        use: dict[str, str] | None = None,
     ) -> list[str]:
         """Change a database table source's connection (or schema/table), keeping its name and table.
 
@@ -394,6 +438,9 @@ class Engine:
             config = {**fresh, **kept, "label": prepared.label}
         if password:
             config["password"] = encrypt_secret(password, self.secret_key)
+        if set(use or {}) - {"password"}:
+            raise ValueError("a database's saved secret goes in its password")
+        config = self._use_saved(config, use)
         if (schema and schema.strip()) or (table and table.strip()):
             items = dbconnect.db_tables(config)
             if len(items) > 1:
@@ -453,6 +500,7 @@ class Engine:
         certificate: dict[str, Any] | None = None,
         remove_certificate: bool = False,
         test: bool = True,
+        use: dict[str, str] | None = None,
     ) -> list[str]:
         """Change a curl source's request, secrets or client certificate, keeping its name and table.
 
@@ -488,10 +536,14 @@ class Engine:
             if secret not in config["variables"]:
                 raise ValueError(f"the request has no {secret}")
             # "Bearer abc" was stored whole; a new token on its own keeps the "Bearer "
-            scheme = curl.auth_scheme(decrypt_secrets(config["variables"][secret], self.secret_key))
+            now = saved.read(config["variables"][secret])
+            scheme = now[1] if now else curl.auth_scheme(decrypt_secrets(config["variables"][secret], self.secret_key))
             if scheme and not curl.auth_scheme(value):
                 value = scheme + value.strip()
             config["variables"][secret] = encrypt_secret(value, self.secret_key)
+        if "password" in (use or {}):
+            raise ValueError("the request has no password")
+        config = self._use_saved(config, use)
         url = curl.stored_request(config)["url"]
         if remove_certificate:
             config.pop("client_cert", None)
@@ -637,6 +689,7 @@ class Engine:
                     result = self.ingest_upload(
                         source, upload.filename, self.store.upload_content(upload.id),
                         mode="replace" if i == 0 else "append", keep_file=False,
+                        whole=len(history[start:]) == 1,  # the first of several files isn't the whole table
                     )
                 results.append(result)
                 done += result.rows
@@ -660,13 +713,19 @@ class Engine:
 
     def _sheet_increment(self, book: gsheets.Workbook, tab: gsheets.Tab, source: str, table: str) -> RunResult:
         """Add the tab's rows past the incremental column (the whole tab is fetched; sheets can't be asked for less)."""
-        p = incremental.plan(self.store, table)
+        try:
+            p = incremental.plan(self.store, table)
+        except incremental.ColumnGone as gone:
+            return self._load_sheet_tab(book, tab, source, table, "replace", [_in_full(table, gone.column)])
         if p.since is None:
             return self._load_sheet_tab(book, tab, source, table, "replace")
         run_id = self.store.start_run(source, DATASET_KEY, table, "incremental")
         origin = f"{source} - {book.title} / {tab.title}"
-        return self._write_increment(run_id, tab.title, table, origin, p,
-                                     lambda split=None: incremental.newer([tab.records], p.column, p.since, p.inclusive))
+        try:
+            return self._write_increment(run_id, tab.title, table, origin, p,
+                                         lambda split=None: incremental.newer([tab.records], p.column, p.since, p.inclusive))
+        except incremental.ColumnGone:
+            return self._load_sheet_tab(book, tab, source, table, "replace", [_in_full(table, p.column)])
 
     def _write_increment(self, run_id: int, key: str, table: str, origin: str, p: "incremental.Plan",
                          batches: Callable[..., Any], retry: tuple | None = None) -> RunResult:
@@ -684,15 +743,32 @@ class Engine:
             replaced = self.store.replace_older(table, p.key, run_id) if p.key and rows and not self.store.has_history(table) else 0
         except Exception as exc:
             self.store.delete_run_rows(table, run_id)  # all or nothing, like a replace
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, key, table, "failed", 0, error, mode="incremental", since=p.since,
+            if retry and self._column_gone(retry, p.column):
+                exc = incremental.ColumnGone(table, p.column)
+            if isinstance(exc, incremental.ColumnGone):  # the caller loads it in full instead
+                self.store.finish_run(run_id, "held", 0, None, [f"{p.column} is gone from the source; loaded in full instead."])
+                raise exc from None
+            failed = self._failed(run_id, table, exc)
+            return RunResult(run_id, key, table, **failed, mode="incremental", since=p.since,
                              detail=traceback.format_exc())
-        self.store.finish_run(run_id, "succeeded", rows)
+        done = self._done(run_id, table, rows, note, full=False)
         if rows:
             self.scan_keys(table)
-        return RunResult(run_id, key, table, "succeeded", rows, mode="incremental", since=p.since, replaced=replaced,
-                         note=self._merge_note(note))
+        return RunResult(run_id, key, table, "succeeded", mode="incremental", since=p.since, replaced=replaced, **done)
+
+    def _column_gone(self, retry: tuple, column: str) -> bool:
+        """After a database refused an incremental load: is it that the source no longer has the column?"""
+        conn, source, key, dataset = retry
+        if not getattr(conn, "reads_since", False) or not hasattr(conn, "metadata"):
+            return False
+        try:
+            now = conn.metadata(key)
+        except Exception:  # it's something else (the source can't be reached, say), which the load's own error tells
+            return False
+        if not now.columns or incremental.source_key([c.name for c in now.columns], column) is not None:
+            return False
+        self.store.save_dataset(source, now)
+        return True
 
     # -- file sets: every file matching a pattern in a server folder (filesets.py) -------------
 
@@ -701,7 +777,7 @@ class Engine:
         A column in any file becomes a column; rows from files without it are NULL. Each row's
         ET_source names its file."""
         table = targets.table_for(self.store.get_source(source))
-        files = filesets.matching_files(config.get("folder", ""), config["pattern"])
+        files = filesets.matching_files(config.get("folder", ""), config["pattern"], server_files=self.server_files)
         loadlog.step(f"{len(files):,} file{'s' if len(files) != 1 else ''} in {config.get('folder')} match {config['pattern']}")
         if not files:
             raise filesets.FileSetProblem(f"no file in {config.get('folder')} matches {config['pattern']}")
@@ -715,7 +791,7 @@ class Engine:
 
             for f in files:
                 try:
-                    conn = FileConnector(resolve_env(config, self._environ), content=f.read_bytes(), filename=f.name)
+                    conn = FileConnector(self._resolve(config), content=f.read_bytes(), filename=f.name)
                     [dataset] = conn.discover()
                 except Exception as exc:
                     raise ValueError(f"{f.name}: {exc}") from None
@@ -732,17 +808,16 @@ class Engine:
             rows = self.store.write(table, self._counted(table, batches()), "replace", run_id,
                                     origin=lambda: current["origin"])
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, DATASET_KEY, table, "failed", 0, error, detail=traceback.format_exc())
-        self.store.finish_run(run_id, "succeeded", rows)
+            failed = self._failed(run_id, table, exc)
+            return RunResult(run_id, DATASET_KEY, table, **failed, detail=traceback.format_exc())
+        done = self._done(run_id, table, rows, f"{len(files):,} file{'s' if len(files) != 1 else ''} matching {config['pattern']}",
+                          full=True)
         self.store.save_catalog(source, [DatasetInfo(
             key=DATASET_KEY, name=DATASET_KEY, kind="file", columns=[ColumnInfo(n, k) for n, k in columns.items()],
             row_count=rows, detail={"folder": config.get("folder"), "pattern": config["pattern"],
                                     "files": [f.name for f in files]})])
         self.scan_keys(table)
-        return RunResult(run_id, DATASET_KEY, table, "succeeded", rows,
-                         note=self._merge_note(f"{len(files):,} file{'s' if len(files) != 1 else ''} matching {config['pattern']}"))
+        return RunResult(run_id, DATASET_KEY, table, "succeeded", **done)
 
     def update_file_source(self, name: str, folder: str | None, pattern: str | None, new_name: str | None,
                            test: bool = True) -> tuple[str, list[str]]:
@@ -756,24 +831,24 @@ class Engine:
         warnings: list[str] = []
         if pattern is not None:
             if pattern.strip():
-                files = filesets.matching_files(folder or config.get("folder", ""), pattern)
+                files = filesets.matching_files(folder or config.get("folder", ""), pattern, server_files=self.server_files)
                 if test:
                     if not files:
                         raise filesets.FileSetProblem(f"no file in {folder or config.get('folder')} matches {pattern.strip()}")
                     first = files[0]
                     try:
-                        FileConnector(resolve_env(config, self._environ), content=first.read_bytes(), filename=first.name).discover()
+                        FileConnector(self._resolve(config), content=first.read_bytes(), filename=first.name).discover()
                     except Exception as exc:
                         raise ValueError(f"{first.name} can't be read: {exc}") from None
                 elif not files:
                     warnings.append("No file matches yet; the next load fails until one does.")
-                config.update(folder=str(filesets.check_folder(folder or config.get("folder", ""))), pattern=pattern.strip())
+                config.update(folder=str(filesets.check_folder(folder or config.get("folder", ""), server_files=self.server_files)), pattern=pattern.strip())
             else:
                 config.pop("pattern", None)
                 config.pop("folder", None)
         elif folder is not None and config.get("pattern"):
-            config["folder"] = str(filesets.check_folder(folder))
-            if test and not filesets.matching_files(config["folder"], config["pattern"]):
+            config["folder"] = str(filesets.check_folder(folder, server_files=self.server_files))
+            if test and not filesets.matching_files(config["folder"], config["pattern"], server_files=self.server_files):
                 raise filesets.FileSetProblem(f"no file in {config['folder']} matches {config['pattern']}")
         if config != src.config:
             self.store.save_source(name, "file", config)
@@ -819,22 +894,93 @@ class Engine:
                 kept = self._keep_for_resume(key, table, marks, info["rows"])
                 if kept:  # the earlier pages are still there: the next retry carries on from the new mark
                     kept["pages"] += info.get("pages", 0)
-                error = f"{type(exc).__name__}: {exc}"
-                self.store.finish_run(run_id, "failed", 0, error)
-                return [RunResult(run_id, key, table, "failed", 0, error, detail=detail, resume=kept)]
+                failed = self._failed(run_id, table, exc)
+                return [RunResult(run_id, key, table, **failed, detail=detail, resume=kept)]
         rows = info["rows"] + added
-        self.store.finish_run(run_id, "succeeded", rows)
+        done = self._done(run_id, table, rows, f"retried from {info['where']}: {info['rows']:,} rows kept + {added:,} new",
+                          full=True, whole=False)
         self.scan_keys(table)
-        return [RunResult(run_id, key, table, "succeeded", rows,
-                          note=f"retried from {info['where']}: {info['rows']:,} rows kept + {added:,} new")]
+        return [RunResult(run_id, key, table, "succeeded", **done)]
 
-    def _merge_note(self, note: str | None) -> str | None:
-        """Add what the last history merge on this thread did to a load's note."""
+    # -- finishing a load: what it did, and what changed since the last one (drift.py) -----------
+
+    def _failed(self, run_id: int, table: str, exc: Exception) -> dict[str, Any]:
+        """Record a load that didn't work, as the RunResult's status, rows, error and so on. One that was
+        held back on purpose (drift.Held) is a warning with what to do, not an error."""
+        self.store.take_load_facts(), self.store.take_load_warnings(), self.store.take_merge_stats()
+        if not isinstance(exc, drift.Held):
+            error = f"{type(exc).__name__}: {exc}"
+            self.store.finish_run(run_id, "failed", 0, error)
+            return {"status": "failed", "rows": 0, "error": error}
+        text = exc.text
+        try:  # say so if the missing column seems to have a new name
+            watch, known = getattr(_local, "watch", None), self.store.get_shape(table)
+            if watch and known and known["normal"]:
+                now, was = watch.shape({}), known["normal"]
+                gone, new = [c for c in was["columns"] if c not in now["columns"]], [c for c in now["columns"] if c not in was["columns"]]
+                for old, name in drift._renamed(gone, new, was["columns"], now["columns"]).items():
+                    text += f" {old} looks like it was renamed to {name} at the source."
+        except Exception:
+            log.exception("couldn't compare the columns of %s", table)
+        w = drift.warning("held", text, exc.todo)
+        loadlog.emit("warn", drift.said(w))
+        known = self.store.get_shape(table) or {}
+        self._keep_warnings(table, known.get("warnings"), [w])
+        self.store.finish_run(run_id, "held", 0, None, [drift.said(w)])
+        return {"status": "held", "rows": 0, "warnings": [drift.said(w)], "note": "warning: " + drift.said(w)}
+
+    def _keep_warnings(self, table: str, before: list[dict[str, str]] | None, now: list[dict[str, str]], **shapes: Any) -> None:
+        """A schema change stays on the table until someone has seen it; the rest is about the last load only."""
+        seen = [w for w in before or [] if w["kind"] == "schema" and w["text"] not in {n["text"] for n in now}]
+        self.store.save_shape(table, warnings=(seen + now)[-MAX_WARNINGS:] or None, changed_at=dt.datetime.now(dt.timezone.utc), **shapes)
+
+    def _done(self, run_id: int, table: str, rows: int, note: str | None = None, *, full: bool, whole: bool = True,
+              extra: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Record a load that worked: its note, and warnings about anything that changed since the load
+        before. `full`: it brought the whole table. `whole=False`: only part of it was watched (a retry)."""
+        facts, found = self.store.take_load_facts(), list(extra or [])
+        try:
+            watch, known = getattr(_local, "watch", None), self.store.get_shape(table) or {}
+            shapes: dict[str, Any] = {}
+            if watch and whole:
+                now, was = watch.shape(facts["kinds"]), known.get("normal")
+                odd: list[dict[str, str]] = []
+                if was:
+                    saved = self.store.get_table_key(table)
+                    changed = drift.compare_columns(table, was, now, full=full, kept=not full or facts["views"] is not None,
+                                                    views=facts["views"], key=saved and saved.get("key"),
+                                                    increment=self.store.get_increment(table))
+                    if any("incremental column" in w["todo"] for w in changed):
+                        found = []  # that says it already
+                    found += changed
+                    odd = drift.compare_values(table, was, now, full=full, not_deleted=facts["not_deleted"])
+                    found += odd
+                shapes = {"normal": drift.next_normal(was, now, full, bool(odd)), "latest": drift.next_normal(was, now, full, False)}
+            if shapes or found:
+                self._keep_warnings(table, known.get("warnings"), found, **shapes)
+        except Exception:  # a check never stops a load
+            log.exception("couldn't compare this load of %s with the ones before", table)
+        for w in found:
+            loadlog.emit("warn", drift.said(w))
+        texts = [drift.said(w) for w in found] + self.store.take_load_warnings()
+        self.store.finish_run(run_id, "succeeded", rows, warnings=texts)
+        return {"rows": rows, "note": self._merge_note(note, texts), "warnings": texts}
+
+    def expect(self, table: str) -> None:
+        """What the last load looked like is how this table is from now on; its warnings are dealt with."""
+        known = self.store.get_shape(table)
+        if known:
+            self.store.save_shape(table, normal=known["latest"] or known["normal"], warnings=None)
+
+    def _merge_note(self, note: str | None, warnings: list[str]) -> str | None:
+        """Add what the last history merge on this thread did to a load's note, and its warnings."""
         stats = self.store.take_merge_stats()
         parts = [note] if note else []
         if stats:
-            parts.append(f"history: {stats['new']:,} new, {stats['changed']:,} changed, {stats['unchanged']:,} unchanged")
-        parts += ["warning: " + w for w in self.store.take_load_warnings()]
+            parts.append(f"history: {stats['new']:,} new, {stats['changed']:,} changed, {stats['unchanged']:,} unchanged"
+                         + (f", {stats['deleted']:,} deleted in the source" if stats["deleted"] else "")
+                         + (f", {stats['returned']:,} back in the source" if stats["returned"] else ""))
+        parts += ["warning: " + w for w in warnings]
         return "; ".join(parts) or None
 
     def _table_of(self, source: str, name: str = DATASET_KEY) -> str:
@@ -1025,7 +1171,7 @@ class Engine:
                 table = targets.table_for(src, catalog[key].name)
                 # "auto": this table incrementally if it has an incremental column, else in full
                 key_mode = ("incremental" if table in chosen_columns or window else "replace") if mode == "auto" else mode
-                full_note = None
+                full_note, extra = None, []
                 if key_mode == "incremental" and window:
                     if self._has_statement_column(table):
                         results.append(self._ingest_statements(conn, source, key, table, window, batch_size))
@@ -1035,14 +1181,17 @@ class Engine:
                                  "load ran in full; incremental loads replace just their statements from now on")
                     loadlog.step(f"{table}: {full_note}")
                 elif key_mode == "incremental":
-                    p = incremental.plan(self.store, table)
-                    loadlog.step(f"{table}: incremental by {p.column}; " + (
-                        f"rows with {p.column} {'>=' if p.inclusive else '>'} {p.since}"
-                        + (f", replacing older copies by the natural key {' + '.join(p.key)}" if p.key else ", appended (no natural key)")
-                        if p.since is not None else "the table is empty, so it loads in full"))
-                    if p.since is not None:
-                        results.append(self._ingest_increment(conn, source, key, catalog[key], table, p, batch_size))
-                        continue
+                    try:
+                        p = incremental.plan(self.store, table)
+                        loadlog.step(f"{table}: incremental by {p.column}; " + (
+                            f"rows with {p.column} {'>=' if p.inclusive else '>'} {p.since}"
+                            + (f", replacing older copies by the natural key {' + '.join(p.key)}" if p.key else ", appended (no natural key)")
+                            if p.since is not None else "the table is empty, so it loads in full"))
+                        if p.since is not None:
+                            results.append(self._ingest_increment(conn, source, key, catalog[key], table, p, batch_size))
+                            continue
+                    except incremental.ColumnGone:
+                        extra = [_in_full(table, self.store.get_increment(table))]
                     # an empty (or missing) table: there is nothing to go on, so load it all
                 run_id = self.store.start_run(source, key, table, "replace" if key_mode == "incremental" else key_mode)
                 write_mode = "replace" if key_mode == "incremental" else key_mode
@@ -1062,15 +1211,18 @@ class Engine:
                         rows, note = self._write_or_split(conn, source, key, catalog[key], write)
                 except Exception as exc:
                     detail = traceback.format_exc()
+                    if isinstance(exc, drift.Held):
+                        results.append(RunResult(run_id, key, table, **self._failed(run_id, table, exc), detail=detail))
+                        continue
                     kept = self._keep_for_resume(key, table, marks, 0) if keep else None
                     error = f"{type(exc).__name__}: {exc}"
                     self.store.finish_run(run_id, "failed", 0, error + (f" ({kept['rows']:,} rows kept; a retry carries on "
                                                                         f"from {kept['where']})" if kept else ""))
                     results.append(RunResult(run_id, key, table, "failed", 0, error, detail=detail, resume=kept))
                 else:
-                    self.store.finish_run(run_id, "succeeded", rows)
                     note = "; ".join(n for n in (full_note, note) if n) or None
-                    results.append(RunResult(run_id, key, table, "succeeded", rows, note=self._merge_note(note)))
+                    done = self._done(run_id, table, rows, note, full=write_mode == "replace", extra=extra)
+                    results.append(RunResult(run_id, key, table, "succeeded", **done))
                     self.scan_keys(table)
         return results
 
@@ -1125,9 +1277,8 @@ class Engine:
                 records = conn.sample(key, rows)
                 origin = conn.origin(key)
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, key, target, "failed", 0, error, mode="sample", detail=traceback.format_exc())
+            failed = self._failed(run_id, target, exc)
+            return RunResult(run_id, key, target, **failed, mode="sample", detail=traceback.format_exc())
         return self._write_sample(run_id, source, key, target, records, origin, total)
 
     def _write_sample(self, run_id: int, source: str, key: str, table: str, records: list[dict], origin: str,
@@ -1136,9 +1287,8 @@ class Engine:
             rows = self.store.write(table, [records] if records else [], "replace", run_id,
                                     origin=f"{source} - {origin} (sample)", sample=True)
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, key, table, "failed", 0, error, mode="sample", detail=traceback.format_exc())
+            failed = self._failed(run_id, table, exc)
+            return RunResult(run_id, key, table, **failed, mode="sample", detail=traceback.format_exc())
         self.store.finish_run(run_id, "succeeded", rows)
         self._scan_quietly(table)  # now, so its key and incremental candidates show straight away
         of = f" of about {total:,}" if total else ""
@@ -1165,19 +1315,17 @@ class Engine:
                 rows, deleted = self.store.replace_statements(table, read, run_id, origin, lambda: list(conn.ran))
         except Exception as exc:
             detail = traceback.format_exc()
-            error = f"{type(exc).__name__}: {exc}"
-            self.store.finish_run(run_id, "failed", 0, error)
-            return RunResult(run_id, key, table, "failed", 0, error, mode="incremental", since=labels[0], detail=detail)
+            failed = self._failed(run_id, table, exc)
+            return RunResult(run_id, key, table, **failed, mode="incremental", since=labels[0], detail=detail)
         finally:
             conn.window = False
         ran = len(conn.ran)
-        self.store.finish_run(run_id, "succeeded", rows)
-        if rows:
-            self.scan_keys(table)
         note = (f"ran {ran:,} statement{'s' if ran != 1 else ''} ({span})"
                 + ("" if self.store.has_history(table) else f": their {deleted:,} old rows were replaced"))
-        return RunResult(run_id, key, table, "succeeded", rows, mode="incremental", since=labels[0],
-                         note=self._merge_note(note))
+        done = self._done(run_id, table, rows, note, full=False)
+        if rows:
+            self.scan_keys(table)
+        return RunResult(run_id, key, table, "succeeded", mode="incremental", since=labels[0], **done)
 
     def _ingest_increment(self, conn: Connector, source: str, key: str, dataset: DatasetInfo, table: str,
                           p: "incremental.Plan", batch_size: int) -> RunResult:
@@ -1193,6 +1341,11 @@ class Engine:
             return incremental.newer(conn.read(key, batch_size), p.column, p.since, p.inclusive)
 
         return self._write_increment(run_id, key, table, origin, p, batches, retry=(conn, source, key, dataset))
+
+
+def _in_full(table: str, column: str) -> dict[str, str]:
+    return drift.warning("schema", f"{column}, which incremental loads of {table} went by, is gone from the source, so it was loaded in full.",
+                         "Choose another incremental column in Preview Data; until then every load is a full one.")
 
 
 def incremental_problem(message: str) -> Exception:

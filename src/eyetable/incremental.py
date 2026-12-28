@@ -47,6 +47,14 @@ class IncrementalProblem(ValueError):
     """An incremental column that can't be used, or a load that can't be incremental."""
 
 
+class ColumnGone(IncrementalProblem):
+    """The incremental column isn't there any more: the load runs in full instead, and says so."""
+
+    def __init__(self, table: str, column: str):
+        super().__init__(f"{table} no longer has its incremental column {column}; choose another")
+        self.column = column
+
+
 # -- comparing values from a table and from a source ---------------------------------
 
 def parse_time(text: str) -> dt.datetime | None:
@@ -116,6 +124,8 @@ def newer(batches: Iterable[list[dict[str, Any]]], column: str, since: Any, incl
                 kept.append(record)
         if kept:
             yield kept
+    if found and not any(found.values()):  # rows came, and none of them has the column
+        raise ColumnGone("the source", column)
 
 
 # -- finding candidates -------------------------------------------------------------
@@ -202,7 +212,7 @@ def plan(store: CoreStore, table: str) -> Plan:
         return Plan(column, None, False, None)
     kinds = {c["name"]: c["type"] for c in store.columns(table)}
     if column not in kinds:
-        raise IncrementalProblem(f"{table} no longer has its incremental column {column}; choose another")
+        raise ColumnGone(table, column)
     saved = store.get_table_key(table)
     key = saved["key"] if saved and saved["key"] else None
     since = store.max_value(table, column, kinds[column])

@@ -203,7 +203,9 @@ class GroupRunner:
                                               incremental="auto" if incremental else False)
             failed = [r for r in loads if r.status == "failed"]
             hidden = loads and all(r.status == "skipped" for r in loads)
-            return {"status": "failed" if failed else "skipped" if hidden else "succeeded",
+            held = [r for r in loads if r.status == "held"]
+            return {"status": "failed" if failed else "skipped" if hidden else "held" if held else "succeeded",
+                    "warnings": [w for r in loads for w in r.warnings],
                     "rows": sum(r.rows for r in loads),
                     "tables": sum(1 for r in loads if r.status == "succeeded"),
                     "load": "incremental" if any(r.mode == "incremental" for r in loads) else "full",
@@ -220,11 +222,14 @@ class GroupRunner:
         tables = sum(1 for t in done["tables"] if t["status"] == "succeeded")  # tables this source populated
         # what this source actually did: incremental if any of its tables loaded incrementally
         load = "incremental" if any(t.get("mode") == "incremental" for t in done["tables"]) else "full"
+        warnings = [w for t in done["tables"] for w in t.get("warnings") or []]
         if done["status"] == "succeeded":
-            return {"status": "succeeded", "rows": rows, "tables": tables, "load": load, "error": None}
+            held = any(t["status"] == "held" for t in done["tables"])
+            return {"status": "held" if held else "succeeded", "rows": rows, "tables": tables, "load": load, "error": None,
+                    "warnings": warnings}
         if done["status"] == "cancelled":
             return {"status": "failed", "rows": rows, "tables": tables, "load": load, "error": "cancelled in the load queue"}
-        return {"status": "failed", "rows": rows, "tables": tables, "load": load,
+        return {"status": "failed", "rows": rows, "tables": tables, "load": load, "warnings": warnings,
                 "error": "; ".join(e["message"] for e in done["errors"]) or done["status"]}
 
     def _execute(self, key: int | str, name: str, members: list[str], run_id: int, google_token: str | None,
@@ -246,7 +251,7 @@ class GroupRunner:
                 except Exception as exc:  # one source failing must not stop the rest
                     entry.update(status="failed", error=str(exc).strip("'\"") or type(exc).__name__)
                 self.store.update_group_run(run_id, results)
-            ok = sum(1 for r in results if r["status"] in ("succeeded", "skipped"))  # a hidden source isn't a failure
+            ok = sum(1 for r in results if r["status"] in ("succeeded", "skipped", "held"))  # hidden, or left as it was with a warning
             status = "succeeded" if ok == len(results) else "failed" if ok == 0 else "partial"
             self.store.update_group_run(run_id, results, status)
             log.info("group %s run %s (%s): %s", name, run_id, status, [r["source"] for r in results])

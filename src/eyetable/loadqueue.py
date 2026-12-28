@@ -200,6 +200,10 @@ class LoadQueue:
 
     # -- running -------------------------------------------------------------------
 
+    def stop(self) -> None:
+        """Start no more loads; one that's running finishes."""
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
     def _run(self, item_id: str) -> None:
         with self._lock:
             item = self._find(item_id)
@@ -266,8 +270,8 @@ class LoadQueue:
                     if r.resume:  # it failed, but its complete pages are kept: offer a retry
                         item["resumable"] = dict(r.resume)
                     entry.update(status=r.status, rows=rows if r.status == "succeeded" else entry["rows"], mode=r.mode,
-                                 since=r.since, replaced=r.replaced, error=r.error, note=r.note, finished_at=_now())
-                    if r.status == "skipped":
+                                 since=r.since, replaced=r.replaced, error=r.error, note=r.note, warnings=list(r.warnings), finished_at=_now())
+                    if r.status in ("skipped", "held"):  # held: left as it was, with what to do in its warnings
                         continue
                     if r.status != "succeeded":
                         cancelled = item["cancel"] and "LoadCancelled" in (r.error or "")

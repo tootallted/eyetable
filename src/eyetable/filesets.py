@@ -39,7 +39,9 @@ def allowed_folders() -> list[Path]:
     return [Path(p.strip()).resolve() for p in raw.split(";") if p.strip()]
 
 
-def check_folder(folder: str) -> Path:
+def check_folder(folder: str, server_files: bool = True) -> Path:
+    if not server_files:  # a tenant's eyetable (tenants.py): the server's folders aren't theirs
+        raise FileSetProblem("files on the eyetable server can't be used here; drop the file on the page instead")
     if not folder or not folder.strip():
         raise FileSetProblem("give the folder on the eyetable server that holds the files")
     path = Path(folder.strip().strip('"')).expanduser()
@@ -67,9 +69,9 @@ def check_pattern(pattern: str) -> str:
     return pattern
 
 
-def matching_files(folder: str, pattern: str) -> list[Path]:
+def matching_files(folder: str, pattern: str, server_files: bool = True) -> list[Path]:
     """The files in `folder` (not its subfolders) whose names match `pattern`, by name."""
-    path, pattern = check_folder(folder), check_pattern(pattern)
+    path, pattern = check_folder(folder, server_files), check_pattern(pattern)
     found = [f for f in path.iterdir()
              if f.is_file() and fnmatch.fnmatch(f.name.lower(), pattern.lower()) and f.suffix.lower() in FILE_SUFFIXES]
     return sorted(found, key=lambda f: f.name.lower())

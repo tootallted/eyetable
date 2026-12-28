@@ -8,11 +8,17 @@ Creates eyetable's roles and database in a local Postgres, using .env:
                                   the data schema (EYETABLE_DATA_SCHEMA, default
                                   eyetable_raw), including tables created later, and
                                   every session it opens is read-only.
+  * EYETABLE_LIMITED_DATABASE_URL optional; the role that queries for people who may see
+                                  only some tables. It starts with no rights: eyetable
+                                  gives it just what each person may see, as they query.
   * EYETABLE_AUTHOR_DATABASE_URL  optional; the role that saves views and procedures from
                                   the query window. It owns its own schema
                                   (EYETABLE_VIEWS_SCHEMA, default eyetable_views), may
                                   read the data schema, and nothing else: none of
                                   eyetable's own tables.
+  * EYETABLE_PROVISION_DATABASE_URL optional; the role that makes each tenant's database and
+                                  logins (see Tenants in the README). Use /postgres as its
+                                  database. It can open none of the databases it makes.
 Safe to re-run: existing roles get their passwords reset to match .env, an
 existing database is left alone, and grants are re-applied. Then run
 `eyetable init`.
@@ -51,6 +57,10 @@ $readerUrl = Get-EnvValue "EYETABLE_QUERY_DATABASE_URL" -Optional
 $reader = if ($readerUrl) { Split-Url "EYETABLE_QUERY_DATABASE_URL" $readerUrl } else { $null }
 $authorUrl = Get-EnvValue "EYETABLE_AUTHOR_DATABASE_URL" -Optional
 $author = if ($authorUrl) { Split-Url "EYETABLE_AUTHOR_DATABASE_URL" $authorUrl } else { $null }
+$limitedUrl = Get-EnvValue "EYETABLE_LIMITED_DATABASE_URL" -Optional
+$limited = if ($limitedUrl) { Split-Url "EYETABLE_LIMITED_DATABASE_URL" $limitedUrl } else { $null }
+$provisionUrl = Get-EnvValue "EYETABLE_PROVISION_DATABASE_URL" -Optional
+$provision = if ($provisionUrl) { Split-Url "EYETABLE_PROVISION_DATABASE_URL" $provisionUrl } else { $null }
 $viewsSchema = Get-EnvValue "EYETABLE_VIEWS_SCHEMA" -Optional
 if (-not $viewsSchema) { $viewsSchema = "eyetable_views" }
 if ($viewsSchema -notmatch '^[a-z_][a-z0-9_]*$') { throw "EYETABLE_VIEWS_SCHEMA must be lowercase letters, digits and _" }
@@ -104,6 +114,21 @@ try {
         Write-Host "role $r may only read $schema (now and for tables created later); its sessions are read-only"
     }
 
+    if ($limited) {
+        if ($limited.User -eq $main.User -or ($reader -and $limited.User -eq $reader.User) -or ($author -and $limited.User -eq $author.User)) {
+            throw "EYETABLE_LIMITED_DATABASE_URL must use a role of its own"
+        }
+        Set-Role $limited
+        $l = $limited.User
+        foreach ($sql in @(
+            "GRANT CONNECT ON DATABASE $($main.Db) TO $l",
+            "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+            "ALTER ROLE $l SET default_transaction_read_only = on",
+            "ALTER ROLE $l SET statement_timeout = '60s'"
+        )) { Invoke-Sql $main.Db $sql | Out-Null }
+        Write-Host "role $l has no rights of its own; eyetable gives it what each person may see"
+    }
+
     if ($author) {
         if ($author.User -eq $main.User -or ($reader -and $author.User -eq $reader.User)) {
             throw "EYETABLE_AUTHOR_DATABASE_URL must use its own role, not eyetable's or the query window's"
@@ -128,6 +153,15 @@ try {
         }
         foreach ($sql in $sqls) { Invoke-Sql $main.Db $sql | Out-Null }
         Write-Host "role $a owns $viewsSchema and may read $schema; it can't reach eyetable's own tables"
+    }
+
+    if ($provision) {
+        foreach ($other in @($main, $reader, $limited, $author)) {
+            if ($other -and $other.User -eq $provision.User) { throw "EYETABLE_PROVISION_DATABASE_URL must use a role of its own" }
+        }
+        Set-Role $provision
+        Invoke-Sql "postgres" "ALTER ROLE $($provision.User) WITH CREATEDB CREATEROLE NOSUPERUSER" | Out-Null
+        Write-Host "role $($provision.User) may make databases and logins, for tenants"
     }
 } finally {
     Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue

@@ -11,6 +11,7 @@ Every row written to a data table carries these columns, ahead of its data:
   * ET_timestamp  when the row was written
   * ET_source     where it came from: "<source> - <table or API endpoint>"
   * ET_run_id     the ingestion run (eyetable.runs.id) that wrote it
+  * ET_TOMBSTONE  0; 1 once a full load of a history table no longer has the row's key
 
 SQLite is accepted too (schemas are ignored) so the engine can run in tests
 and quick local experiments without a Postgres server.
@@ -30,16 +31,25 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.mssql import DATETIME2 as MSSQL_DATETIME2
 from sqlalchemy.schema import CreateSchema
 
+from eyetable import drift
+from eyetable.drift import Held
 from eyetable.identifiers import column_name
 from eyetable.models import DatasetInfo
+from eyetable.network import Network
+from eyetable.people import PeopleTables, make_customer_tables, make_people_tables
 from eyetable.types import infer_columns, merge_kinds
 
 JSONType = sa.JSON().with_variant(JSONB(), "postgresql")
 
 ID_COLUMN = "ET_id"
+DATA_KEY_PREFIX = "etd_"
+CUBE_PREFIX = "et_cube_"  # models' kept totals (cubes.py)
 TIMESTAMP_COLUMN = "ET_timestamp"
 SOURCE_COLUMN = "ET_source"
 RUN_ID_COLUMN = "ET_run_id"
+# 0 for every row a load brings; 1 when a full load of a history table no longer has the row's key,
+# so it's gone from the source (see CoreStore._merge). The row is kept, but is no longer current.
+TOMBSTONE_COLUMN = "ET_TOMBSTONE"
 # Data columns may not take these names (compared case-insensitively, as SQLite does).
 # A history table's columns (see CoreStore._merge): which version of a row is current, and when
 # each version was current from and to (datetime, no zone; current versions run to 9999-12-31).
@@ -56,9 +66,10 @@ OLD_HISTORY_COLUMNS = {"ET_active": ACTIVE_COLUMN, "ET_fromdt": FROM_COLUMN, "ET
 FOREVER = dt.datetime(9999, 12, 31)
 # A statement set's rows say which statement brought them (eyetable.connectors.curl_source).
 STATEMENT_COLUMN = "ET_statement"
-RESERVED_COLUMNS = {c.lower() for c in (ID_COLUMN, TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, *HISTORY_COLUMNS)}
+RESERVED_COLUMNS = {c.lower() for c in (ID_COLUMN, TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, TOMBSTONE_COLUMN,
+                                          *HISTORY_COLUMNS)}
 # Every loaded table: ET_id, then the source's own columns, then these.
-META_COLUMNS = {TIMESTAMP_COLUMN: "timestamptz", SOURCE_COLUMN: "varchar", RUN_ID_COLUMN: "bigint"}
+META_COLUMNS = {TIMESTAMP_COLUMN: "timestamptz", SOURCE_COLUMN: "varchar", RUN_ID_COLUMN: "bigint", TOMBSTONE_COLUMN: "bigint"}
 
 
 def _now() -> dt.datetime:
@@ -211,6 +222,7 @@ class Run:
     started_at: dt.datetime | None
     finished_at: dt.datetime | None
     error: str | None
+    warnings: list[str] | None = None
 
 
 def _routed(fn: Callable) -> Callable:
@@ -227,7 +239,7 @@ def _routed(fn: Callable) -> Callable:
     return run
 
 
-class CoreStore:
+class CoreStore(PeopleTables):
     def __init__(self, url: str, meta_schema: str = "eyetable", data_schema: str = "eyetable_raw"):
         self.db = sa.create_engine(url)
         sqlite = self.db.dialect.name == "sqlite"
@@ -236,6 +248,7 @@ class CoreStore:
         self.schema_hooks: list = []  # called with each schema ensure_schema creates (QueryRunner shares it)
         self._merges = threading.local()  # the last history merge's counts, per thread (take_merge_stats)
         self._schemas_made: set[str] = set()
+        self.network = Network()  # its jump boxes, Microsoft sign-ins and, for a tenant, where it may connect
         self.secret_key: str | None = None  # set by the Engine: opens destinations' stored connections
         self._routes: dict[str, str] | None = None  # table ref -> destination, for sources routed elsewhere
         self._dest_stores: dict[str, tuple[Any, "CoreStore"]] = {}
@@ -271,6 +284,7 @@ class CoreStore:
             sa.Column("started_at", UTCDateTime()),  # likewise
             sa.Column("finished_at", UTCDateTime()),
             sa.Column("error", sa.Text),
+            sa.Column("warnings", JSONType),  # what changed since the load before, as sentences (see drift.py)
         )
         self.groups = sa.Table(
             "groups",
@@ -324,44 +338,8 @@ class CoreStore:
             sa.Column("connected_at", UTCDateTime(), nullable=False),
             sa.Column("last_used_at", UTCDateTime()),
         )
-        # Who may sign in, with which role, and the customers they belong to (see users.py).
-        self.users = sa.Table(
-            "users",
-            self.metadata,
-            sa.Column("email", sa.String(254), primary_key=True),
-            sa.Column("role", sa.String(16), nullable=False),
-            sa.Column("name", sa.Text),
-            sa.Column("created_at", UTCDateTime(), nullable=False),
-            sa.Column("updated_at", UTCDateTime(), nullable=False),
-            sa.Column("last_sign_in_at", UTCDateTime()),
-            sa.Column("last_provider", sa.String(16)),
-            sa.Column("disabled", sa.Boolean),  # true: may not sign in for now (empty means enabled)
-            sa.Column("password_hash", sa.Text),  # scrypt (passwords.py); none: Google / Microsoft only
-            sa.Column("must_change_password", sa.Boolean),  # a temporary password: choose your own first
-            sa.Column("password_set_at", UTCDateTime()),
-        )
-        # One-time password reset links (passwords.py): only each token's SHA-256 is kept.
-        self.password_resets = sa.Table(
-            "password_resets",
-            self.metadata,
-            sa.Column("token_hash", sa.String(64), primary_key=True),
-            sa.Column("email", sa.String(254), nullable=False),
-            sa.Column("expires_at", UTCDateTime(), nullable=False),
-            sa.Column("used_at", UTCDateTime()),
-        )
-        self.customers = sa.Table(
-            "customers",
-            self.metadata,
-            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
-            sa.Column("name", sa.String(80), nullable=False, unique=True),
-            sa.Column("created_at", UTCDateTime(), nullable=False),
-        )
-        self.user_customers = sa.Table(
-            "user_customers",
-            self.metadata,
-            sa.Column("email", sa.String(254), primary_key=True),
-            sa.Column("customer_id", sa.Integer, primary_key=True),
-        )
+        make_people_tables(self, UTCDateTime)  # who may sign in, their roles and customers (people.py)
+        make_customer_tables(self, UTCDateTime)
         # The databases sources can load into besides eyetable's own (see destinations.py); the
         # connection config keeps any password encrypted.
         self.destinations = sa.Table(
@@ -401,9 +379,68 @@ class CoreStore:
             sa.Column("api_enabled", sa.Boolean),  # its rows at GET /api/models/<name>/rows?key=...
             sa.Column("api_key", sa.Text),  # that key, encrypted
             sa.Column("api_query", JSONType),  # what it returns: {dimensions, measures}, as picked in the model window
+            sa.Column("limit_by", JSONType),  # the columns people's row limits are set on (model_access)
             sa.Column("created_by", sa.String(254)),
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # Which rows of a model each person sees: [{field: [values] or null for all}, ...]; a row is
+        # seen if any one of them lets it through. Nobody here (but power users) sees no rows.
+        self.model_access = sa.Table(
+            "model_access",
+            self.metadata,
+            sa.Column("model", sa.String(63), primary_key=True),
+            sa.Column("email", sa.String(254), primary_key=True),
+            sa.Column("rules", JSONType, nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # Saved secrets (saved.py): one password or key, by name, for every source that uses it; encrypted
+        self.saved_secrets = sa.Table(
+            "saved_secrets",
+            self.metadata,
+            sa.Column("name", sa.String(64), primary_key=True),
+            sa.Column("value", sa.Text, nullable=False),
+            sa.Column("note", sa.String(200)),
+            sa.Column("expires_on", sa.Date),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("changed_at", UTCDateTime(), nullable=False),  # its value, not its note
+            sa.Column("changed_by", sa.String(254)),
+        )
+        # When each saved secret was last used, and by what ("source:erp")
+        self.saved_secret_uses = sa.Table(
+            "saved_secret_uses",
+            self.metadata,
+            sa.Column("name", sa.String(64), primary_key=True),
+            sa.Column("used_by", sa.String(80), primary_key=True),
+            sa.Column("last_used_at", UTCDateTime(), nullable=False),
+        )
+        # Keys people make for Power BI, Excel or an AI assistant to read data as them; only their hashes.
+        self.data_keys = sa.Table(
+            "data_keys",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("email", sa.String(254), nullable=False, index=True),
+            sa.Column("name", sa.String(80), nullable=False),
+            sa.Column("key_hash", sa.String(64), nullable=False, unique=True),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("last_used_at", UTCDateTime()),
+        )
+        # Each model's kept totals (cubes.py): where they are, and how they were made.
+        self.model_fast = sa.Table(
+            "model_fast",
+            self.metadata,
+            sa.Column("model", sa.String(63), primary_key=True),
+            sa.Column("enabled", sa.Boolean, nullable=False),
+            sa.Column("keep", JSONType),  # columns to keep totals by, whatever their number of values
+            sa.Column("sql", sa.Text),  # the model's, when they were made
+            sa.Column("destination", sa.String(40)),
+            sa.Column("state", sa.String(16)),  # working, ready or failed
+            sa.Column("problem", sa.Text),
+            sa.Column("stale", sa.Boolean, nullable=False),
+            sa.Column("cube", JSONType),
+            sa.Column("built_at", UTCDateTime()),
+            sa.Column("built_run", sa.BigInteger),  # the last run whose rows are in them
+            sa.Column("took_ms", sa.BigInteger),
         )
         # One row at most: the Microsoft Entra sign-ins database connections use
         # (MSAL's token cache, encrypted; see entra.py).
@@ -450,11 +487,48 @@ class CoreStore:
             sa.Column("rows", sa.Integer, nullable=False),
             sa.Column("sampled_at", UTCDateTime(), nullable=False),
         )
+        # Per loaded table: what its loads normally look like, and what to tell people about (see drift.py).
+        self.table_shapes = sa.Table(
+            "table_shapes",
+            self.metadata,
+            sa.Column("table_name", sa.Text, primary_key=True),
+            sa.Column("normal", JSONType),  # the shape loads are compared with
+            sa.Column("latest", JSONType),  # the last load's, which "That's expected" makes the normal one
+            sa.Column("warnings", JSONType),
+            sa.Column("changed_at", UTCDateTime()),
+        )
+        # Who changed what (see audit.py). Only ever added to.
+        self.audit_log = sa.Table(
+            "audit_log",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("at", UTCDateTime(), nullable=False, index=True),
+            sa.Column("who", sa.String(320), nullable=False),
+            sa.Column("action", sa.Text, nullable=False),
+            sa.Column("was", sa.Text),
+            sa.Column("sql", sa.Text),
+        )
         self.hidden_tables = sa.Table(
             "hidden_tables",
             self.metadata,
             sa.Column("table_name", sa.Text, primary_key=True),
             sa.Column("hidden_at", UTCDateTime(), nullable=False),
+        )
+        # The environment settings sources may use as ${NAME} (credentials.py). Approved on the server
+        # itself (eyetable secrets allow), never through the page.
+        self.source_env = sa.Table(
+            "source_env",
+            self.metadata,
+            sa.Column("name", sa.Text, primary_key=True),
+            sa.Column("approved_at", UTCDateTime(), nullable=False),
+        )
+        # Small facts about the running server, such as which key it started with (vault.py).
+        self.server_state = sa.Table(
+            "server_state",
+            self.metadata,
+            sa.Column("name", sa.String(64), primary_key=True),
+            sa.Column("value", sa.Text, nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
         self.uploads = sa.Table(
             "uploads",
@@ -477,6 +551,7 @@ class CoreStore:
         with self.db.begin() as conn:
             for schema in {self.meta_schema, self.data_schema} - {None}:
                 conn.execute(CreateSchema(schema, if_not_exists=True))
+        self._make_source_env()
         self.metadata.create_all(self.db)
         self._add_new_columns()
         self._rename_history_columns()
@@ -486,10 +561,61 @@ class CoreStore:
                     conn.execute(sa.text(f"ALTER TABLE {self.qualified(self.ref(self.meta_schema, 'runs'))} "
                                          f"ALTER COLUMN {col} DROP NOT NULL"))
 
+    def _make_source_env(self) -> None:
+        """Make the list of settings sources may use. A database from before there was one starts with
+        those its sources already use (never eyetable's own), so they keep loading."""
+        from eyetable.credentials import env_refs, own_setting
+
+        insp = sa.inspect(self.db)
+        if insp.has_table("source_env", schema=self.meta_schema):
+            return
+        used: set[str] = set()
+        if insp.has_table("sources", schema=self.meta_schema):
+            used = {n for src in self.list_sources() for n in env_refs(src.config) if not own_setting(n)}
+        with self.db.begin() as conn:
+            self.source_env.create(conn)
+            if used:
+                conn.execute(sa.insert(self.source_env), [{"name": n, "approved_at": _now()} for n in sorted(used)])
+
+    def approved_env(self) -> set[str]:
+        """The environment settings sources may use as ${NAME}."""
+        self._make_source_env()  # a command run before the server was restarted after an update
+        with self.db.connect() as conn:
+            return set(conn.execute(sa.select(self.source_env.c.name)).scalars())
+
+    def approve_env(self, names: Iterable[str]) -> None:
+        from eyetable.credentials import SecretNotAllowedError, own_setting
+
+        names = sorted(set(names))
+        own = [n for n in names if own_setting(n)]
+        if own:
+            raise SecretNotAllowedError(f"{', '.join(own)}: eyetable's own settings can't be approved for sources")
+        new = [n for n in names if n not in self.approved_env()]
+        if new:
+            with self.db.begin() as conn:
+                conn.execute(sa.insert(self.source_env), [{"name": n, "approved_at": _now()} for n in new])
+
+    def disallow_env(self, name: str) -> bool:
+        """Stop sources using a setting; False if it wasn't approved."""
+        self._make_source_env()
+        with self.db.begin() as conn:
+            return bool(conn.execute(sa.delete(self.source_env).where(self.source_env.c.name == name)).rowcount)
+
+    def get_state(self, name: str) -> str | None:
+        self.server_state.create(self.db, checkfirst=True)
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.server_state.c.value).where(self.server_state.c.name == name)).scalar()
+
+    def set_state(self, name: str, value: str) -> None:
+        self.server_state.create(self.db, checkfirst=True)
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.server_state).where(self.server_state.c.name == name))
+            conn.execute(sa.insert(self.server_state).values(name=name, value=value, updated_at=_now()))
+
     def _add_new_columns(self) -> None:
         """Columns added after a table was first made (create_all leaves existing tables as they are)."""
         inspector = sa.inspect(self.db)
-        for table in (self.groups, self.group_runs, self.users, self.models):
+        for table in (self.groups, self.group_runs, self.users, self.models, self.runs):
             have = {c["name"] for c in inspector.get_columns(table.name, schema=self.meta_schema)}
             missing = [c for c in table.columns if c.name not in have]
             if missing:
@@ -498,6 +624,8 @@ class CoreStore:
                         conn.execute(sa.text(
                             f"ALTER TABLE {self.qualified(self.ref(self.meta_schema, table.name))} "
                             f"ADD COLUMN {self.db.dialect.identifier_preparer.quote(col.name)} {col.type.compile(dialect=self.db.dialect)}"))
+                    if any(c is self.users.c.access for c in missing):  # everyone from before saw everything, and still does
+                        conn.execute(sa.update(self.users).values(access={"all": True}))
 
     def _rename_history_columns(self) -> None:
         """History tables made before the columns were renamed: ET_active, ET_fromdt, ET_todt become
@@ -654,12 +782,13 @@ class CoreStore:
         with self.db.connect() as conn:
             return Run(**conn.execute(sa.select(self.runs).where(self.runs.c.id == run_id)).one()._mapping)
 
-    def finish_run(self, run_id: int, status: str, rows_written: int, error: str | None = None) -> None:
+    def finish_run(self, run_id: int, status: str, rows_written: int, error: str | None = None,
+                   warnings: list[str] | None = None) -> None:
         with self.db.begin() as conn:
             conn.execute(
                 sa.update(self.runs)
                 .where(self.runs.c.id == run_id)
-                .values(status=status, rows_written=rows_written, finished_at=_now(), error=error)
+                .values(status=status, rows_written=rows_written, finished_at=_now(), error=error, warnings=warnings or None)
             )
 
     def list_runs(self, source: str | None = None, limit: int = 50) -> list[Run]:
@@ -670,9 +799,9 @@ class CoreStore:
             return [Run(**r._mapping) for r in conn.execute(query).all()]
 
     def search_runs(self, text: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
-                    status: str | None = None, limit: int = 200) -> list[Run]:
+                    status: str | None = None, limit: int = 200, sources: set[str] | None = None) -> list[Run]:
         """Past loads, newest first: whose source or table contains `text` (any case), that
-        started between `since` and `until`, with `status`."""
+        started between `since` and `until`, with `status`, of any of `sources` (None: all)."""
         c = self.runs.c
         query = sa.select(self.runs).order_by(c.id.desc()).limit(limit)
         if text:
@@ -683,8 +812,12 @@ class CoreStore:
             query = query.where(when >= since)
         if until is not None:
             query = query.where(when <= until)
-        if status:
+        if status == "warned":  # worked, or was held back, with something to say
+            query = query.where(c.warnings.is_not(None), sa.cast(c.warnings, sa.Text) != "null")
+        elif status:
             query = query.where(c.status == status)
+        if sources is not None:
+            query = query.where(c.source.in_(sorted(sources)))
         with self.db.connect() as conn:
             return [Run(**r._mapping) for r in conn.execute(query).all()]
 
@@ -806,118 +939,6 @@ class CoreStore:
             )
             return result.rowcount
 
-    # -- users and customers (users.py) ---------------------------------------------
-
-    def list_users(self) -> list[dict[str, Any]]:
-        with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.users).order_by(self.users.c.email)).mappings().all()
-        return [dict(r) for r in rows]
-
-    def count_users(self) -> int:
-        with self.db.connect() as conn:
-            return conn.execute(sa.select(sa.func.count()).select_from(self.users)).scalar_one()
-
-    def get_user_role(self, email: str) -> str | None:
-        """The user's role; None for someone who isn't a user, or is disabled for now."""
-        with self.db.connect() as conn:
-            row = conn.execute(sa.select(self.users.c.role, self.users.c.disabled).where(self.users.c.email == email)).first()
-        return row.role if row and not row.disabled else None
-
-    def get_password(self, email: str) -> dict[str, Any] | None:
-        """The user's password hash, whether it's temporary, when it was set, and whether they're
-        disabled; None for someone who isn't a user."""
-        with self.db.connect() as conn:
-            row = conn.execute(sa.select(self.users.c.password_hash, self.users.c.must_change_password,
-                                         self.users.c.password_set_at, self.users.c.disabled, self.users.c.name)
-                               .where(self.users.c.email == email)).mappings().first()
-        return dict(row) if row else None
-
-    def set_password(self, email: str, password_hash: str | None, must_change: bool) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(
-                password_hash=password_hash, must_change_password=must_change, password_set_at=_now(), updated_at=_now()))
-            # a new password ends the reset links sent before it
-            conn.execute(sa.delete(self.password_resets).where(self.password_resets.c.email == email))
-
-    def add_password_reset(self, token_hash: str, email: str, expires_at: dt.datetime) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.delete(self.password_resets).where(self.password_resets.c.expires_at < _now()))
-            conn.execute(sa.insert(self.password_resets).values(token_hash=token_hash, email=email, expires_at=expires_at))
-
-    def use_password_reset(self, token_hash: str) -> str | None:
-        """The email a reset token is for, marking it used; None if it's unknown, used or expired."""
-        with self.db.begin() as conn:
-            row = conn.execute(sa.select(self.password_resets).where(
-                self.password_resets.c.token_hash == token_hash)).mappings().first()
-            if not row or row["used_at"] is not None or row["expires_at"] < _now():
-                return None
-            done = conn.execute(sa.update(self.password_resets).where(
-                self.password_resets.c.token_hash == token_hash, self.password_resets.c.used_at.is_(None))
-                .values(used_at=_now())).rowcount
-            return row["email"] if done == 1 else None
-
-    def set_user_disabled(self, email: str, disabled: bool) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(disabled=disabled, updated_at=_now()))
-
-    def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None) -> None:
-        """Add or change a user; `customer_ids` replaces their customers (None: none listed)."""
-        now = _now()
-        with self.db.begin() as conn:
-            old = conn.execute(sa.select(self.users).where(self.users.c.email == email)).mappings().first()
-            values = {"role": role, "updated_at": now}
-            if name:
-                values["name"] = name
-            if old:
-                conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
-            else:
-                conn.execute(sa.insert(self.users).values(email=email, created_at=now, **values))
-            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.email == email))
-            if customer_ids:
-                conn.execute(sa.insert(self.user_customers), [{"email": email, "customer_id": c} for c in customer_ids])
-
-    def delete_user(self, email: str) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.email == email))
-            conn.execute(sa.delete(self.users).where(self.users.c.email == email))
-
-    def touch_sign_in(self, email: str, provider: str, name: str | None) -> None:
-        values: dict[str, Any] = {"last_sign_in_at": _now(), "last_provider": provider}
-        if name:
-            values["name"] = name
-        with self.db.begin() as conn:
-            conn.execute(sa.update(self.users).where(self.users.c.email == email).values(**values))
-
-    def user_customer_ids(self, email: str) -> list[int]:
-        with self.db.connect() as conn:
-            return sorted(conn.execute(sa.select(self.user_customers.c.customer_id).where(
-                self.user_customers.c.email == email)).scalars())
-
-    def customer_members(self) -> dict[int, list[str]]:
-        with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.user_customers)).all()
-        out: dict[int, list[str]] = {}
-        for r in rows:
-            out.setdefault(r.customer_id, []).append(r.email)
-        return out
-
-    def list_customers(self) -> list[dict[str, Any]]:
-        with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.customers).order_by(self.customers.c.name)).mappings().all()
-        return [dict(r) for r in rows]
-
-    def save_customer(self, name: str, customer_id: int | None = None) -> int:
-        with self.db.begin() as conn:
-            if customer_id is None:
-                return conn.execute(sa.insert(self.customers).values(name=name, created_at=_now())).inserted_primary_key[0]
-            conn.execute(sa.update(self.customers).where(self.customers.c.id == customer_id).values(name=name))
-            return customer_id
-
-    def delete_customer(self, customer_id: int) -> None:
-        with self.db.begin() as conn:
-            conn.execute(sa.delete(self.user_customers).where(self.user_customers.c.customer_id == customer_id))
-            conn.execute(sa.delete(self.customers).where(self.customers.c.id == customer_id))
-
     # -- destinations ----------------------------------------------------------
 
     def list_destinations(self) -> list[Any]:
@@ -964,7 +985,7 @@ class CoreStore:
             conn.execute(sa.insert(self.models).values(  # its API (switch and key) stays as it was
                 name=name, destination=destination, sql=sql, created_by=old.created_by if old else created_by,
                 api_enabled=old.api_enabled if old else False, api_key=old.api_key if old else None,
-                api_query=old.api_query if old else None,
+                api_query=old.api_query if old else None, limit_by=old.limit_by if old else None,
                 created_at=old.created_at if old else now, updated_at=now))
 
     def set_model_api(self, name: str, enabled: bool, key_encrypted: str | None, query: dict[str, Any] | None) -> None:
@@ -975,6 +996,163 @@ class CoreStore:
     def delete_model(self, name: str) -> None:
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.models).where(self.models.c.name == name))
+            conn.execute(sa.delete(self.model_access).where(self.model_access.c.model == name))
+        self.delete_model_fast(name)
+
+    def set_model_limits(self, name: str, fields: list[str]) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.models).where(self.models.c.name == name).values(limit_by=fields or None, updated_at=_now()))
+
+    def model_rules(self, name: str) -> dict[str, list[dict[str, Any]]]:
+        """Each person's row limits on a model."""
+        c = self.model_access.c
+        with self.db.connect() as conn:
+            return {r.email: r.rules for r in conn.execute(sa.select(self.model_access).where(c.model == name).order_by(c.email))}
+
+    def models_for(self, email: str) -> set[str]:
+        """The models someone was given rows of."""
+        c = self.model_access.c
+        with self.db.connect() as conn:
+            return {r.model for r in conn.execute(sa.select(self.model_access).where(c.email == email.strip().lower())) if r.rules}
+
+    def save_model_rules(self, name: str, email: str, rules: list[dict[str, Any]]) -> None:
+        email, c = email.strip().lower(), self.model_access.c
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.model_access).where(c.model == name, c.email == email))
+            if rules:
+                conn.execute(sa.insert(self.model_access).values(model=name, email=email, rules=rules, updated_at=_now()))
+
+    def forget_person(self, email: str) -> None:
+        """Take away what someone was given here by name, so adding them again starts from nothing."""
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.model_access).where(self.model_access.c.email == email.strip().lower()))
+            conn.execute(sa.delete(self.data_keys).where(self.data_keys.c.email == email.strip().lower()))
+
+    # -- saved secrets (saved.py) ----------------------------------------------------
+
+    def list_saved(self) -> list[dict[str, Any]]:
+        """The saved secrets, without their values."""
+        c = self.saved_secrets.c
+        with self.db.connect() as conn:
+            return [dict(r) for r in conn.execute(sa.select(c.name, c.note, c.expires_on, c.changed_at, c.changed_by).order_by(c.name)).mappings()]
+
+    def saved_value(self, name: str) -> str | None:
+        """A saved secret's value, still encrypted."""
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.saved_secrets.c.value).where(self.saved_secrets.c.name == name)).scalar()
+
+    def save_saved(self, name: str, value: str | None, note: str | None, expires_on: dt.date | None, who: str | None, new: bool = False) -> None:
+        now, values = _now(), {"note": note, "expires_on": expires_on}
+        if value is not None:
+            values.update(value=value, changed_at=now, changed_by=who)
+        with self.db.begin() as conn:
+            if new:
+                conn.execute(sa.insert(self.saved_secrets).values(name=name, created_at=now, **values))
+            else:
+                conn.execute(sa.update(self.saved_secrets).where(self.saved_secrets.c.name == name).values(**values))
+
+    def delete_saved(self, name: str) -> None:
+        with self.db.begin() as conn:
+            for table in (self.saved_secret_uses, self.saved_secrets):
+                conn.execute(sa.delete(table).where(table.c.name == name))
+
+    def note_saved_use(self, names: Iterable[str], used_by: str) -> None:
+        u, now = self.saved_secret_uses, _now()
+        with self.db.begin() as conn:
+            for name in sorted(set(names)):
+                this = sa.and_(u.c.name == name, u.c.used_by == used_by)
+                conn.execute(sa.delete(u).where(this))
+                conn.execute(sa.insert(u).values(name=name, used_by=used_by, last_used_at=now))
+
+    def saved_uses(self) -> dict[tuple[str, str], dt.datetime]:
+        with self.db.connect() as conn:
+            return {(r.name, r.used_by): r.last_used_at for r in conn.execute(sa.select(self.saved_secret_uses))}
+
+    def replace_config(self, kind: str, name: str, was: dict[str, Any], config: dict[str, Any]) -> None:
+        """Change a source's or destination's config, unless someone else just has."""
+        table, key = (self.sources, "name") if kind == "source" else (self.destinations, "id")
+        with self.db.begin() as conn:
+            row = conn.execute(sa.select(table.c.config).where(table.c[key] == name).with_for_update()).first()
+            if row is None or row.config != was:
+                raise ValueError(f"{name} was changed by someone else just now; try again")
+            conn.execute(sa.update(table).where(table.c[key] == name).values(config=config, updated_at=_now()))
+
+    def forget_connections(self, destinations: Iterable[str]) -> None:
+        """These destinations connect afresh next time, with a password that has changed."""
+        for dest_id in destinations:
+            self._dest_stores.pop(dest_id, None)
+            with self.db.begin() as conn:  # and in eyetable's other processes
+                conn.execute(sa.update(self.destinations).where(self.destinations.c.id == dest_id).values(updated_at=_now()))
+
+    def add_data_key(self, email: str, name: str) -> str:
+        """A new key for someone; it's shown once, and only its hash is kept."""
+        key = DATA_KEY_PREFIX + secrets.token_urlsafe(32)
+        with self.db.begin() as conn:
+            conn.execute(sa.insert(self.data_keys).values(email=email.strip().lower(), name=name, created_at=_now(),
+                                                          key_hash=hashlib.sha256(key.encode()).hexdigest()))
+        return key
+
+    def list_data_keys(self, email: str) -> list[dict[str, Any]]:
+        c = self.data_keys.c
+        with self.db.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(
+                sa.select(c.id, c.name, c.created_at, c.last_used_at).where(c.email == email.strip().lower()).order_by(c.id))]
+
+    def remove_data_key(self, email: str, key_id: int) -> bool:
+        c = self.data_keys.c
+        with self.db.begin() as conn:
+            return bool(conn.execute(sa.delete(self.data_keys).where(c.id == key_id, c.email == email.strip().lower())).rowcount)
+
+    def whose_data_key(self, key: str) -> str | None:
+        c, now = self.data_keys.c, _now()
+        with self.db.begin() as conn:
+            row = conn.execute(sa.select(self.data_keys).where(c.key_hash == hashlib.sha256(key.encode()).hexdigest())).first()
+            if row is None:
+                return None
+            if row.last_used_at is None or (now - row.last_used_at).total_seconds() > 60:
+                conn.execute(sa.update(self.data_keys).where(c.id == row.id).values(last_used_at=now))
+            return row.email
+
+    def list_model_fast(self) -> list[Any]:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.model_fast)).all()
+
+    def get_model_fast(self, name: str) -> Any:
+        with self.db.connect() as conn:
+            return conn.execute(sa.select(self.model_fast).where(self.model_fast.c.model == name)).first()
+
+    def save_model_fast(self, name: str, **values: Any) -> None:
+        t = self.model_fast
+        with self.db.begin() as conn:
+            if not conn.execute(sa.update(t).where(t.c.model == name).values(**values)).rowcount:
+                conn.execute(sa.insert(t).values(**{"model": name, "enabled": True, "stale": False, **values}))
+
+    def stale_models(self) -> None:
+        """Every model's totals are worked out again: something other than a load may have changed its tables."""
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.model_fast).values(stale=True))
+
+    def delete_model_fast(self, name: str) -> None:
+        kept = self.get_model_fast(name)
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.model_fast).where(self.model_fast.c.model == name))
+        if kept is not None:
+            self.drop_cube_tables(p["name"] for p in (kept.cube or {}).get("parts", []))
+
+    def drop_cube_tables(self, names: Iterable[str]) -> None:
+        with self.db.begin() as conn:
+            for name in names:
+                if name.startswith(CUBE_PREFIX):
+                    conn.execute(sa.text(f"DROP TABLE IF EXISTS {self.qualified(self.ref(self.meta_schema, name))}"))
+
+    def last_good_run(self, sources: set[str] | None) -> int:
+        """The last run that loaded something: of these sources, or (None) of any."""
+        c = self.runs.c
+        query = sa.select(sa.func.max(c.id)).where(c.status == "succeeded")
+        if sources is not None:
+            query = query.where(c.source.in_(sorted(sources)))
+        with self.db.connect() as conn:
+            return conn.execute(query).scalar() or 0
 
     # -- jump boxes (jumpbox.py) ----------------------------------------------
 
@@ -1107,6 +1285,7 @@ class CoreStore:
             conn.execute(sa.delete(self.hidden_tables).where(self.hidden_tables.c.table_name == table))
             conn.execute(sa.delete(self.table_history).where(self.table_history.c.table_name == table))
             conn.execute(sa.delete(self.table_samples).where(self.table_samples.c.table_name == table))
+            conn.execute(sa.delete(self.table_shapes).where(self.table_shapes.c.table_name == table))
 
     # -- key scans and natural keys ------------------------------------------
 
@@ -1130,6 +1309,46 @@ class CoreStore:
     def save_table_key(self, table: str, columns: list[str] | None) -> None:
         """Set (or, with None, clear) the natural key of a table."""
         self._upsert_key_row(table, key_columns=columns, key_set_at=_now() if columns else None)
+
+    # -- what a table's loads look like (drift.py) --------------------------------------
+
+    def get_shape(self, table: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(sa.select(self.table_shapes).where(self.table_shapes.c.table_name == table)).first()
+        return dict(row._mapping) if row else None
+
+    def save_shape(self, table: str, **values: Any) -> None:
+        with self.db.begin() as conn:
+            done = conn.execute(sa.update(self.table_shapes).where(self.table_shapes.c.table_name == table).values(**values))
+            if not done.rowcount:
+                conn.execute(sa.insert(self.table_shapes).values(table_name=table, **values))
+
+    def table_warnings(self) -> dict[str, list[dict[str, str]]]:
+        """What people should know about each table's loads, until they say they've seen it."""
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(self.table_shapes.c.table_name, self.table_shapes.c.warnings)).all()
+        return {r.table_name: r.warnings for r in rows if r.warnings}
+
+    # -- the change log (audit.py) ---------------------------------------------------
+
+    def add_audit(self, who: str, action: str, was: str | None = None, sql: str | None = None) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.insert(self.audit_log).values(at=_now(), who=who[:320], action=action, was=was, sql=sql))
+
+    def list_audit(self, text: str | None = None, since: dt.datetime | None = None, until: dt.datetime | None = None,
+                   limit: int = 200) -> list[dict[str, Any]]:
+        """Changes, newest first; `text` is part of who, what it was or what it became."""
+        c = self.audit_log.c
+        query = sa.select(self.audit_log).order_by(c.id.desc()).limit(limit)
+        for word in (text or "").lower().split():
+            like = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            query = query.where(sa.or_(*(sa.func.lower(x).like(like, escape="\\") for x in (c.who, c.action, c.was))))
+        if since is not None:
+            query = query.where(c.at >= since)
+        if until is not None:
+            query = query.where(c.at <= until)
+        with self.db.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(query)]
 
     # -- renaming a source ---------------------------------------------------------
 
@@ -1199,17 +1418,34 @@ class CoreStore:
         self._merges.warnings.append(text)
 
     def _warn_missing(self, table: str, missing: list[str], deps: list[str]) -> None:
-        """Columns the table has but this load doesn't: kept, and NULL in the rows it writes."""
-        if not missing:
+        """Columns the table has but this load doesn't: kept, and NULL in the rows it writes. Whoever ran the
+        load tells people, the first time (drift.py)."""
+        from eyetable import loadlog
+
+        self._merges.views = deps
+        if missing:
+            loadlog.step(f"{', '.join(missing)} not in this load: kept in {table}, NULL in its rows")
+
+    def take_load_facts(self) -> dict[str, Any]:
+        """What the last load on this thread wrote (once): its columns' kinds, and, when the table keeps
+        columns the load doesn't have, the views on it (None: such columns went)."""
+        facts = {"kinds": getattr(self._merges, "kinds", None) or {}, "views": getattr(self._merges, "views", None),
+                 "not_deleted": bool(getattr(self._merges, "not_deleted", False))}
+        self._merges.kinds = self._merges.views = self._merges.not_deleted = None
+        return facts
+
+    def _held_by_type(self, exc: Exception, table: str, tgt: dict[str, Any], src: dict[str, Any], deps: list[str]) -> None:
+        """Raise Held if `exc` is a value that doesn't fit its column's type, which can't be changed here."""
+        if not isinstance(exc, sa.exc.DBAPIError) or not isinstance(exc, (sa.exc.DataError, sa.exc.ProgrammingError, sa.exc.NotSupportedError)):
             return
-        cols = ", ".join(missing)
-        many = len(missing) != 1
-        text = (f"{cols} {'are' if many else 'is'} no longer in the source, so {'they were' if many else 'it was'} kept in "
-                f"{table} and loaded as NULL")
-        if deps:
-            text += (f" (views depend on {table}: {', '.join(deps)}); check that "
-                     f"{'those views' if len(deps) != 1 else 'the view'} still give{'s' if len(deps) == 1 else ''} what you expect")
-        self._warn(text)
+        wider = [c for c in src if c in tgt and merge_kinds(kind_of(tgt[c]), kind_of(src[c])) not in (kind_of(tgt[c]), None)]
+        if not wider:
+            return
+        cols = ", ".join(f"{c} ({kind_of(tgt[c])} in the table, {kind_of(src[c])} now)" for c in wider)
+        raise Held(f"Values in {cols} no longer fit {table}, so nothing was loaded and the table was left as it was.",
+                   "Fix the odd values at the source and load again" + (
+                       f", or drop the views built on it ({', '.join(deps)}), load, and make them again: the column's type can "
+                       "change once nothing depends on it." if deps else ".")) from exc
 
     @_routed
     def dependent_views(self, table: str) -> list[str]:
@@ -1240,11 +1476,13 @@ class CoreStore:
         return self.qualified(ref)
 
     def _merge(self, table: str, batches: Iterable[list[dict[str, Any]]], run_id: int, origin: Any,
-               key: list[str]) -> int:
+               key: list[str], full: bool = False) -> int:
         """Load batches into a history table by its natural key `key`: a key not there yet is added
         (ET_isCurrent 1, ET_fromdate now, ET_todate 9999-12-31); a key whose other columns changed gets a
         new version the same way and its current version is closed (ET_isCurrent 0, ET_todate now); an
-        unchanged row is left as it is. Nothing is ever deleted. Returns the rows read."""
+        unchanged row is left as it is. Nothing is ever deleted: with `full` (the batches are the whole
+        source), a current row whose key didn't come in is closed and gets ET_TOMBSTONE 1. A key that comes
+        in again, in any load, gets a new current version, and its flag goes back to 0. Returns the rows read."""
         from eyetable import loadlog
 
         schema, name = self.split(table)
@@ -1252,26 +1490,46 @@ class CoreStore:
         loadlog.step(f"{table} keeps history: reading the load into {incoming}, then merging it by {' + '.join(key)}")
         rows = self.write(incoming, batches, "replace", run_id, origin=origin)
         try:
-            stats = self._merge_into(table, incoming, key, rows)
+            if not rows and self.table_exists(table):  # nothing came, not even columns to merge by
+                if full:
+                    raise Held(f"The source gave no rows at all, so {table} was left as it was and nothing was marked as deleted.",
+                               "Check that the source is right and that its login can still see the rows, then load again.")
+                return 0
+            if full and drift.far_fewer(rows, ((self.get_shape(table) or {}).get("normal") or {}).get("rows")):
+                loadlog.step(f"{rows:,} rows is far fewer than usual, so the rows that didn't come aren't marked as deleted")
+                self._merges.not_deleted, full = True, False
+            stats = self._merge_into(table, incoming, key, rows, full)
+        except sa.exc.DBAPIError as exc:
+            self._held_by_type(exc, table, {c["name"]: c["type"] for c in self.columns(table)},
+                               {c["name"]: c["type"] for c in self.columns(incoming)}, self.dependent_views(table))
+            raise
         finally:
             with self.db.begin() as conn:
                 conn.execute(sa.text(f"DROP TABLE IF EXISTS {self.qualified(incoming)}"))
         self._merges.stats = stats
         loadlog.step(f"History merge into {table}: {stats['new']:,} new, {stats['changed']:,} changed "
-                     f"(their old versions closed), {stats['unchanged']:,} unchanged")
+                     f"(their old versions closed), {stats['unchanged']:,} unchanged"
+                     + (f", {stats['deleted']:,} no longer in the source ({TOMBSTONE_COLUMN} set to 1)" if stats["deleted"] else "")
+                     + (f", {stats['returned']:,} back in the source ({TOMBSTONE_COLUMN} set to 0)" if stats["returned"] else ""))
         return rows
 
-    def _merge_into(self, table: str, incoming: str, key: list[str], rows: int) -> dict[str, int]:
+    def _merge_into(self, table: str, incoming: str, key: list[str], rows: int,
+                    full: bool = False) -> dict[str, int]:
         db = self.db
         prep = db.dialect.identifier_preparer
         q = prep.quote
         clock = dt.datetime.now()  # the server's local time, kept to the millisecond
         now = clock.replace(microsecond=clock.microsecond // 1000 * 1000)
+        if full and not rows and self.table_exists(table):  # more likely a source gone wrong than every row deleted
+            raise ValueError(f"this full load has no rows, which would mark every row of {table} as deleted. Nothing was changed.")
         inc_cols = {c["name"]: c["type"] for c in self.columns(incoming)}
         missing = [k for k in key if k not in inc_cols]
         if missing:
-            raise ValueError(f"this load has no column {', '.join(missing)}, part of {table}'s natural key; "
-                             "a history table merges by it")
+            raise Held(f"This load has no column {', '.join(missing)}, which {table} is matched up by (its natural key), so "
+                       "nothing was loaded and the table was left as it was.",
+                       "If the column was only left out by mistake, put it back at the source and load again. If it's gone for "
+                       "good or has a new name, clear the natural key in Preview Data, load, and choose the new one; clearing it "
+                       "starts the table's history over, so export the old versions first if you need them.")
         qi = self.qualified(incoming)
         keys_sql = ", ".join(q(k) for k in key)
         with db.connect() as conn:
@@ -1290,17 +1548,28 @@ class CoreStore:
             with db.begin() as conn:
                 self._rename(conn, incoming, name)
                 self._add_history_columns(conn, table, now)
-            return {"new": rows, "changed": 0, "unchanged": 0}
+            return {"new": rows, "changed": 0, "unchanged": 0, "deleted": 0, "returned": 0}
         tgt_cols = {c["name"]: c["type"] for c in self.columns(table)}
         with db.begin() as conn:
             if ACTIVE_COLUMN not in tgt_cols:  # history just turned on: today's rows are the first versions
                 self._add_history_columns(conn, table, now)
+            if TOMBSTONE_COLUMN not in tgt_cols:  # made before there were tombstones
+                self._add_tombstone(conn, table)
             for c, typ in inc_cols.items():  # a column first seen in this load
                 if c not in tgt_cols and c not in meta:
                     self._add_column(conn, self.qualified(table), c, typ.compile(dialect=db.dialect))
                     tgt_cols[c] = typ
+            deps = self.dependent_views(table)
+            if not deps and db.dialect.name != "sqlite":  # a column whose new values need a wider type gets it
+                for c, typ in inc_cols.items():
+                    if c in meta or c in key or c not in tgt_cols:
+                        continue
+                    widened = merge_kinds(kind_of(tgt_cols[c]), kind_of(typ))
+                    if widened != kind_of(tgt_cols[c]) and widened is not None:
+                        self._alter_type(conn, self.qualified(table), c, sa_type(widened).compile(dialect=db.dialect))
+                        tgt_cols[c] = sa_type(widened)
             data = [c for c in tgt_cols if c not in meta]
-            self._warn_missing(table, [c for c in data if c not in inc_cols and c not in key], self.dependent_views(table))
+            self._warn_missing(table, [c for c in data if c not in inc_cols and c not in key], deps)
             t, i = q(name), "i"
             text = self._text_sql
 
@@ -1315,6 +1584,12 @@ class CoreStore:
             changed = " OR ".join(
                 self._distinct(as_text(i, c) if c in inc_cols else f"CAST(NULL AS {text}){exact}", as_text("{T}", c))
                 for c in data if c not in key) or "1 = 0"
+            tomb, came_in = q(TOMBSTONE_COLUMN), f"EXISTS (SELECT 1 FROM {qi} {i} WHERE {same_key.replace('{T}', t)})"
+            returned = conn.execute(sa.text(
+                f"UPDATE {self.qualified(table)} SET {tomb} = 0 WHERE {tomb} = 1 AND {came_in}")).rowcount or 0
+            deleted = conn.execute(sa.text(
+                f"UPDATE {self.qualified(table)} SET {tomb} = 1, {q(ACTIVE_COLUMN)} = 0, {q(TO_COLUMN)} = :now "
+                f"WHERE {q(ACTIVE_COLUMN)} = 1 AND NOT {came_in}"), {"now": now}).rowcount or 0 if full else 0
             closed = conn.execute(sa.text(
                 f"UPDATE {self.qualified(table)} SET {q(ACTIVE_COLUMN)} = 0, {q(TO_COLUMN)} = :now "
                 f"WHERE {q(ACTIVE_COLUMN)} = 1 AND EXISTS (SELECT 1 FROM {qi} {i} WHERE "
@@ -1327,15 +1602,22 @@ class CoreStore:
                     return f"{i}.{q(c)}"
                 return f"CAST({i}.{q(c)} AS {tgt_cols[c].compile(dialect=db.dialect)})"
 
-            cols = data + [TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, ACTIVE_COLUMN, FROM_COLUMN, TO_COLUMN]
+            cols = data + [TIMESTAMP_COLUMN, SOURCE_COLUMN, RUN_ID_COLUMN, TOMBSTONE_COLUMN,
+                           ACTIVE_COLUMN, FROM_COLUMN, TO_COLUMN]
             select = [value(c) for c in data] + [f"{i}.{q(TIMESTAMP_COLUMN)}", f"{i}.{q(SOURCE_COLUMN)}",
-                                                 f"{i}.{q(RUN_ID_COLUMN)}", "1", ":now", ":forever"]
+                                                 f"{i}.{q(RUN_ID_COLUMN)}", "0", "1", ":now", ":forever"]
             inserted = conn.execute(sa.text(
                 f"INSERT INTO {self.qualified(table)} ({', '.join(q(c) for c in cols)}) "
                 f"SELECT {', '.join(select)} FROM {qi} {i} WHERE NOT EXISTS (SELECT 1 FROM {self.qualified(table)} h "
                 f"WHERE h.{q(ACTIVE_COLUMN)} = 1 AND {same_key.replace('{T}', 'h')})"),
                 {"now": now, "forever": FOREVER}).rowcount or 0
-        return {"new": inserted - closed, "changed": closed, "unchanged": rows - inserted}
+        return {"new": inserted - closed - returned, "changed": closed, "unchanged": rows - inserted, "deleted": deleted,
+                "returned": returned}
+
+    def _add_tombstone(self, conn: sa.Connection, table: str) -> None:
+        """Give a table made before ET_TOMBSTONE the column, 0 in every row it has."""
+        self._add_column(conn, self.qualified(table), TOMBSTONE_COLUMN,
+                         f"{sa_type(META_COLUMNS[TOMBSTONE_COLUMN]).compile(dialect=self.db.dialect)} NOT NULL DEFAULT 0")
 
     def _add_history_columns(self, conn: sa.Connection, table: str, now: dt.datetime) -> None:
         q = self.db.dialect.identifier_preparer.quote
@@ -1418,6 +1700,10 @@ class CoreStore:
         try:
             ran = labels()
             deleted = self._swap_statements(table, incoming, ran)
+        except sa.exc.DBAPIError as exc:
+            self._held_by_type(exc, table, {c["name"]: c["type"] for c in self.columns(table)},
+                               {c["name"]: c["type"] for c in self.columns(incoming)}, self.dependent_views(table))
+            raise
         finally:
             with self.db.begin() as conn:
                 conn.execute(sa.text(f"DROP TABLE IF EXISTS {self.qualified(incoming)}"))
@@ -1438,6 +1724,9 @@ class CoreStore:
         deps = self.dependent_views(table)
         self._warn_missing(table, [c for c in tgt_cols if c not in meta and c not in inc_cols], deps)
         with db.begin() as conn:
+            if TOMBSTONE_COLUMN not in tgt_cols:  # made before there were tombstones
+                self._add_tombstone(conn, table)
+                tgt_cols[TOMBSTONE_COLUMN] = inc_cols[TOMBSTONE_COLUMN]
             for c, typ in inc_cols.items():
                 if c in meta:
                     continue
@@ -1665,9 +1954,9 @@ class CoreStore:
         if cached and cached[0] == row.updated_at:
             return cached[1]
         from eyetable import dbconnect
-        from eyetable.credentials import decrypt_secrets
+        from eyetable import saved
 
-        engine, _ = dbconnect.make_engine(decrypt_secrets(row.config, self.secret_key), fast=True)
+        engine, _ = dbconnect.make_engine(saved.open_config(self, row.config, self.secret_key), fast=True, network=self.network)
         store = DataStore(self, engine, row.schema_name, dest_id)
         self._dest_stores[dest_id] = (row.updated_at, store)
         return store
@@ -1678,7 +1967,7 @@ class CoreStore:
     def is_work_table(table: str) -> bool:
         """eyetable's in-between tables (staging, incoming rows), which get no view."""
         name = table.rsplit(".", 1)[-1]
-        return name.endswith(("__stg", "__incoming")) or name.startswith("et_reorder_")
+        return name.endswith(("__stg", "__incoming")) or name.startswith(("et_reorder_", CUBE_PREFIX))
 
     def as_of_function(self, table: str) -> str:
         """On SQL Server, the ref of a history table's as-of function: dbo.parts__data_as_of. Postgres has
@@ -1780,7 +2069,8 @@ class CoreStore:
     def move_table_settings(self, old: str, new: str) -> None:
         """A table's natural key and scan, incremental column and hidden flag follow it to a new name."""
         with self.db.begin() as conn:
-            for table in (self.table_keys, self.table_increments, self.hidden_tables, self.table_history, self.table_samples):
+            for table in (self.table_keys, self.table_increments, self.hidden_tables, self.table_history, self.table_samples,
+                          self.table_shapes):
                 conn.execute(sa.delete(table).where(table.c.table_name == new))
                 conn.execute(sa.update(table).where(table.c.table_name == old).values(table_name=new))
 
@@ -1824,6 +2114,7 @@ class CoreStore:
             loadlog.step(f"{table} holds a sample; it's replaced by this load")
             self._drop_data(table)
             self.set_sampled(table, None)
+        self._merges.kinds = self._merges.views = self._merges.not_deleted = None
         self._merges.warnings = []  # this load's own (an earlier failed load's don't carry over)
         deps = self.dependent_views(table)
         if deps:
@@ -1848,6 +2139,7 @@ class CoreStore:
         resume: bool = False,
         in_place_for: list[str] | None = None,
         plain: bool = False,
+        whole: bool = True,
     ) -> int:
         """Write record batches into `table` in the data schema; return rows written.
 
@@ -1860,12 +2152,17 @@ class CoreStore:
         A replace that fails drops its staging table, unless `keep_on_failure`:
         then the rows written so far stay in it for a retry, which passes
         `resume` to add the rest to them and swap the whole table in.
+
+        Into a history table, a replace also marks the rows that are gone from the
+        source (ET_TOMBSTONE, see _merge), unless `whole` is False: the batches are
+        only part of the table, so a key missing from them says nothing. A resumed
+        load reads just the rest, so it never marks any.
         """
         if mode not in ("replace", "append"):
             raise ValueError(f"unknown write mode {mode!r}")
         key = None if plain else self.history_key(table)
         if key:  # a history table is never replaced: every load merges into it
-            return self._merge(table, batches, run_id, origin, key)
+            return self._merge(table, batches, run_id, origin, key, full=mode == "replace" and whole and not resume)
         from eyetable import loadlog
 
         target = f"{table}__stg" if mode == "replace" else table
@@ -1878,9 +2175,11 @@ class CoreStore:
         rows = 0
         try:
             for batch in batches:
-                meta = {TIMESTAMP_COLUMN: _now(), SOURCE_COLUMN: origin() if callable(origin) else origin, RUN_ID_COLUMN: run_id}
+                meta = {TIMESTAMP_COLUMN: _now(), SOURCE_COLUMN: origin() if callable(origin) else origin, RUN_ID_COLUMN: run_id,
+                        TOMBSTONE_COLUMN: 0}
                 rows += writer.write(batch, meta)
             writer.finish(reorder=(mode == "replace"))
+            self._merges.kinds = {c: k for c, k in writer.columns.items() if c not in META_COLUMNS}
         except BaseException:
             if mode == "replace" and not keep_on_failure:  # don't leave a half-built staging table behind
                 self.drop_staging(table)
@@ -1924,6 +2223,7 @@ class CoreStore:
                 conn.execute(sa.text(f"INSERT INTO {qt} ({', '.join(q(c) for c in cols)}) "
                                      f"SELECT {', '.join(value(c) for c in cols)} FROM {qs} ORDER BY {q(ID_COLUMN)}"))
         except Exception as exc:
+            self._held_by_type(exc, table, tgt, src, deps)
             raise ValueError(f"{table} couldn't be loaded in place (views depend on it: {', '.join(deps)}), so it was "
                              f"left as it was: {str(exc).splitlines()[0]}") from exc
         with db.begin() as conn:
@@ -1972,7 +2272,7 @@ class _TableWriter:
     """Creates and evolves one data table as batches arrive.
 
     A new table is created from the first batch, so its columns run ET_id, the
-    source's columns, then ET_timestamp, ET_source, ET_run_id. A column first
+    source's columns, then ET_timestamp, ET_source, ET_run_id, ET_TOMBSTONE. A column first
     seen later can only be added at the end; finish(reorder=True) then rebuilds
     the table in that order (a replace's staging table, before it's swapped in).
     """
@@ -2000,6 +2300,10 @@ class _TableWriter:
             for col in existing:
                 if col["name"] != ID_COLUMN:  # the database assigns ET_id
                     self.columns[col["name"]] = kind_of(col["type"])
+            if TOMBSTONE_COLUMN not in self.columns:  # made before there were tombstones
+                with store.db.begin() as conn:
+                    store._add_tombstone(conn, table)
+                self.columns[TOMBSTONE_COLUMN] = META_COLUMNS[TOMBSTONE_COLUMN]
         else:
             self.pending = True
         self._rebuild()
@@ -2102,7 +2406,12 @@ class _TableWriter:
                 if widened != current:
                     # SQLite is dynamically typed, so only the bookkeeping changes there.
                     if db.dialect.name != "sqlite":
-                        self.store._alter_type(conn, qualified, col, sa_type(widened).compile(dialect=db.dialect))
+                        try:
+                            self.store._alter_type(conn, qualified, col, sa_type(widened).compile(dialect=db.dialect))
+                        except sa.exc.DBAPIError as exc:  # Postgres won't, while a view uses the column
+                            self.store._held_by_type(exc, self.table, {col: sa_type(current)}, {col: sa_type(widened)},
+                                                     self.store.dependent_views(self.table))
+                            raise
                     self.columns[col] = widened
                     changed = True
         if changed:
@@ -2149,11 +2458,11 @@ class DataStore(CoreStore):
 
 # Everything that isn't a data operation is eyetable's own bookkeeping: a DataStore asks the core.
 _DATA_OPERATIONS = {
-    "write", "_write", "_merge", "_merge_into", "_add_history_columns", "replace_statements", "_swap_statements",
+    "write", "_write", "_merge", "_merge_into", "_add_history_columns", "_add_tombstone", "replace_statements", "_swap_statements",
     "_refill", "replace_older", "delete_run_rows", "drop_staging", "trim_staging", "table_exists", "columns",
     "count_rows", "read_table", "max_value", "archive_table", "refresh_current_view", "drop_current_view",
     "dependent_views", "current_view", "current_rows", "ensure_schema", "qualified", "split", "ref", "is_work_table",
-    "_warn", "_warn_missing", "take_merge_stats", "take_load_warnings", "mssql", "_add_column", "_alter_type",
+    "_warn", "_warn_missing", "_held_by_type", "take_load_facts", "take_merge_stats", "take_load_warnings", "mssql", "_add_column", "_alter_type",
     "_rename", "_text_sql", "_distinct", "data_for", "_base_table", "_drop_data", "as_of_function",
 }
 

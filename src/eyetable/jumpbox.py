@@ -94,9 +94,17 @@ class Jump:
     username: str
     private_key: str  # plain, in memory only
     host_key: str | None
+    guard: Any = None  # for a tenant: where it may connect (network.Guard)
 
 
-def _reach(host: str, port: int, timeout: float) -> socket.socket:
+def _reach(host: str, port: int, timeout: float, guard: Any = None) -> socket.socket:
+    if guard is not None:  # a tenant's jump box: only somewhere it may reach (network.py)
+        from eyetable.network import BlockedAddress
+
+        try:
+            host = guard.check(host, port)[0]
+        except BlockedAddress as exc:
+            raise JumpError(str(exc)) from None
     try:
         return socket.create_connection((host, port), timeout=timeout)
     except socket.gaierror:
@@ -108,9 +116,9 @@ def _reach(host: str, port: int, timeout: float) -> socket.socket:
                         "running and reachable from the eyetable server?") from None
 
 
-def server_key(host: str, port: int, timeout: float = CONNECT_TIMEOUT) -> paramiko.PKey:
+def server_key(host: str, port: int, timeout: float = CONNECT_TIMEOUT, guard: Any = None) -> paramiko.PKey:
     """The jump box's own host key, as it presents it now."""
-    t = paramiko.Transport(_reach(host, port, timeout))
+    t = paramiko.Transport(_reach(host, port, timeout, guard))
     try:
         t.banner_timeout = timeout
         t.start_client(timeout=timeout)
@@ -123,7 +131,7 @@ def server_key(host: str, port: int, timeout: float = CONNECT_TIMEOUT) -> parami
 
 def open_transport(jump: Jump, timeout: float = CONNECT_TIMEOUT) -> paramiko.Transport:
     """An authenticated SSH connection to the jump box, after checking it is the one trusted."""
-    t = paramiko.Transport(_reach(jump.host, jump.port, timeout))
+    t = paramiko.Transport(_reach(jump.host, jump.port, timeout, jump.guard))
     try:
         t.banner_timeout = timeout
         t.auth_timeout = timeout
@@ -251,8 +259,9 @@ class Forwarder:
 class JumpHosts:
     """The jump boxes in eyetable.jump_hosts, and the tunnels open through them."""
 
-    def __init__(self, store, secret_key: str | None):
+    def __init__(self, store, secret_key: str | None, guard: Any = None):
         self.store = store
+        self.guard = guard
         self.secret_key = secret_key
         self._forwards: dict[tuple[str, str, int], Forwarder] = {}
         self._lock = threading.Lock()
@@ -263,7 +272,7 @@ class JumpHosts:
         if row is None:
             raise JumpError(f"there's no jump box named {name}", 404)
         return Jump(row.name, row.host, row.port, row.username,
-                    decrypt_secrets({"k": row.private_key}, self.secret_key)["k"], row.host_key)
+                    decrypt_secrets({"k": row.private_key}, self.secret_key)["k"], row.host_key, self.guard)
 
     def forward(self, name: str, host: str, port: int) -> int:
         """A local port that reaches host:port through the jump box (made, and checked, when first asked)."""
@@ -347,7 +356,7 @@ class JumpHosts:
     def trust(self, name: str, seen: str) -> None:
         """Trust the jump box's host key, if it is still the one whose fingerprint was checked."""
         row = self._row(name)
-        key = server_key(row.host, row.port)
+        key = server_key(row.host, row.port, guard=self.guard)
         if fingerprint(key) != (seen or "").strip():
             raise JumpError(f"the jump box now presents {fingerprint(key)}, not the fingerprint you checked; test it again", 409)
         self.store.save_jump_host(name, host_key=key_line(key))
@@ -380,18 +389,3 @@ class JumpHosts:
         if row is None:
             raise JumpError(f"there's no jump box named {name}", 404)
         return row
-
-
-# The jump boxes of the running eyetable (set by create_app); dbconnect asks it for tunnels.
-_hosts: JumpHosts | None = None
-
-
-def use(hosts: JumpHosts | None) -> None:
-    global _hosts
-    _hosts = hosts
-
-
-def forward(name: str, host: str, port: int) -> int:
-    if _hosts is None:
-        raise JumpError("jump boxes aren't available in this eyetable process")
-    return _hosts.forward(name, host, port)

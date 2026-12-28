@@ -86,6 +86,13 @@
   body.role-reader [data-fold="load"], body.role-reader #destination-add, body.role-reader #group-new,
   body.role-reader .load-btns, body.role-reader #q-save, body.role-reader .route-stat select + button,
   body.role-reader #jump-add, body.role-reader .jump-actions, body.role-reader .jump-check button { display: none !important; }
+  /* a developer uses the connections and keys power users set up, but doesn't change them */
+  body.role-operator [data-sub="db"], body.role-operator #destination-add, body.role-operator .route-stat select,
+  body.role-operator #jump-add, body.role-operator .jump-actions, body.role-operator .jump-check button,
+  body.role-operator .power, body.role-operator .power-only, body.role-reader .power-only { display: none !important; }
+  /* someone who sees only some of the data: what the API doesn't offer them */
+  body.limited [data-sub="gs"], body.limited [data-sub="curl"], body.limited [data-sub="db"], body.limited #destination-add,
+  body.limited .route-stat select, body.limited #jump-add, body.limited #q-save, body.limited .unlimited { display: none !important; }
   .settings .signin .actions { gap: 10px; }
   .token-box { margin-top: 6px; font-size: 13px; }
   .token-box summary { cursor: pointer; color: var(--muted); }
@@ -193,6 +200,7 @@
   .runs-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; align-items: end; }
   .runs-filters .runs-quick { grid-column: 1 / -1; font-size: 13px; color: var(--muted); }
   .runs-table td.err { color: var(--err); white-space: normal; overflow-wrap: anywhere; max-width: 420px; font-size: 12.5px; }
+  .runs-table td.warned { color: var(--warn); white-space: normal; overflow-wrap: anywhere; max-width: 420px; font-size: 12.5px; }
   .q-item { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; background: var(--surface); }
   .q-item.q-queued { border-left-color: var(--muted); }
   .q-item.q-succeeded { border-color: color-mix(in srgb, var(--ok) 40%, transparent); border-left-color: var(--ok); background: var(--ok-soft); }
@@ -260,7 +268,7 @@
   #ge-notify-msg.ok { color: var(--ok); } #ge-notify-msg.err { color: var(--err); }
   .st { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
   .st.succeeded { background: var(--ok-soft); color: var(--ok); }
-  .st.partial { background: var(--warn-soft); color: var(--warn); }
+  .st.partial, .st.held { background: var(--warn-soft); color: var(--warn); }
   .st.failed { background: var(--err-soft); color: var(--err); }
   .st.skipped, .st.other { background: var(--surface-2); color: var(--muted); }
   .hide-btn { color: var(--muted); }
@@ -374,6 +382,9 @@
   .flag.pk { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
   .flag.ic { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
   .flag.h { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  button.flag.look { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); cursor: pointer; }
+  .look-item { margin-bottom: 8px; }
+
   .flag.sample { background: var(--surface-2); color: var(--muted); border-style: dashed; }
   .load-btns > .btn.sample-btn { width: 88px; }
   .sources-table th.flags-col, .sources-table td.flags-col { width: 1%; padding-left: 2px; padding-right: 2px; }
@@ -617,7 +628,7 @@
   .mx-api .hint { flex-basis: 100%; color: var(--muted); }
   .mx-api .what { flex-basis: 100%; }
   .mx-api .what code { font: 12px var(--mono); }
-  body.role-reader .mx-api button.change { display: none !important; }
+  body.role-reader .mx-api button.change, body.role-operator .mx-api button.change { display: none !important; }
   /* charts of a model's results: categorical slots in fixed order, hairline chrome */
   .viz { --viz-grid: #e7e9ed; --viz-axis: #c2c7cf;
          --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
@@ -683,6 +694,34 @@
   .tbl-cols { list-style: none; margin: 0 0 4px; padding: 0 8px 0 30px; }
   .tbl-cols button { display: flex; gap: 8px; width: 100%; background: none; border: 0; cursor: pointer; padding: 2px 6px; border-radius: 4px; text-align: left; color: inherit; font-family: var(--mono); font-size: 12px; }
   .tbl-cols button:hover { background: var(--surface-2); }
+  .tbl-cols li.col { display: flex; align-items: center; }
+  .tbl-cols li.col > button:first-child { flex: 1; min-width: 0; }
+  button.from, .tbl-cols button.from { flex: none; width: auto; background: none; border: 0; cursor: pointer; padding: 2px 6px; border-radius: 4px;
+    color: var(--accent); font: 11px var(--sans, inherit); text-decoration: underline; }
+  .from-box { padding: 10px 14px; }
+  .from-box .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  #audit-list { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
+  .lim, .mx-more { flex-basis: 100%; display: grid; gap: 10px; }
+  .lim[hidden], #use-panel[hidden], #bill-panel[hidden], #saved-panel[hidden] { display: none; }
+  .saved-one { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .saved-due { color: var(--warn); background: var(--warn-soft); padding: 0 8px; border-radius: 999px; font-size: 12.5px; }
+  .saved-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+  .saved-form .field { flex: 1 1 150px; min-width: 0; }
+  .saved-form .field input { width: 100%; }
+  #use-panel, #bill-panel, #saved-panel { display: grid; gap: 10px; }
+  .use-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .use-line .lbl { width: 90px; font-weight: 600; font-size: 13px; }
+  .use-line input { flex: 1 1 220px; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+  .mx-more ul { margin: 6px 0; padding-left: 18px; }
+  .mx-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .lim-p { border-top: 1px solid var(--border); padding-top: 8px; display: grid; gap: 8px; }
+  .lim-line { display: flex; flex-wrap: wrap; gap: 12px; }
+  .lim-line fieldset { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; min-width: 180px; max-width: 100%; }
+  .lim-line label { display: block; font-size: 13px; }
+  .lim-v { max-height: 190px; overflow: auto; margin-top: 4px; }
+  .lim-e { display: grid; gap: 8px; }
+  .warn-t { font-size: 12.5px; color: var(--warn, #8a5a00); }
+  pre.plain-text { font: 12.5px/1.55 var(--mono); white-space: pre; overflow: auto; margin: 10px 0 0; }
   .tbl-cols .t { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
   .dock-tables .none { padding: 8px 14px; color: var(--muted); }
   @media (max-width: 760px) {
@@ -919,6 +958,11 @@
       <div class="gs sub-body" id="sub-db" hidden>
         <textarea id="db-conn" aria-label="Connection string" spellcheck="false" autocomplete="off"
           placeholder="Driver={ODBC Driver 18 for SQL Server};Server=tcp:yourserver.database.windows.net,1433;Database=yourdb;Uid=…;Pwd={…};Encrypt=yes;"></textarea>
+        <div class="actions">
+          <button class="btn small" id="db-fill-bc" type="button">Business Central</button>
+          <button class="btn small" id="db-fill-365" type="button">Dynamics 365</button>
+          <span class="hint">put in what each needs; replace the parts in angle brackets</span>
+        </div>
         <div class="db-reach">
           <button class="btn" id="db-connect" type="button" disabled>Connect</button>
           <label for="db-jump">Reach it</label>
@@ -1259,7 +1303,7 @@
           <label class="field">From <input type="datetime-local" id="runs-from"></label>
           <label class="field">To <input type="datetime-local" id="runs-to"></label>
           <label class="field">Status <select id="runs-status">
-            <option value="">Any</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option>
+            <option value="">Any</option><option value="warned">Worth a look</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option>
             <option value="running">Running</option></select></label>
           <div class="runs-quick">Quick pick:
             <button type="button" class="link" data-hours="24">last 24 hours</button> ·
@@ -1269,6 +1313,23 @@
         </div>
         <div class="sf-note" id="runs-note" role="status"></div>
         <div class="table-wrap db-list" id="runs-list"></div>
+      </div>
+      <div><button class="btn small" id="use-toggle" type="button" aria-expanded="false">Use the data in Power BI or an AI assistant</button></div>
+      <div id="use-panel" hidden></div>
+      <div class="power-only"><button class="btn small" id="saved-toggle" type="button" aria-expanded="false">Saved passwords and keys</button></div>
+      <div id="saved-panel" class="power-only" hidden></div>
+      <div class="power-only" id="bill-box" hidden><button class="btn small" id="bill-toggle" type="button" aria-expanded="false">Billing and your account</button></div>
+      <div id="bill-panel" class="power-only" hidden></div>
+      <div class="power-only"><button class="btn small" id="audit-toggle" type="button" aria-expanded="false">Show who changed what</button></div>
+      <div id="audit-panel" class="power-only" hidden>
+        <div class="runs-filters">
+          <label class="field">Who or what <input type="search" id="audit-text" placeholder="A person, table or action" autocomplete="off" spellcheck="false"></label>
+          <label class="field">From <input type="datetime-local" id="audit-from"></label>
+          <label class="field">To <input type="datetime-local" id="audit-to"></label>
+          <button class="btn small" id="audit-copy" type="button">Copy</button>
+        </div>
+        <div class="sf-note" id="audit-note" role="status"></div>
+        <pre class="plain-text" id="audit-list"></pre>
       </div>
     </div>
   </section>
@@ -1341,16 +1402,18 @@
   // OAuth client ID for "Sign in with Google" (read private sheets as yourself). Not a secret.
   var GOOGLE_CLIENT_ID = '946481321542-o8rgrirru07iie5hlg892chjoj5329p7.apps.googleusercontent.com';  // project eyetable (adventag.com), Internal
 
-  var API_BASE = 'https://isle-recommendations-exterior-ruby.trycloudflare.com';
+  var API_BASE = 'https://mom-vbulletin-latest-trend.trycloudflare.com';
 
   (function () {
     'use strict';
     var SOURCE_NAME = /^[a-z][a-z0-9_]{0,62}$/;
-    var ET_COLUMNS = ['ET_id', 'ET_timestamp', 'ET_source', 'ET_run_id', 'ET_isCurrent', 'ET_fromdate', 'ET_todate', 'ET_statement'];
+    var ET_COLUMNS = ['ET_id', 'ET_timestamp', 'ET_source', 'ET_run_id', 'ET_TOMBSTONE', 'ET_isCurrent', 'ET_fromdate', 'ET_todate', 'ET_statement'];
     var KEY_BASE = 'eyetable.apiBase', KEY_TOKEN = 'eyetable.apiToken';
 
     var state = { base: '', token: '', connected: false, sources: [], file: null, dest: 'new', selected: null, expanded: {} };
     var $ = function (id) { return document.getElementById(id); };
+
+    var KEY_TENANT = 'eyetable.tenant';  // the tenant a super admin chose for this tab
 
     // -- storage (each access guarded: private windows and blocked storage throw) --
     function read(store, key) { try { return window[store].getItem(key) || ''; } catch (e) { return ''; } }
@@ -1433,6 +1496,8 @@
     // One call to the API. Network failures are marked so api() can retry them.
     function request(path, options) {
       var headers = Object.assign({ Authorization: 'Bearer ' + state.token }, options.headers || {});
+      var tenant = read('sessionStorage', KEY_TENANT);  // a super admin's choice; everyone else has just their own
+      if (tenant) headers['X-Eyetable-Tenant'] = tenant;
       return fetch(state.base.replace(/\/+$/, '') + path, Object.assign({}, options, { headers: headers }))
         .catch(function () {
           var err = new Error("Can't reach the eyetable API at " + state.base +
@@ -1444,6 +1509,10 @@
           return res.text().then(function (text) {
             var body = null;
             try { body = text ? JSON.parse(text) : null; } catch (e) {}
+            if (tenant && (res.status === 403 || res.status === 404 || res.status === 503) && body && /tenant|eyetable (is paused|isn.t)/.test(String(body.detail))) {
+              write('sessionStorage', KEY_TENANT, '');  // the tenant chosen before is paused or gone: back to the home one
+              return request(path, options);
+            }
             if (!res.ok) {
               var detail = body && body.detail, info = null;
               if (detail && typeof detail === 'object' && detail.message) { info = detail; detail = detail.message; }
@@ -1777,7 +1846,7 @@
         return cell;
       }
       (s.tags || []).forEach(function (t) { cell.appendChild(hashChip(t, setTagFilter, state.tagFilter === t)); });
-      var add = el('button', { type: 'button', class: 'add', text: (s.tags || []).length ? '✎' : '+ tag',
+      var add = el('button', { type: 'button', class: 'unlimited add', text: (s.tags || []).length ? '✎' : '+ tag',
         title: 'Edit tags for ' + s.name, 'aria-label': 'Edit tags for ' + s.name });
       add.addEventListener('click', function () { state.editingTags = s.name; renderSources(); });
       cell.appendChild(add);
@@ -1912,7 +1981,9 @@
     function renderSources() {
       var wrap = clear($('sources'));
       if (!state.sources.length) {
-        wrap.appendChild(el('div', { class: 'empty', text: 'No sources yet. Drop a CSV to create your first one.' }));
+        wrap.appendChild(el('div', { class: 'empty', text: state.me && state.me.sees_nothing
+          ? 'Your access hasn\u2019t been set up yet. Ask the person who invited you to choose what you can see.'
+          : state.me && state.me.limited ? 'There\u2019s nothing here that you can see yet.' : 'No sources yet. Drop a CSV to create your first one.' }));
         return;
       }
       renderTagFilter();
@@ -2003,6 +2074,27 @@
       return out;
     }
 
+    // What changed in a table's loads, and what to do about it (eyetable/drift.py), until someone has seen it.
+    function showWarnings(t) {
+      var box = clear($('top-msg'));
+      var b = el('div', { class: 'banner warn', role: 'status' }, [el('strong', { text: fullTable(t.table) })].concat(t.warnings.map(function (w) {
+        return el('div', { class: 'look-item' }, [el('div', { text: w.text }), el('div', null, [el('strong', { text: 'What to do: ' }), w.todo])]);
+      })));
+      var held = t.warnings.some(function (w) { return w.kind === 'held'; });
+      var ok = el('button', { class: 'btn small', type: 'button', text: t.warnings.some(function (w) { return w.kind === 'data'; }) ? 'That\u2019s expected' : 'Got it',
+        title: held ? 'Clears this; it comes back if the next load can\u2019t go in either' : 'Clears this, and compares later loads with the last one' });
+      ok.addEventListener('click', function () {
+        ok.disabled = true;
+        api('/api/tables/' + encodeURIComponent(t.table) + '/expected', { method: 'POST' }).then(function () { clear(box); return refreshSourcesOnly(); },
+          function (err) { ok.disabled = false; b.appendChild(el('div', { text: err.message })); });
+      });
+      var later = el('button', { class: 'btn small', type: 'button', text: 'Close' });
+      later.addEventListener('click', function () { clear(box); });
+      b.appendChild(el('div', { class: 'actions' }, [ok, later]));
+      box.appendChild(b);
+      box.scrollIntoView({ block: 'center' });
+    }
+
     // [PK] a natural key, [IC] an incremental column, [H] history kept: a table's set-up at a glance.
     function flagsCell(t) {
       var flags = [];
@@ -2010,6 +2102,12 @@
       if (t && t.incremental) flags.push(el('span', { class: 'flag ic', text: 'IC', title: 'Incremental column: ' + t.incremental }));
       else if (t && t.statement_window) flags.push(el('span', { class: 'flag ic', text: 'IC', title: windowText(t.statement_window) }));
       if (t && t.history) flags.push(el('span', { class: 'flag h', text: 'H', title: 'Keeps history: loads merge by the natural key' }));
+      if (t && t.warnings && t.warnings.length) {
+        var look = el('button', { class: 'flag look', type: 'button', text: 'LOOK', title: t.warnings.map(function (w) { return w.text + ' ' + w.todo; }).join('\n\n'),
+          'aria-label': 'Something changed in ' + t.table + ': see what' });
+        look.addEventListener('click', function (e) { e.stopPropagation(); showWarnings(t); });
+        flags.push(look);
+      }
       if (t && t.sampled) flags.push(el('span', { class: 'flag sample', text: 'SAMPLE',
         title: 'Holds just a sample (its first rows), to set its key and incremental column; its next load replaces it with the whole table' }));
       return el('td', { class: 'flags-col', 'data-label': flags.length ? 'Set up' : '' }, flags.length ? [el('span', { class: 'flags' }, flags)] : []);
@@ -2521,6 +2619,17 @@
       return input;
     }
 
+    // Choosing a saved secret for one place of a source (Saved passwords and keys): for power users, once there are any
+    function ssSaved(place, what) {
+      var d = ss.data, now = d.uses && d.uses[place];
+      if (!(d.saved && d.saved.length)) return now ? el('p', { class: 'hint', text: what + ': the saved secret ' + now + '.' }) : null;
+      var pick = el('select', { 'data-place': place }, [el('option', { value: '', text: now ? now + ' (in use)' : 'Its own' })].concat(
+        d.saved.filter(function (n) { return n !== now; }).map(function (n) { return el('option', { value: n, text: n }); })));
+      pick.addEventListener('change', ssChanged);
+      ss.inputs.use.push(pick);
+      return setField('Saved secret for ' + what, pick, now ? 'Typing one above gives this source its own again.' : null);
+    }
+
     function ssFile(name, accept) {
       var input = el('input', { type: 'file', accept: accept });
       input.addEventListener('change', function () {
@@ -2539,7 +2648,7 @@
 
     function renderSettings() {
       var d = ss.data, body = clear($('ss-body'));
-      ss.inputs = {};
+      ss.inputs = { use: [] };
       var editable = d.type === 'dbtable' || d.type === 'curl' || d.type === 'file';
       $('src-settings').hidden = ['dbtable', 'curl', 'gsheet', 'file'].indexOf(d.type) < 0;
       $('ss-actions').hidden = !editable;
@@ -2552,10 +2661,11 @@
         i.table = ssInput('text', d.table);
         body.appendChild(setField('Connection string', i.connection,
           'Change the server, database or user here. The password is never shown: leave it out to keep the stored one.'));
-        var passwordField = d.entra ? [] : [setField('Password', i.password)];
+        var passwordField = d.entra ? [] : [setField(d.format === 'dynamics' ? 'Client secret' : 'Password', i.password)];
         body.appendChild(el('div', { class: 'curl-settings' }, d.tables > 1 ? passwordField : passwordField.concat([
           setField('Schema', i.schema), setField((d.kind === 'view' ? 'View' : 'Table'), i.table)
         ])));
+        if (!d.entra) { var one = ssSaved('password', d.format === 'dynamics' ? 'the client secret' : 'the password'); if (one) body.appendChild(one); }
         if (d.entra) {
           var signIn = el('div');
           body.appendChild(signIn);
@@ -2571,6 +2681,7 @@
               ? setField('New token for ' + sec.where, i.secrets[sec.name], 'Just the token: \u201c' + sec.scheme + ' \u201d is kept in front of it.')
               : setField('New value for ' + sec.where, i.secrets[sec.name]);
           })));
+          d.secrets.forEach(function (sec) { var one = ssSaved(sec.name, sec.where); if (one) body.appendChild(one); });
         } else {
           body.appendChild(el('p', { class: 'hint', text: 'This request has no stored tokens, keys or passwords.' }));
         }
@@ -2703,6 +2814,9 @@
         }
         if (i.removeCert && i.removeCert.checked) out.remove_certificate = true;
       }
+      var use = {};
+      (i.use || []).forEach(function (pick) { if (pick.value) use[pick.getAttribute('data-place')] = pick.value; });
+      if (Object.keys(use).length) out.use = use;
       Object.keys(out).forEach(function (k) { if (out[k] === null) delete out[k]; });
       return out;
     }
@@ -3242,7 +3356,8 @@
           ? 'Loads (full and incremental) merge into this table by ' + k + ' and never replace it. A new ' + k +
             ' is added with ET_isCurrent 1, ET_fromdate now and ET_todate 9999-12-31. When a row’s other columns change, ' +
             'its current version is closed (ET_isCurrent 0, ET_todate now) and the new version is added the same way. Unchanged rows, ' +
-            'and rows missing from a load, are left as they are. Clearing the natural key stops it.'
+            'and rows missing from an incremental load, are left as they are. A row missing from a full load is gone from the source: it is kept, ' +
+            'but closed (ET_isCurrent 0, ET_todate now) with ET_TOMBSTONE 1. Every other row has 0. Clearing the natural key stops it.'
           : 'Every table with a natural key keeps history, but this key doesn’t hold right now, so loads would be refused. ' +
             'Fix the data, or choose another key, and history starts from the next load.' })
       ]);
@@ -3344,7 +3459,7 @@
         bar.appendChild(save);
       }
       if (info.key) {
-        var drop = el('button', { type: 'button', class: 'btn danger', text: 'Clear the natural key' });
+        var drop = el('button', { type: 'button', class: 'btn danger power', text: 'Clear the natural key' });
         drop.addEventListener('click', function () {
           if (info.history && !confirm('Clear the natural key of ' + fullTable(table) + '? That also stops its history: the next full load ' +
                                        'replaces the table, and its old versions (ET_isCurrent 0) are dropped.')) return;
@@ -3926,13 +4041,39 @@
       });
     }
 
+    // -- where a column comes from (API: /api/lineage; lineage.py): indented text, to read or copy --------
+    function fromButton(what, label) {
+      var name = what.column || what.model || what.table;
+      var b = el('button', { type: 'button', class: label ? 'btn small' : 'from', text: label || 'from', title: 'Where ' + name + ' comes from',
+        'aria-label': 'Where ' + name + ' comes from' });
+      b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); showLineage(what); });
+      return b;
+    }
+
+    function showLineage(what) {
+      var params = Object.keys(what).map(function (k) { return k + '=' + encodeURIComponent(what[k]); });
+      if (!what.model) params.push('destination=' + encodeURIComponent(query.dest || 'eyetable'));
+      if (query.collapsed) setDock(query.height, false);
+      var status = clear($('q-status'));
+      status.textContent = 'Following ' + (what.column || what.model || what.table) + ' back to its source\u2026';
+      api('/api/lineage?' + params.join('&')).then(function (r) {
+        query.result = null;
+        clear(status).textContent = 'Where ' + (what.column ? what.column + ' comes' : 'the columns of ' + (what.model || what.table) + ' come') + ' from, source first.';
+        var copy = el('button', { type: 'button', class: 'btn small', text: 'Copy' });
+        copy.addEventListener('click', function () { copyText(r.text, copy); });
+        var box = clear($('q-results'));
+        box.appendChild(el('div', { class: 'from-box' }, [el('div', { class: 'actions' }, [copy,
+          el('span', { class: 'hint', text: 'What a view only filters, joins or sorts by isn\u2019t listed.' })]), el('pre', { class: 'plain-text', text: r.text })]));
+      }, function (err) { clear(status).appendChild(el('span', { class: 'err', text: err.message })); });
+    }
+
     function tableEntry(name, table, columns, owner) {
       var cols = el('ul', { class: 'tbl-cols', hidden: '' }, columns.map(function (c) {
         var b = el('button', { type: 'button', title: 'Insert ' + quoteIdent(c.name) }, [
           el('span', { text: c.name }), el('span', { class: 't', text: c.type.toLowerCase() })
         ]);
         b.addEventListener('click', function () { insertText(quoteIdent(c.name)); });
-        return el('li', null, [b]);
+        return el('li', { class: 'col' }, [b, fromButton({ table: table || name, column: c.name })]);
       }));
       var caret = el('button', { type: 'button', class: 'caret', 'aria-expanded': 'false', 'aria-label': 'Show columns of ' + name });
       caret.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
@@ -4136,15 +4277,18 @@
       var out = el('div', { class: 'mx-out' });
       box.appendChild(el('div', { class: 'mx' }, [
         el('div', { class: 'mx-head' }, [el('h3', { text: 'Model ' + m.name }), el('span', { class: 'muted', text: 'on ' + m.destination }),
-          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, edit, drop]),
+          el('span', { class: 'spacer' }), el('label', { class: 'muted', style: 'font-size:12px' }, [showSys, ' ET columns']), run, m.sql === null ? null : fromButton({ model: m.name }, 'Where from'), edit, drop]),
         m.problem ? banner('err', 'This model can\u2019t be used now: ' + m.problem) : null,
         el('div', { class: 'mx-tables', text: m.tables.map(function (t) {
           return t.label + (t.alias !== t.label ? ' (' + t.alias + ')' : '') + ': each row counted once by ' + (t.key_kind === 'all columns' ? 'all its columns' : t.row_key.join(', '));
         }).join(' \u00b7 ') }),
-        modelApi(m),
+        modelFast(m),
+        document.body.classList.contains('role-reader') || document.body.classList.contains('role-operator') ? null : modelLimits(m),
+        m.sql === null ? null : modelApi(m),
         modelFields(m, picks),
         out
       ]));
+      if (m.sql === null) { edit.hidden = true; drop.hidden = true; }  // given some of its rows, not its tables
       showSys.addEventListener('change', function () { picks.system = showSys.checked; renderModelExplorer(m); });
       run.addEventListener('click', function () { runModel(m, picks, out, run); });
       edit.addEventListener('click', function () {
@@ -4199,8 +4343,8 @@
         use.addEventListener('click', function () { change(Object.assign({ enabled: true }, sel), use); });
         box.appendChild(el('span', { class: 'what' }, [el('span', { class: 'muted', text: 'The columns picked below differ: ' + describeSelection(sel) + '. ' }), use]));
       }
-      if (!a.key) {  // a reader: the API is on, but its key is for operators to hand out
-        box.appendChild(el('span', { class: 'muted', text: 'On. Ask an operator or admin for its URL.' }));
+      if (!a.key) {  // the API is on, but its key is for power users to hand out
+        box.appendChild(el('span', { class: 'muted', text: 'On. Ask a power user or admin for its URL.' }));
         return box;
       }
       var url = apiRoot() + a.path + '?key=' + encodeURIComponent(a.key);
@@ -4225,6 +4369,149 @@
       return box;
     }
 
+    // Its totals, worked out after each load, so a report doesn't add up every row each time (cubes.py)
+    function modelFast(m) {
+      var f = m.fast || {}, box = el('div', { class: 'mx-api' }, [el('span', { class: 'lbl', text: 'Speed' })]);
+      var say = !f.enabled ? 'Off: every question adds up the real rows.'
+        : f.state === 'failed' ? 'Its totals couldn\u2019t be worked out, so every question adds up the real rows. ' + (f.problem || '')
+        : f.state === 'ready' ? 'Totals ready, as of ' + fmtTime(f.built_at) + '.'
+        : f.built_at ? 'Refreshing its totals; until then they\u2019re as of ' + fmtTime(f.built_at) + '.'
+        : 'Working out its totals. Questions use the real rows until they\u2019re ready.';
+      box.appendChild(el('span', { class: f.state === 'failed' && f.enabled ? 'err' : 'muted', text: say }));
+      if (m.sql === null || document.body.classList.contains('role-reader')) return box;
+      var send = function (body, btn) {
+        btn.disabled = true;
+        api('/api/models/' + encodeURIComponent(m.name) + '/fast', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) })
+          .then(function (r) { m.fast = r; box.replaceWith(modelFast(m)); }, function (err) { btn.disabled = false; box.appendChild(el('span', { class: 'err', text: err.message })); });
+      };
+      var now = el('button', { type: 'button', class: 'btn small change', text: 'Refresh now' });
+      now.addEventListener('click', function () { send({}, now); });
+      var flip = el('button', { type: 'button', class: 'btn small change', text: f.enabled ? 'Turn off' : 'Turn on' });
+      flip.addEventListener('click', function () { send({ enabled: !f.enabled }, flip); });
+      if (f.enabled) box.appendChild(now);
+      box.appendChild(flip);
+      if (f.enabled && f.by && f.by.length) {
+        var keep = el('input', { type: 'text', value: (f.keep || []).join(', '), placeholder: 'another column, comma-separated', 'aria-label': 'Also keep totals by', spellcheck: 'false' });
+        var save = el('button', { type: 'button', class: 'btn small change', text: 'Save' });
+        save.addEventListener('click', function () { send({ keep: keep.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean) }, save); });
+        box.appendChild(el('details', { class: 'mx-more' }, [el('summary', { text: 'What\u2019s fast' }),
+          el('ul', null, f.by.map(function (b) { return el('li', { text: b.table + '\u2019s numbers, by any of: ' + b.columns.join(', ') + ' (' + plural(b.rows, 'row') + ' kept)' }); })
+            .concat((f.left_out || []).map(function (t) { return el('li', { text: t + '.' }); }))),
+          el('p', { class: 'hint', text: 'Anything else is counted from the real rows the first time it\u2019s asked, then kept until the next load.' }),
+          el('div', { class: 'mx-line' }, [el('span', { text: 'Also keep totals by' }), keep, save])]));
+      }
+      return box;
+    }
+
+    // Which rows each person sees, by the columns chosen for this model (power users and super admins only)
+    function modelLimits(m) {
+      var box = el('div', { class: 'mx-api' }, [el('span', { class: 'lbl', text: 'Rows' })]);
+      var by = m.limit_by || [];
+      var open = el('button', { type: 'button', class: 'btn small', text: by.length ? 'Who sees what' : 'Limit rows by person' });
+      box.appendChild(el('span', { class: 'muted', text: by.length ? 'Each person sees only the rows they\u2019re given, by ' + by.join(' and ') + '. Power users and super admins see every row.'
+        : 'Everyone who can open this model sees every row.' }));
+      box.appendChild(open);
+      var panel = el('div', { class: 'lim', hidden: '' });
+      box.appendChild(panel);
+      open.addEventListener('click', function () {
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) load();
+      });
+      var path = '/api/models/' + encodeURIComponent(m.name) + '/limits';
+      function fail(err) { clear(panel).appendChild(el('span', { class: 'err', text: err.message })); }
+      function load() { panel.textContent = 'Loading\u2026'; api(path).then(render, fail); }
+
+      function render(r) {
+        clear(panel);
+        var picks = r.fields.slice(), chips = el('div', { class: 'mx-line' }), add = el('select', { 'aria-label': 'Add a column to limit rows by' });
+        add.appendChild(el('option', { value: '', text: 'Add a column\u2026' }));
+        m.fields.forEach(function (f) { if (!f.hidden && !f.system && picks.indexOf(f.name) < 0) add.appendChild(el('option', { value: f.name, text: f.name })); });
+        var saveFields = function (next) {
+          var given = r.people.some(function (p) { return p.rules.length; });
+          if (given && !confirm('Changing the columns clears the rows people were given on this model. Go on?')) { add.value = ''; return; }
+          api(path, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ fields: next }) }).then(function (x) { m.limit_by = x.fields; render(x); }, fail);
+        };
+        chips.appendChild(el('span', { text: 'Limit by' }));
+        picks.forEach(function (n) {
+          var b = el('button', { type: 'button', class: 'hash', text: n + ' \u00d7', title: 'Stop limiting by ' + n });
+          b.addEventListener('click', function () { saveFields(picks.filter(function (x) { return x !== n; })); });
+          chips.appendChild(b);
+        });
+        add.addEventListener('change', function () { if (add.value) saveFields(picks.concat([add.value])); });
+        chips.appendChild(add);
+        panel.appendChild(chips);
+        if (r.problem) panel.appendChild(el('span', { class: 'err', text: r.problem }));
+        if (!picks.length) return;
+        if (!r.people.length) { panel.appendChild(el('span', { class: 'muted', text: 'There\u2019s nobody to give rows to yet: a super admin adds developers and read-only people under Users.' })); return; }
+        r.people.forEach(function (p) { panel.appendChild(person(r, p)); });
+      }
+
+      var show = function (v) { return v === null ? '(blank)' : String(v); };
+      function said(r, rules) {
+        return !rules.length ? 'no rows' : rules.map(function (u) {
+          return r.fields.map(function (f) { return f + ': ' + (u[f] === null ? 'any' : u[f].map(show).join(', ')); }).join('; ');
+        }).join('  or  ');
+      }
+
+      function person(r, p) {
+        var edit = el('button', { type: 'button', class: 'btn small', text: 'Change' });
+        var row = el('div', { class: 'lim-p' }, [el('div', { class: 'mx-line' }, [el('strong', { text: p.email }), el('span', { class: 'muted', text: 'sees ' + said(r, p.rules) }), edit])]);
+        if (p.sees_tables) row.appendChild(el('span', { class: 'warn-t', text: 'They can also open this model\u2019s tables, which aren\u2019t limited. To hold them to these rows, take the tables\u2019 tags away from them under Users.' }));
+        edit.addEventListener('click', function () { edit.hidden = true; row.appendChild(editor(r, p)); });
+        return row;
+      }
+
+      // One or more lines, each a set of ticks per column; a row is seen if any line lets it through
+      function editor(r, p) {
+        var lines = p.rules.length ? p.rules.map(function (u) { return Object.assign({}, u); }) : [{}];
+        r.fields.forEach(function (f) { lines.forEach(function (u) { if (!(f in u)) u[f] = []; }); });
+        var out = el('div', { class: 'lim-e' });
+        function draw() {
+          clear(out);
+          lines.forEach(function (u, n) {
+            if (n) out.appendChild(el('div', { class: 'muted', text: 'or' }));
+            out.appendChild(el('div', { class: 'lim-line' }, r.fields.map(function (f, i) {
+              var values = [];
+              r.values.forEach(function (v) { if (values.indexOf(v[i]) < 0) values.push(v[i]); });
+              (u[f] || []).forEach(function (v) { if (values.indexOf(v) < 0) values.push(v); });
+              var all = el('input', { type: 'checkbox' });
+              all.checked = u[f] === null;
+              all.addEventListener('change', function () { u[f] = all.checked ? null : []; draw(); });
+              var find = el('input', { type: 'search', placeholder: 'Find', 'aria-label': 'Find a value of ' + f });
+              var list = el('div', { class: 'lim-v' }, values.map(function (v) {
+                var c = el('input', { type: 'checkbox' });
+                c.checked = u[f] === null || u[f].indexOf(v) >= 0;
+                c.disabled = u[f] === null;
+                c.addEventListener('change', function () { u[f] = c.checked ? u[f].concat([v]) : u[f].filter(function (x) { return x !== v; }); });
+                return el('label', null, [c, ' ' + show(v)]);
+              }));
+              find.addEventListener('input', function () {
+                Array.prototype.forEach.call(list.children, function (x) { x.hidden = x.textContent.toLowerCase().indexOf(find.value.trim().toLowerCase()) < 0; });
+              });
+              return el('fieldset', null, [el('legend', { text: f }), el('label', null, [all, ' All, now and later']), values.length > 12 ? find : null, list]);
+            })));
+          });
+          var more = el('button', { type: 'button', class: 'btn small', text: 'Add another set', title: 'They see a row if any one set lets it through' });
+          more.addEventListener('click', function () { var u = {}; r.fields.forEach(function (f) { u[f] = []; }); lines.push(u); draw(); });
+          var save = el('button', { type: 'button', class: 'btn small primary', text: 'Save' }), none = el('button', { type: 'button', class: 'btn small', text: 'No rows' });
+          var send = function (rules) {
+            api(path + '/' + encodeURIComponent(p.email), { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ rules: rules }) }).then(load, function (err) { out.appendChild(el('span', { class: 'err', text: err.message })); });
+          };
+          save.addEventListener('click', function () {
+            var bad = lines.filter(function (u) { return r.fields.some(function (f) { return u[f] !== null && !u[f].length; }); });
+            if (bad.length) { out.appendChild(el('span', { class: 'err', text: 'Tick something under each column, or All. No rows takes everything away.' })); return; }
+            send(lines);
+          });
+          none.addEventListener('click', function () { send([]); });
+          out.appendChild(el('div', { class: 'mx-line' }, [save, more, none]));
+          if (r.more) out.appendChild(el('span', { class: 'hint', text: 'There are more values than fit here; the first 10,000 combinations are shown.' }));
+        }
+        draw();
+        return out;
+      }
+      return box;
+    }
+
     function modelFields(m, picks) {
       var rows = [], last = null;
       m.fields.forEach(function (f) {
@@ -4238,7 +4525,7 @@
         }).map(function (x) { return el('option', { value: x[0], text: x[1] }); }));
         a.value = picks.agg[f.name] || '';
         var tr = el('tr', { class: g.checked || a.value ? 'on' : '' }, [
-          el('td', { class: 'f' }, [f.name, ' ', el('span', { class: 't', text: (f.type || '').toLowerCase() })]),
+          el('td', { class: 'f' }, [f.name, ' ', el('span', { class: 't', text: (f.type || '').toLowerCase() }), ' ', fromButton({ model: m.name, column: f.name })]),
           el('td', null, [el('label', null, [g, ' Group by'])]),
           el('td', null, [a])]);
         g.addEventListener('change', function () { if (g.checked) picks.group[f.name] = true; else delete picks.group[f.name]; tr.className = g.checked || a.value ? 'on' : ''; if (picks.onChange) picks.onChange(); });
@@ -4277,9 +4564,9 @@
         body: JSON.stringify({ dimensions: dims, measures: measures, limit: Number($('q-limit').value) }) })
         .then(function (r) {
           clear($('q-status')).appendChild(el('span', { class: 'ok', text: plural(r.row_count, 'row') +
-            (r.truncated ? ' shown; the ' + fmtInt(r.limit) + '-row limit was reached' : '') + ' \u00b7 ' + r.elapsed_ms + ' ms \u00b7 model ' + m.name }));
+            (r.truncated ? ' shown; the ' + fmtInt(r.limit) + '-row limit was reached' : '') + ' \u00b7 ' + r.elapsed_ms + ' ms \u00b7 model ' + m.name + (r.as_of ? ' \u00b7 as of ' + fmtTime(r.as_of) : '') }));
           renderModelResult(out, m, r, dims, measures);
-          out.appendChild(el('details', { class: 'mx-sql' }, [el('summary', { text: 'The SQL it ran' }), el('pre', { text: r.sql })]));
+          if (r.sql) out.appendChild(el('details', { class: 'mx-sql' }, [el('summary', { text: 'The SQL it ran' }), el('pre', { text: r.sql })]));
         }, function (err) {
           clear($('q-status')).appendChild(el('span', { class: 'err', text: err.message }));
         })
@@ -4691,7 +4978,7 @@
         var open = el('button', { type: 'button', class: 'name', text: obj.name,
           title: obj.kind === 'table' ? 'Query ' + obj.ref + ' (a table a procedure made)' : 'Open ' + obj.ref + ' in the editor to change and deploy it' });
         open.addEventListener('click', function () { openObject(obj); });
-        var entry = el('div', { class: 'tbl' }, [el('div', { class: 'tbl-head' }, [open, el('span', { class: 'obj-kind ' + obj.kind, text: obj.kind })])]);
+        var entry = el('div', { class: 'tbl' }, [el('div', { class: 'tbl-head' }, [open, obj.kind === 'view' ? fromButton({ table: obj.ref }) : null, el('span', { class: 'obj-kind ' + obj.kind, text: obj.kind })])]);
         entry.searchText = (obj.name + ' ' + obj.ref).toLowerCase();
         entry.tags = [];
         box.appendChild(entry);
@@ -5319,6 +5606,7 @@
     function forgetSession() {
       write('sessionStorage', KEY_SESSION, '');
       write('localStorage', KEY_SESSION, '');
+      write('sessionStorage', KEY_TENANT, '');  // the next person signing in here starts in their own
       renderSession();
     }
 
@@ -5335,6 +5623,14 @@
       renderSession();
     }
 
+    var ROLE_NAMES = { admin: 'Super admin', power: 'Power user', operator: 'Developer', reader: 'Read-only' };
+    var ROLE_WHAT = {
+      admin: 'Everything, including tenants and users',
+      power: 'Everything but users: also saved passwords and keys, destinations, and deleting tables',
+      operator: 'Load data, set keys and schedules, write models and views',
+      reader: 'Look and query, but not change anything'
+    };
+
     // Who is signed in, in the header.
     function renderSession() {
       var top = clear($('session-top'));
@@ -5344,6 +5640,8 @@
       var me = state.me || (isSession(state.token) && info && info.email ? info : null);
       var role = (me && me.role) || (info && info.role) || null;
       document.body.classList.toggle('role-reader', signedIn && role === 'reader');
+      document.body.classList.toggle('role-operator', signedIn && role === 'operator');
+      document.body.classList.toggle('limited', !!(signedIn && me && me.limited));
       if (!signedIn || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
       if (!signedIn || !me) return;
       if (me.email) {
@@ -5354,11 +5652,28 @@
       } else {
         top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
       }
-      if (role) top.appendChild(el('span', { class: 'role', text: role.charAt(0).toUpperCase() + role.slice(1),
-        title: role === 'admin' ? 'Admin: everything, including users and customers' : role === 'operator'
-          ? 'Operator: load data and change sources' : 'Reader: look and query, but not change anything' }));
-      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Users & customers',
-        title: 'The admin page: who may sign in, their roles and customers' }));
+      $('bill-box').hidden = !(me.tenant && !me.tenant.home);  // the home one isn't billed
+      if ($('bill-box').hidden) $('bill-panel').hidden = true;
+      if (me.tenants && me.tenants.length > 1) {  // a super admin: which tenant's eyetable this tab shows
+        var pick = el('select', { 'aria-label': 'Tenant', title: 'Which tenant\u2019s eyetable this tab shows' });
+        me.tenants.forEach(function (t) {
+          var o = el('option', { value: String(t.id), text: t.name + (t.status === 'active' ? '' : t.status === 'paused' ? ' (paused)' : ' (not set up)') });
+          o.disabled = t.status !== 'active';
+          o.selected = !!(me.tenant && me.tenant.id === t.id);
+          pick.appendChild(o);
+        });
+        pick.addEventListener('change', function () {
+          write('sessionStorage', KEY_TENANT, pick.value);
+          location.reload();  // nothing of the tenant shown before stays on the page
+        });
+        top.appendChild(pick);
+      } else if (me.tenant) {
+        top.appendChild(el('span', { class: 'role', text: me.tenant.name, title: 'The organization you belong to' }));
+      }
+      if (role) top.appendChild(el('span', { class: 'role', text: ROLE_NAMES[role] || role,
+        title: (ROLE_WHAT[role] || '') + (me.limited ? '. You see ' + me.sees : '') }));
+      if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Admin',
+        title: 'The admin page: tenants, who may sign in, and their roles' }));
       if (me.email) {
         var out = el('button', { type: 'button', class: 'link', text: 'Sign out' });
         out.addEventListener('click', signOutSession);
@@ -5383,7 +5698,7 @@
 
     // Who this is (GET /api/session): their address, how they signed in, their role.
     function loadMe() {
-      return api('/api/session').then(function (me) { state.me = me; renderSession(); }, function () {});
+      return api('/api/session').then(function (me) { state.me = me; renderSession(); if (me.sees_nothing) renderSources(); }, function () {});
     }
 
     // -- Sign in with Microsoft (Entra ID): eyetable itself, and OneDrive / SharePoint files ----
@@ -5824,6 +6139,10 @@
       });
     }
 
+    function runWarnings(run) {
+      return [].concat.apply([], (run.results || []).map(function (r) { return (r.warnings || []).map(function (w) { return r.source + ': ' + w; }); }));
+    }
+
     function runSummary(run) {
       var ok = run.results.filter(function (r) { return r.status === 'succeeded'; }).length;
       var skipped = run.results.filter(function (r) { return r.status === 'skipped'; }).length;
@@ -5844,12 +6163,13 @@
         var progress = run && run.status === 'running' ? run.results.filter(function (r) { return r.status !== 'running'; }).length : 0;
         node.appendChild(statusPill('running', 'Running ' + progress + ' of ' + ((g.sources || g.members).length + (g.empty_tags || []).length) + '…'));
       } else if (run) {
-        node.appendChild(statusPill(run.status, run.status === 'succeeded' ? 'Succeeded' : run.status === 'partial' ? 'Partly failed' : 'Failed'));
+        node.appendChild(statusPill(run.status === 'succeeded' && runWarnings(run).length ? 'held' : run.status, run.status === 'succeeded' ? (runWarnings(run).length ? 'Worth a look' : 'Succeeded') : run.status === 'partial' ? 'Partly failed' : 'Failed'));
         node.appendChild(el('div', { class: 'muted', text: fmtTime(run.finished_at || run.started_at) + (run.trigger === 'schedule' || run.trigger === 'catch-up' ? ' · ' + (run.trigger === 'catch-up' ? 'catch-up' : 'scheduled') : '') }));
         var det = el('details', null, [el('summary', { text: runSummary(run) }), el('ul', null, run.results.map(function (r) {
-          return el('li', { text: r.source + ': ' + (r.status === 'succeeded' ? plural(r.rows, 'row') : r.status + (r.error ? ' (' + r.error + ')' : '')) });
+          return el('li', { text: r.source + ': ' + (r.status === 'succeeded' ? plural(r.rows, 'row') : r.status === 'held' ? 'not loaded' : r.status + (r.error ? ' (' + r.error + ')' : '')) +
+            ((r.warnings || []).length ? ' \u26a0 ' + r.warnings.join(' ') : '') });
         }))]);
-        if (run.status !== 'succeeded') det.open = true;
+        if (run.status !== 'succeeded' || runWarnings(run).length) det.open = true;
         node.appendChild(det);
         if (run.email) {
           var sent = run.email.indexOf('sent to ') === 0;
@@ -5990,7 +6310,9 @@
           var failed = run.results.filter(function (r) { return r.status === 'failed'; });
           var text = g.name + ': ' + runSummary(run) + '.';
           if (failed.length) text += ' ' + failed.map(function (r) { return r.source + ' (' + (r.error || r.status) + ')'; }).join('; ');
-          var b = banner(run.status === 'succeeded' ? 'ok' : run.status === 'partial' ? 'warn' : 'err', text);
+          var looks = runWarnings(run);
+          if (looks.length) text += ' Worth a look: ' + looks.join(' ');
+          var b = banner(run.status === 'succeeded' ? (looks.length ? 'warn' : 'ok') : run.status === 'partial' ? 'warn' : 'err', text);
           var needsGoogle = failed.some(function (r) { return /private|sign in/i.test(r.error || ''); });
           if (needsGoogle && GOOGLE_CLIENT_ID && gauth.client && !googleToken()) {
             b.appendChild(el('div', null, [googleButton('Sign in with Google and run again', function () { runGroup(g, g.lastIncremental); }, 'groups-msg')]));
@@ -6254,7 +6576,7 @@
       if (!st || !state.connected) return;
       box.appendChild(document.createTextNode('Private Google Sheets in scheduled runs:'));
       var button = function (label) {
-        var b = el('button', { type: 'button', class: 'btn small google' });
+        var b = el('button', { type: 'button', class: 'btn small google power' });
         b.innerHTML = GOOGLE_MARK;
         b.appendChild(document.createTextNode(gconn.busy ? 'Connecting…' : label));
         b.disabled = gconn.busy;
@@ -6547,6 +6869,7 @@
       var rows = t.rows || 0;
       if (t.status === 'waiting') return item.status === 'queued' ? 'Waiting its turn' : 'Waiting';
       if (t.status === 'skipped') return 'Not loaded';
+      if (t.status === 'held') return 'Not loaded; the table is as it was. ' + (t.warnings || []).join(' ');
       if (t.status === 'failed') return 'Failed' + (rows ? ' after ' + plural(rows, 'row') : '') + '; the table is as it was before (the error is below)';
       if (t.status === 'cancelled') return 'Cancelled' + (rows ? ' after ' + plural(rows, 'row') : '') + '; the table is as it was before';
       if (t.status === 'succeeded') {
@@ -6799,13 +7122,14 @@
           : plural(r.runs.length, 'run') + ' match' + (r.runs.length === 1 ? 'es' : '') + '.') : 'No run matches.' }));
         clear(list);
         if (!r.runs.length) return;
-        var head = el('tr', null, ['Started', 'Source', 'Table', 'Load', 'Status', 'Rows', 'Took', 'Error'].map(function (h, i) {
+        var head = el('tr', null, ['Started', 'Source', 'Table', 'Load', 'Status', 'Rows', 'Took', 'Error or warning'].map(function (h, i) {
           return el('th', { class: i === 5 ? 'num' : '', text: h, scope: 'col' });
         }));
         list.appendChild(el('table', { class: 'runs-table' }, [el('thead', null, [head]), el('tbody', null, r.runs.map(function (run) {
           // a run recorded by the webhook may have no start, no mode and a status of its own
           var took = run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '\u2014';
-          var known = { succeeded: 'Succeeded', failed: 'Failed', running: 'Running' };
+          var known = { succeeded: 'Succeeded', failed: 'Failed', running: 'Running', held: 'Not loaded' };
+          var says = run.error || (run.warnings || []).join(' ');
           return el('tr', null, [
             el('td', { class: 'nowrap', text: run.started_at ? fmtTime(run.started_at) : '\u2014',
               title: run.started_at ? '' : 'No start time given; finished ' + fmtTime(run.finished_at) }),
@@ -6813,9 +7137,9 @@
             el('td', { class: 'mono', text: run.dataset_key === 'webhook' ? run.target_table : fullTable(run.target_table) }),
             el('td', { text: !run.mode ? '\u2014' : run.mode === 'replace' ? 'full' : run.mode }),
             el('td', null, [statusPill(known[run.status] ? run.status : 'other', known[run.status] || run.status)]),
-            el('td', { class: 'num', text: run.status === 'failed' || run.status === 'running' ? '\u2014' : fmtInt(run.rows_written) }),
+            el('td', { class: 'num', text: run.status === 'failed' || run.status === 'running' || run.status === 'held' ? '\u2014' : fmtInt(run.rows_written) }),
             el('td', { class: 'nowrap', text: took }),
-            el('td', { class: 'err', text: run.error || '', title: run.error || '' })
+            el('td', { class: run.error ? 'err' : 'warned', text: says, title: says })
           ]);
         }))]));
       }, function (err) { clear(note).appendChild(banner('err', err.message)); });
@@ -6825,6 +7149,192 @@
       clearTimeout(runsState.timer);
       runsState.timer = setTimeout(loadRuns, 350);
     }
+
+    // -- reading the data from elsewhere (API: /api/data-keys, /api/odata, /api/mcp) ----------
+    function loadUse(made) {
+      var box = $('use-panel');
+      return api('/api/data-keys').then(function (r) {
+        clear(box);
+        var line = function (label, url) {
+          var field = el('input', { type: 'text', readonly: '', value: url, 'aria-label': label, spellcheck: 'false' });
+          field.addEventListener('focus', function () { field.select(); });
+          var copy = el('button', { type: 'button', class: 'btn small', text: 'Copy' });
+          copy.addEventListener('click', function () { copyText(url, copy); });
+          return el('div', { class: 'use-line' }, [el('span', { class: 'lbl', text: label }), field, copy]);
+        };
+        box.appendChild(el('p', { class: 'hint', text: 'A data key reads the models and tables you can see, as you, and can\u2019t change anything. Make one for each place you use it, so you can remove one without the others.' }));
+        if (made) {
+          box.appendChild(banner('ok', 'Copy your new key now: it isn\u2019t shown again.'));
+          box.appendChild(line('Key', made));
+        }
+        box.appendChild(line('Power BI', r.odata));
+        box.appendChild(el('p', { class: 'hint', text: 'In Power BI: Get data, OData feed, paste this address. Choose Basic, with your email as the user name and a data key as the password.' }));
+        box.appendChild(line('AI assistant', r.mcp));
+        box.appendChild(el('p', { class: 'hint', text: 'In an assistant that takes MCP servers: add this address, with the header Authorization: Bearer and your key. If it only takes an address, end it with ?key= and your key, and treat that address as a password.' }));
+        r.keys.forEach(function (k) {
+          var drop = el('button', { type: 'button', class: 'btn small danger', text: 'Remove' });
+          drop.addEventListener('click', function () {
+            if (confirm('Remove the key ' + k.name + '? What uses it stops working at once.')) api('/api/data-keys/' + k.id, { method: 'DELETE' }).then(function () { loadUse(); }, fail);
+          });
+          box.appendChild(el('div', { class: 'mx-line' }, [el('strong', { text: k.name }), el('span', { class: 'muted', text: k.last_used_at ? 'last used ' + fmtTime(k.last_used_at) : 'not used yet' }), drop]));
+        });
+        var name = el('input', { type: 'text', maxlength: '80', placeholder: 'What it\u2019s for, such as Power BI', 'aria-label': 'What the key is for' });
+        var add = el('button', { type: 'button', class: 'btn small primary', text: 'Make a key' });
+        add.addEventListener('click', function () {
+          if (!name.value.trim()) { name.focus(); return; }
+          add.disabled = true;
+          api('/api/data-keys', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ name: name.value.trim() }) }).then(function (x) { return loadUse(x.key); }, function (err) { add.disabled = false; fail(err); });
+        });
+        box.appendChild(el('div', { class: 'mx-line' }, [name, add]));
+      }, function (err) { clear(box); fail(err); });
+      function fail(err) { box.appendChild(banner('warn', err.message)); }
+    }
+    $('use-toggle').addEventListener('click', function () {
+      var open = $('use-panel').hidden;
+      $('use-panel').hidden = !open;
+      $('use-toggle').setAttribute('aria-expanded', String(open));
+      if (open) loadUse();
+    });
+
+    // -- saved passwords and keys (API: /api/saved-secrets; saved.py): entered, never shown ----------
+    function loadSaved(note) {
+      var box = $('saved-panel');
+      function said(kind, text) { var b = banner(kind, text); box.insertBefore(b, box.firstChild); b.scrollIntoView({ block: 'nearest' }); }
+      function fail(err) { said('err', err.message); }
+      function send(path, method, body, done) {
+        return api('/api/saved-secrets' + path, { method: method, headers: JSON_HEADERS, body: body ? JSON.stringify(body) : undefined }).then(function (r) { return loadSaved(done(r)); }, fail);
+      }
+      // the fields to add or change one; `button` says what pressing it does
+      function form(s, button, go) {
+        var f = {
+          name: el('input', { type: 'text', maxlength: '64', autocomplete: 'off', spellcheck: 'false', placeholder: 'erp_password' }),
+          value: el('input', { type: 'password', autocomplete: 'new-password' }),
+          note: el('input', { type: 'text', maxlength: '200', autocomplete: 'off', placeholder: 'Who to ask for a new one' }),
+          expires: el('input', { type: 'date' })
+        };
+        if (s && s.name) { f.value.placeholder = 'Leave blank to keep it'; f.note.value = s.note || ''; f.expires.value = s.expires_on || ''; }
+        var label = function (text, input) { return el('label', { class: 'field' }, [text + ' ', input]); };
+        var b = el('button', { type: 'submit', class: 'btn small primary', text: button });
+        var out = el('form', { class: 'saved-form' }, [s && s.name ? null : label('Name', f.name), s && s.own ? null : label(s && s.name ? 'New password or key' : 'Password or key', f.value),
+          label('Note', f.note), label('Expires', f.expires), b].filter(Boolean));
+        out.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var body = { value: f.value.value || null, note: f.note.value.trim() || null, expires_on: f.expires.value || null };
+          if (!(s && s.name)) body.name = f.name.value.trim();
+          b.disabled = true;
+          go(body).then(function () { b.disabled = false; });
+        });
+        return out;
+      }
+      function opener(text, make) {  // a button that shows a form under it, or hides it
+        var holder = el('div'), b = el('button', { type: 'button', class: 'btn small', text: text });
+        b.addEventListener('click', function () { if (holder.firstChild) clear(holder); else { holder.appendChild(make()); var i = holder.querySelector('input'); if (i) i.focus(); } });
+        return [b, holder];
+      }
+      function users(list) { return list.map(function (u) { return u.name + (u.kind === 'destination' ? ' (destination)' : '') + ', ' + u.what; }).join('; '); }
+      return api('/api/saved-secrets').then(function (r) {
+        clear(box);
+        box.appendChild(el('p', { class: 'hint', text: 'Keep a password, key or token here once, and use it in as many sources as need it. Changing it here changes it for all of them. It\u2019s kept encrypted and never shown again.' }));
+        r.secrets.forEach(function (s) {
+          var change = opener('Change', function () { return form(s, 'Save', function (body) {
+            return send('/' + s.name, 'PUT', body, function (x) { return ['ok', s.name + ' is saved.' + (body.value && x.used_by.length ? ' ' + x.used_by.join(', ') + ' use' + (x.used_by.length === 1 ? 's' : '') + ' the new one from now on.' : '')]; }); }); });
+          var acts = [change[0]];
+          if (!s.used_by.length) {
+            var drop = el('button', { type: 'button', class: 'btn small danger', text: 'Remove' });
+            drop.addEventListener('click', function () { if (confirm('Remove ' + s.name + '? Nothing uses it.')) send('/' + s.name, 'DELETE', null, function () { return ['ok', 'Removed ' + s.name + '.']; }); });
+            acts.push(drop);
+          }
+          var last = s.used_by.map(function (u) { return u.last_used; }).filter(Boolean).sort().pop();
+          box.appendChild(el('div', { class: 'saved-one' }, [
+            el('div', { class: 'mx-line' }, [el('strong', { text: s.name }), s.expires && s.expires !== 'later' ? el('span', { class: 'saved-due', text: s.expires === 'expired' ? 'Expired' : 'Expires soon' }) : null].concat(acts).filter(Boolean)),
+            el('div', { class: 'hint', text: 'Changed ' + fmtTime(s.changed_at) + (s.changed_by ? ' by ' + s.changed_by : '') + (s.expires_on ? '. Expires ' + dayText(s.expires_on) : '') + (last ? '. Last used by a load ' + fmtTime(last) : '') + '.' + (s.note ? ' ' + s.note : '') }),
+            el('div', { class: 'hint', text: s.used_by.length ? 'Used by: ' + users(s.used_by) : 'Not used by anything yet. Choose it under a source\u2019s connection settings.' }), change[1]]));
+        });
+        var add = opener('Add one', function () { return form(null, 'Save', function (body) { return send('', 'POST', body, function (x) { return ['ok', x.name + ' is saved.']; }); }); });
+        box.appendChild(el('div', null, [add[0]])); box.appendChild(add[1]);
+        if (r.own.length) {
+          box.appendChild(el('strong', { text: 'Kept inside a source' }));
+          box.appendChild(el('p', { class: 'hint', text: 'Give one a name to keep it here instead. Everything listed with it has the same one, and moves with it.' }));
+          r.own.forEach(function (o) {
+            var u = o.used_by[0], name = opener('Give it a name', function () { return form({ own: true }, 'Save it here', function (body) {
+              body.origin = { kind: u.kind, name: u.name, place: u.place };
+              return send('', 'POST', body, function (x) { return ['ok', x.name + ' is saved, and used by ' + x.used_by.join(', ') + '.']; }); }); });
+            box.appendChild(el('div', { class: 'saved-one' }, [el('div', { class: 'mx-line' }, [el('span', { text: users(o.used_by) }), name[0]]), name[1]]));
+          });
+        }
+        if (note) said(note[0], note[1]);
+      }, function (err) { clear(box); fail(err); });
+    }
+    $('saved-toggle').addEventListener('click', function () {
+      var open = $('saved-panel').hidden;
+      $('saved-panel').hidden = !open;
+      $('saved-toggle').setAttribute('aria-expanded', String(open));
+      if (open) loadSaved();
+    });
+
+    // -- what this customer is billed, and cancelling (API: /api/billing; billing.py) ----------
+    function dollars(n) { return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: n % 1 ? 2 : 0 }); }
+    function dayText(iso) { return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { dateStyle: 'long' }); }
+    function loadBill() {
+      var box = $('bill-panel');
+      function fail(err) { box.appendChild(banner('warn', err.message)); }
+      return api('/api/billing').then(function (r) {
+        clear(box);
+        var now = r.months[0];
+        box.appendChild(el('p', { text: r.name + ' pays ' + r.said + '.' }));
+        box.appendChild(el('p', { text: 'Connected now: ' + (r.systems.length ? r.systems.length + ' (' + r.systems.join(', ') + ')' : 'nothing yet') + '. This month so far: ' + dollars(now.total) + '.' }));
+        box.appendChild(el('p', { class: 'hint', text: 'A source is a system you connect, however many tables come from it. A month counts the most you had connected at once during it.' }));
+        if (r.months.length > 1) {
+          box.appendChild(el('div', { class: 'table-wrap' }, [el('table', null, [
+            el('thead', null, [el('tr', null, ['Month', 'Sources', 'Over what\u2019s included', 'Total'].map(function (h) { return el('th', { text: h }); }))]),
+            el('tbody', null, r.months.map(function (m) { return el('tr', null, [m.month, String(m.sources), String(m.over), dollars(m.total)].map(function (v) { return el('td', { text: v }); })); }))])]));
+        }
+        if (r.cancelled) box.appendChild(banner('warn', 'Cancelled by ' + r.cancelled.by + '. Everything works through ' + dayText(r.cancelled.last_day) + '; then it\u2019s paused, and your data is kept.'));
+        if (!r.yours) {
+          box.appendChild(el('p', { class: 'hint', text: 'Only one of ' + r.name + '\u2019s own power users can ' + (r.cancelled ? 'take the cancellation back.' : 'cancel the account.') }));
+          return;
+        }
+        var b = el('button', { type: 'button', class: 'btn small' + (r.cancelled ? ' primary' : ' danger'), text: r.cancelled ? 'Keep the account' : 'Cancel the account' });
+        b.addEventListener('click', function () {
+          if (!r.cancelled && !confirm('Cancel ' + r.name + '\u2019s account? It keeps working for the ' + r.notice_days + '-day notice period, and is billed until then. After that nobody can sign in and nothing loads. You can take this back until the last day.')) return;
+          b.disabled = true;
+          api('/api/billing/' + (r.cancelled ? 'keep' : 'cancel'), { method: 'POST' }).then(loadBill, function (err) { b.disabled = false; fail(err); });
+        });
+        box.appendChild(el('div', null, [b]));
+      }, function (err) { clear(box); fail(err); });
+    }
+    $('bill-toggle').addEventListener('click', function () {
+      var open = $('bill-panel').hidden;
+      $('bill-panel').hidden = !open;
+      $('bill-toggle').setAttribute('aria-expanded', String(open));
+      if (open) loadBill();
+    });
+
+    // -- who changed what (API: /api/audit; audit.py), as text -----------------------------
+    var auditTimer = null;
+    function loadAudit() {
+      var params = ['limit=500'], from = $('audit-from').value, to = $('audit-to').value, text = $('audit-text').value.trim();
+      if (text) params.push('text=' + encodeURIComponent(text));
+      if (from) params.push('since=' + encodeURIComponent(new Date(from).toISOString()));
+      if (to) params.push('until=' + encodeURIComponent(new Date(to).toISOString()));
+      $('audit-note').textContent = 'Looking\u2026';
+      api('/api/audit?' + params.join('&')).then(function (r) {
+        $('audit-note').textContent = !r.entries.length ? 'No change matches.' : (r.more ? 'The latest ' + fmtInt(r.entries.length) + ' (there are more: narrow it down).'
+          : plural(r.entries.length, 'change') + ', newest first.');
+        $('audit-list').textContent = r.text;
+      }, function (err) { $('audit-list').textContent = ''; clear($('audit-note')).appendChild(banner('err', err.message)); });
+    }
+    $('audit-toggle').addEventListener('click', function () {
+      var open = $('audit-panel').hidden;
+      $('audit-panel').hidden = !open;
+      $('audit-toggle').setAttribute('aria-expanded', String(open));
+      $('audit-toggle').textContent = open ? 'Hide who changed what' : 'Show who changed what';
+      if (open) loadAudit();
+    });
+    ['audit-text', 'audit-from', 'audit-to'].forEach(function (id) {
+      $(id).addEventListener(id === 'audit-text' ? 'input' : 'change', function () { clearTimeout(auditTimer); auditTimer = setTimeout(loadAudit, 350); });
+    });
+    $('audit-copy').addEventListener('click', function () { copyText($('audit-list').textContent, $('audit-copy')); });
 
     $('runs-toggle').addEventListener('click', function () {
       var open = $('runs-panel').hidden;
@@ -7234,6 +7744,15 @@
     $('db-jump').addEventListener('change', function () { dbState.listing = null; $('db-pick').hidden = true; clear($('db-result')); renderDbControls(); });
     $('db-conn').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); connectDb(); } });
     $('db-connect').addEventListener('click', connectDb);
+    [['db-fill-bc', 'Dynamics=BusinessCentral;Tenant=<contoso.com>;Environment=Production;Company=<name>;ClientId=<app ID>;ClientSecret=<secret value>'],
+     ['db-fill-365', 'Dynamics=365;Url=<https://contoso.crm.dynamics.com>;Tenant=<contoso.com>;ClientId=<app ID>;ClientSecret=<secret value>']].forEach(function (f) {
+      $(f[0]).addEventListener('click', function () {
+        if ($('db-conn').value.trim() && !confirm('Replace the connection string in the box?')) return;
+        $('db-conn').value = f[1];
+        $('db-conn').dispatchEvent(new Event('input'));
+        $('db-conn').focus();
+      });
+    });
     $('db-load').addEventListener('click', loadDb);
     $('db-filter').addEventListener('input', renderDbList);
     $('db-kind').addEventListener('change', renderDbList);

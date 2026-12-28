@@ -31,6 +31,8 @@
   .hint { color: var(--muted); font-size: 13px; margin: 0; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   input[type=text], input[type=email], select { font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+  .bill-field { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .bill-field input { width: 130px; font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
   input[type=email] { min-width: 260px; }
   .btn { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -53,32 +55,71 @@
   .actions { display: flex; gap: 6px; justify-content: flex-end; }
   tr.off td { color: var(--muted); }
   tr.off td .mono { text-decoration: line-through; }
+  [hidden] { display: none !important; }
+  .on-tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; background: var(--accent-soft); color: var(--accent); }
   .off-tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; text-decoration: none;
              background: var(--err-soft); color: var(--err); font-family: system-ui, sans-serif; }
+  dialog { width: min(560px, calc(100vw - 32px)); border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--surface); color: var(--text); }
+  dialog::backdrop { background: rgb(0 0 0 / .4); }
+  dialog form { display: grid; gap: 12px; }
+  .choices { display: grid; gap: 8px; }
+  .choices > label { display: flex; gap: 8px; align-items: baseline; }
+  .choices .what { color: var(--muted); font-size: 13px; }
+  .tagset { display: flex; flex-wrap: wrap; gap: 6px 14px; max-height: 200px; overflow-y: auto; padding: 0 0 4px 26px; }
+  .tagset label { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+  .sum { padding: 8px 12px; border-radius: 8px; background: var(--surface-2); font-size: 13.5px; }
+  .none-yet { color: var(--warn); }
+  .link { font: inherit; font-size: 13px; border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; }
   @media (max-width: 700px) { input[type=email] { min-width: 0; width: 100%; } }
 </style>
 </head>
 <body>
 <header>
-  <b>eyetable</b><span class="muted">Admin: users and customers</span>
+  <b>eyetable</b><span class="muted">Admin</span>
   <a href="./">Back to source management</a>
   <span class="who" id="who"></span>
 </header>
 <main>
   <div id="msg" role="status"></div>
 
+  <section class="card" id="tenants-card" hidden>
+    <h2>Tenants</h2>
+    <p class="hint">Each tenant has an eyetable of its own: its own database, logins, encryption key, schedules and people.
+      Pick one to see its people below. Pausing one stops its sign-ins and loads; its data stays.</p>
+    <form class="row" id="add-tenant">
+      <input type="text" id="new-tenant" maxlength="80" placeholder="Tenant name" required aria-label="Tenant name">
+      <button class="btn primary" type="submit">Add tenant</button>
+    </form>
+    <div class="table-wrap" id="tenants"></div>
+  </section>
+
   <section class="card" id="users-card" hidden>
-    <h2>Users</h2>
+    <h2 id="users-title">Users</h2>
     <p class="hint">Who may sign in (with Google, Microsoft or a password, using this address) and what they may do:
-      <b>Admin</b>: everything, including this page. <b>Operator</b>: load data and change sources.
-      <b>Reader</b>: look and query only. An admin belongs to every customer.
+      <b>Super admin</b>: everything, including this page. <b>Power user</b>: everything else, including saved passwords and
+      keys, destinations and deleting tables. <b>Developer</b>: load data, set keys and schedules, write models and views.
+      <b>Read-only</b>: look and query.
+      For developers and read-only users you also choose which data they see, by tag.
       A new user is emailed a temporary password, which they replace with their own the first time they sign in.</p>
     <form class="row" id="add-user">
       <input type="email" id="new-email" placeholder="name@example.com" required aria-label="Email address">
-      <select id="new-role" aria-label="Role"><option value="reader">Reader</option><option value="operator">Operator</option><option value="admin">Admin</option></select>
+      <select id="new-role" aria-label="Role"><option value="reader">Read-only</option><option value="operator">Developer</option><option value="power">Power user</option><option value="admin">Super admin</option></select>
       <button class="btn primary" type="submit">Add user</button>
     </form>
+    <p class="hint" id="untagged" hidden></p>
     <div class="table-wrap" id="users"></div>
+  </section>
+
+  <section class="card" id="tokens-card" hidden>
+    <h2 id="tokens-title">API tokens</h2>
+    <p class="hint">For this tenant's scripts, jobs and webhooks: a token opens only this tenant's eyetable, with the role you give it.
+      It is shown once, when you make it.</p>
+    <form class="row" id="add-token">
+      <input type="text" id="new-token" maxlength="80" placeholder="What it's for" required aria-label="What the token is for">
+      <select id="new-token-role" aria-label="Role of the token"><option value="reader">Read-only</option><option value="operator">Developer</option><option value="power">Power user</option></select>
+      <button class="btn primary" type="submit">Make a token</button>
+    </form>
+    <div class="table-wrap" id="tokens"></div>
   </section>
 
   <section class="card" id="customers-card" hidden>
@@ -91,6 +132,27 @@
     <div class="table-wrap" id="customers"></div>
   </section>
 </main>
+<dialog id="see" aria-labelledby="see-title">
+  <form method="dialog" id="see-form">
+    <h2 id="see-title"></h2>
+    <div class="choices" id="see-choices"></div>
+    <div class="sum" id="see-sum" role="status"></div>
+    <div class="actions"><button class="btn" type="button" id="see-cancel">Cancel</button><button class="btn primary" type="submit" id="see-ok"></button></div>
+  </form>
+</dialog>
+<dialog id="bill" aria-labelledby="bill-title">
+  <form method="dialog" id="bill-form">
+    <h2 id="bill-title"></h2>
+    <label class="bill-field">Base, a month ($) <input type="number" id="bill-base" min="0" max="1000000" step="0.01" required></label>
+    <label class="bill-field">Sources included <input type="number" id="bill-included" min="0" max="10000" step="1" required></label>
+    <label class="bill-field">Each source more, a month ($) <input type="number" id="bill-extra" min="0" max="1000000" step="0.01" required></label>
+    <label class="bill-field">Days of notice to cancel <input type="number" id="bill-notice" min="0" max="730" step="1" required></label>
+    <p class="hint">New prices count for the whole of this month. Months that are over, and a cancellation already made, stay as they were.</p>
+    <div class="table-wrap" id="bill-months"></div>
+    <div class="banner err" id="bill-problem" hidden></div>
+    <div class="actions"><button class="btn" type="button" id="bill-close">Close</button><button class="btn primary" type="submit" id="bill-save">Save</button></div>
+  </form>
+</dialog>
 <script>
 (function () {
   'use strict';
@@ -117,6 +179,8 @@
   function api(path, options) {
     options = options || {};
     options.headers = Object.assign({ Authorization: 'Bearer ' + token }, options.headers || {});
+    var chosen = read('sessionStorage', 'eyetable.tenant');
+    if (chosen) options.headers['X-Eyetable-Tenant'] = chosen;
     return fetch(base + path, options).then(function (res) {
       return res.json().catch(function () { return null; }).then(function (body) {
         if (!res.ok) { var e = new Error((body && body.detail) || res.status + ' ' + res.statusText); e.status = res.status; throw e; }
@@ -140,19 +204,155 @@
 
   function load() {
     if (!token) { say('err', 'Sign in on the source management page first, then open Admin from there.'); return; }
-    api('/api/session').then(function (me) {
-      $('who').textContent = (me.email || 'API token') + (me.role ? ' · ' + me.role : '');
-    }, function () {});
-    return api('/api/admin/users').then(function (d) {
+    return api('/api/session').then(function (me) {
+      $('who').textContent = (me.email || 'API token') + (me.role ? ' · ' + (me.role_name || me.role) : '');
+    }, function (err) {
+      // the tenant chosen before may be paused or gone since: back to the home one
+      if (err.status !== 401 && read('sessionStorage', 'eyetable.tenant')) { try { sessionStorage.removeItem('eyetable.tenant'); } catch (e) {} }
+    }).then(function () { return api('/api/admin/users'); }).then(function (d) {
       data = d;
       $('users-card').hidden = false;
-      $('customers-card').hidden = false;
+      $('customers-card').hidden = !!d.tenant;  // with tenants, those are the customers
       render();
+      if (d.tenant) return loadTenants();
     }, function (err) {
-      say('err', err.status === 403 ? 'Only admins can see this page.' : err.status === 401
+      say('err', err.status === 403 ? 'Only super admins can see this page.' : err.status === 401
         ? 'Your sign-in has ended. Sign in again on the source management page.' : err.message);
     });
   }
+
+  // -- tenants: each an eyetable of its own (only when the server has several) --------------------
+  function put(path, body, method) { return api(path, { method: method || 'PUT', headers: JSON_HEADERS, body: JSON.stringify(body) }); }
+  function act(button, call, done) {
+    button.disabled = true;
+    call().then(function (r) { say('ok', done); return load(); }, function (err) { button.disabled = false; say('err', err.message); return loadTenants(); });
+  }
+  function button(text, title, fn, kind) {
+    var b = el('button', { class: 'btn' + (kind ? ' ' + kind : ''), type: 'button', text: text, title: title });
+    b.addEventListener('click', function () { fn(b); });
+    return b;
+  }
+  function choose(t) {
+    try { sessionStorage.setItem('eyetable.tenant', String(t.id)); } catch (e) {}
+    say(); load();
+  }
+  function loadTenants() {
+    return Promise.all([api('/api/admin/tenants'), api('/api/admin/tokens')]).then(function (r) {
+      data.tenants = r[0].tenants;
+      renderTenants(r[0]);
+      renderTokens(r[1]);
+      render();  // the people table offers a move once the tenants are known
+    }, function (err) { say('err', err.message); });
+  }
+  function fill(box, titles, rows, none) {
+    box.textContent = '';
+    box.appendChild(rows.length ? el('table', null, [el('thead', null, [el('tr', null, titles.map(function (h) { return el('th', { text: h }); }))]),
+      el('tbody', null, rows)]) : el('p', { class: 'hint', text: none }));
+  }
+  function renderTenants(r) {
+    $('tenants-card').hidden = false;
+    $('users-title').textContent = 'Users of ' + data.tenant.name;
+    fill($('tenants'), ['Tenant', 'Status', 'Users', 'Billing', 'Private addresses it may reach', ''], r.tenants.map(function (t) {
+      var here = t.id === data.tenant.id, path = '/api/admin/tenants/' + t.id, acts = [];
+      if (t.status === 'active' && !here) acts.push(button('Show', 'Show its people here, and its eyetable in Source management', function () { choose(t); }, 'primary'));
+      if (t.status === 'pending') {
+        acts.push(button('Set up', 'Make its database, logins and encryption key, and start its eyetable', function (b) {
+          act(b, function () { return put(path + '/create', {}, 'POST'); }, t.name + ' has its own eyetable now.'); }, 'primary'));
+      }
+      acts.push(button('Rename', 'Rename ' + t.name, function (b) {
+        var name = prompt('New name for ' + t.name, t.name);
+        if (name && name.trim() !== t.name) act(b, function () { return put(path, { name: name.trim() }); }, 'Renamed to ' + name.trim() + '.');
+      }));
+      if (t.billing) acts.push(button('Billing', 'What ' + t.name + ' is billed, and its notice period', function () { openBill(t); }));
+      if (!t.home && t.status !== 'pending') {
+        acts.push(button('Addresses', 'Which private addresses its sources may reach from this server', function (b) {
+          var a = prompt('Private addresses ' + t.name + '\u2019s sources may reach from this server, as host:port, separated by commas. ' +
+            'Empty: public addresses only.', t.allow.join(', '));
+          if (a !== null) act(b, function () { return put(path, { allow: a.split(',') }); }, 'Saved what ' + t.name + ' may reach.');
+        }));
+        acts.push(t.status === 'paused'
+          ? button('Resume', 'Let its people in again, and its schedules run', function (b) { act(b, function () { return put(path, { paused: false }); }, t.name + ' is running again.'); })
+          : button('Pause', 'Stop its sign-ins and loads; its data stays', function (b) {
+            if (!confirm('Pause ' + t.name + '? Nobody there can sign in and nothing loads until you resume it. Its data stays.')) return;
+            if (here) { try { sessionStorage.removeItem('eyetable.tenant'); } catch (e) {} }
+            act(b, function () { return put(path, { paused: true }); }, t.name + ' is paused.');
+          }, 'danger'));
+      }
+      if (t.status === 'pending') {
+        acts.push(button('Remove', 'Take it off the list', function (b) {
+          if (confirm('Take ' + t.name + ' off the list?')) act(b, function () { return api(path, { method: 'DELETE' }); }, 'Removed ' + t.name + '.');
+        }, 'danger'));
+      }
+      var status = t.status === 'paused' ? 'Paused' : t.status === 'pending' ? 'Not set up' : t.running ? 'Running' : 'Couldn\u2019t start: see the server\u2019s log';
+      return el('tr', null, [el('td', null, [el('span', { text: t.name }), here ? el('span', { class: 'on-tag', text: 'Shown' }) : null]),
+        el('td', { text: status + (t.home ? ' (home)' : '') }), el('td', { text: String(t.users) }), billCell(t),
+        el('td', { class: 'mono', text: t.home ? 'Any' : t.allow.join(', ') || 'None' }), el('td', null, [el('div', { class: 'actions' }, acts)])]);
+    }), 'No tenants yet.');
+  }
+  // What a tenant is billed (billing.py): its own figures, which only this page changes.
+  function dollars(n) { return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: n % 1 ? 2 : 0 }); }
+  function billCell(t) {
+    var b = t.billing, m = b && b.months[0];
+    if (!b) return el('td', { class: 'muted', text: 'Not billed' });
+    return el('td', null, [el('div', { text: m ? dollars(m.total) + ' for ' + m.month : dollars(b.base) + ' a month' }),
+      m ? el('div', { class: 'hint', text: m.sources + ' source' + (m.sources === 1 ? '' : 's') + ', ' + b.included + ' included' }) : null,
+      b.cancelled ? el('div', { class: 'none-yet', text: 'Cancelled: last day ' + new Date(b.cancelled.last_day + 'T00:00:00').toLocaleDateString(undefined, { dateStyle: 'medium' }) }) : null]);
+  }
+  var billOf = null;
+  function openBill(t) {
+    var b = t.billing;
+    billOf = t;
+    $('bill-title').textContent = 'What ' + t.name + ' is billed';
+    $('bill-base').value = b.base; $('bill-included').value = b.included; $('bill-extra').value = b.extra; $('bill-notice').value = b.notice_days;
+    $('bill-problem').hidden = true;
+    fill($('bill-months'), ['Month', 'Most sources', 'Base', 'Over', 'Total'], b.months.map(function (m) {
+      return el('tr', null, [m.month, String(m.sources), dollars(m.base), m.over + ' \u00d7 ' + dollars(m.extra), dollars(m.total)].map(function (v) { return el('td', { text: v }); }));
+    }), 'Nothing counted yet.');
+    $('bill').showModal();
+  }
+  $('bill-close').addEventListener('click', function () { $('bill').close(); });
+  $('bill-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var t = billOf, save = $('bill-save');
+    save.disabled = true;
+    put('/api/admin/tenants/' + t.id + '/billing', { base: $('bill-base').value, included: Number($('bill-included').value), extra: $('bill-extra').value,
+      notice_days: Number($('bill-notice').value) }).then(function (r) {
+      save.disabled = false;
+      $('bill').close();
+      say('ok', t.name + ' pays ' + r.billing.said + '.');
+      return loadTenants();
+    }, function (err) { save.disabled = false; $('bill-problem').textContent = err.message; $('bill-problem').hidden = false; });
+  });
+
+  function renderTokens(tokens) {
+    $('tokens-card').hidden = false;
+    $('tokens-title').textContent = 'API tokens of ' + data.tenant.name;
+    fill($('tokens'), ['For', 'Role', 'Made', ''], tokens.map(function (t) {
+      return el('tr', null, [el('td', { text: t.name }), el('td', { text: data.role_names[t.role] }),
+        el('td', { text: when(t.created_at) + (t.created_by ? ' by ' + t.created_by : '') }),
+        el('td', null, [el('div', { class: 'actions' }, [button('Remove', 'Whatever uses it stops working', function (b) {
+          if (confirm('Remove the token for ' + t.name + '? Whatever uses it stops working.')) act(b, function () { return api('/api/admin/tokens/' + t.id, { method: 'DELETE' }); }, 'Removed.');
+        }, 'danger')])])]);
+    }), 'No tokens yet.');
+  }
+  $('add-tenant').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var name = $('new-tenant').value.trim(), b = e.submitter || $('add-tenant').querySelector('button');
+    if (!confirm('Add ' + name + '? This makes a database of its own for it.')) return;
+    act(b, function () { return put('/api/admin/tenants', { name: name }, 'POST').then(function () { $('new-tenant').value = ''; }).then(function () { b.disabled = false; }); }, name + ' has its own eyetable now. Show it to invite its people.');
+  });
+  $('add-token').addEventListener('submit', function (e) {
+    e.preventDefault();
+    put('/api/admin/tokens', { name: $('new-token').value.trim(), role: $('new-token-role').value }, 'POST').then(function (r) {
+      $('new-token').value = '';
+      return loadTenants().then(function () {
+        var m = $('msg');
+        m.textContent = '';
+        m.appendChild(el('div', { class: 'banner warn' }, ['Copy this token now; it isn\u2019t shown again: ', el('code', { text: r.token })]));
+        m.scrollIntoView({ block: 'nearest' });
+      });
+    }, function (err) { say('err', err.message); });
+  });
 
   function customerBoxes(selected, disabled, onChange) {
     if (!data.customers.length) return el('span', { class: 'muted', text: 'No customers yet' });
@@ -165,11 +365,93 @@
     }));
   }
 
+  // -- what someone sees: everything, everything but some tags, only some tags, or nothing yet ----
+  function seesAll(role) { return role === 'admin' || role === 'power'; }
+  function tables(n) { return n + (n === 1 ? ' table' : ' tables'); }
+  function names(tags) { return tags.map(function (t) { return '#' + t; }).join(', '); }
+
+  // How many loaded tables a choice shows (the server decides the same way: access.py).
+  function countSeen(a) {
+    return data.table_tags.filter(function (tags) {
+      var has = function (list) { return tags.some(function (t) { return list.indexOf(t) >= 0; }); };
+      if (has(a.except)) return false;
+      return a.all ? tags.length > 0 || !a.except.length : has(a.tags);
+    }).length;
+  }
+
+  // Ask what `email` should see; resolves to {all, tags, except}, or null if cancelled.
+  function askAccess(email, role, now, okText) {
+    var box = $('see-choices'), mode = now.all ? (now.except.length ? 'except' : 'all') : now.tags.length ? 'tags' : 'nothing';
+    var picked = { except: now.except.slice(), tags: now.tags.slice() };
+    $('see-title').textContent = 'What should ' + email + ' be able to see?';
+    $('see-ok').textContent = okText;
+    box.textContent = '';
+    var sets = {};
+    function value() {
+      return { all: mode === 'all' || mode === 'except', except: mode === 'except' ? picked.except : [], tags: mode === 'tags' ? picked.tags : [] };
+    }
+    function show() {
+      Object.keys(sets).forEach(function (m) { sets[m].hidden = m !== mode; sets[m].style.display = m === mode ? '' : 'none'; });
+      var v = value(), n = countSeen(v), hidden = data.table_tags.length - n, who = email + ', ' + data.role_names[role].toLowerCase() + ', ';
+      var pick = (mode === 'except' && !picked.except.length) || (mode === 'tags' && !picked.tags.length);
+      $('see-sum').textContent = pick ? 'Pick at least one tag.'
+        : mode === 'nothing' ? who + 'can sign in, but sees no data until you choose some.'
+        : mode === 'all' ? who + 'will see everything: ' + tables(n) + ', and any added later.'
+        : mode === 'except' ? who + 'will see everything except ' + names(v.except) + ': ' + tables(n) + ', ' + hidden + ' hidden. Untagged tables stay hidden until they\u2019re tagged.'
+        : who + 'will see only ' + names(v.tags) + ': ' + tables(n) + ', ' + hidden + ' hidden.';
+      $('see-ok').disabled = pick;
+    }
+    function tagBoxes(kind) {
+      var all = data.tags.concat(picked[kind].filter(function (t) { return data.tags.indexOf(t) < 0; }));
+      return el('div', { class: 'tagset' }, all.length ? all.map(function (t) {
+        var c = el('input', { type: 'checkbox' }), n = data.table_tags.filter(function (tags) { return tags.indexOf(t) >= 0; }).length;
+        c.checked = picked[kind].indexOf(t) >= 0;
+        c.addEventListener('change', function () {
+          picked[kind] = c.checked ? picked[kind].concat([t]) : picked[kind].filter(function (x) { return x !== t; });
+          show();
+        });
+        return el('label', null, [c, '#' + t, el('span', { class: 'muted', text: '(' + n + ')' })]);
+      }) : [el('span', { class: 'muted', text: 'No source has a tag yet. Add tags in Sources first.' })]);
+    }
+    [['all', 'Everything (#all)', 'Every table, and any added later'],
+     ['except', 'Everything except\u2026', '#all, minus the tags you pick'],
+     ['tags', 'Only specific tags', 'Just the tags you pick'],
+     ['nothing', 'Nothing yet', 'Decide later']].forEach(function (c) {
+      var r = el('input', { type: 'radio', name: 'see-mode', value: c[0] });
+      r.checked = mode === c[0];
+      r.addEventListener('change', function () { mode = c[0]; show(); });
+      box.appendChild(el('label', null, [r, el('span', null, [c[1] + ' ', el('span', { class: 'what', text: c[2] })])]));
+      if (c[0] === 'except' || c[0] === 'tags') { sets[c[0]] = tagBoxes(c[0]); box.appendChild(sets[c[0]]); }
+    });
+    show();
+    return new Promise(function (resolve) {
+      var d = $('see'), result = null;
+      $('see-form').onsubmit = function () { result = value(); };
+      $('see-cancel').onclick = function () { d.close(); };
+      d.onclose = function () { resolve(result); };
+      d.showModal();
+    });
+  }
+
+  // A person belongs to one tenant; this puts them in another.
+  function move(u) {
+    var others = (data.tenants || []).filter(function (t) { return t.id !== data.tenant.id; });
+    if (!others.length || u.role === 'admin') return null;
+    var pick = el('select', { 'aria-label': 'Move ' + u.email + ' to another tenant' }, [el('option', { value: '', text: 'Move to\u2026' })].concat(
+      others.map(function (t) { return el('option', { value: String(t.id), text: t.name }); })));
+    pick.addEventListener('change', function () {
+      var to = pick.options[pick.selectedIndex].text;
+      if (!confirm('Move ' + u.email + ' to ' + to + '? They lose access to ' + data.tenant.name + ', and see nothing in ' + to + ' until you choose what.')) { pick.value = ''; return; }
+      act(pick, function () { return put('/api/admin/users/' + encodeURIComponent(u.email) + '/tenant', { tenant_id: Number(pick.value) }); }, u.email + ' belongs to ' + to + ' now.');
+    });
+    return pick;
+  }
+
   function render() {
-    var head = el('tr', null, ['Email', 'Role', 'Customers', 'Password', 'Last sign-in', ''].map(function (h) { return el('th', { text: h }); }));
+    var head = el('tr', null, ['Email', 'Role', 'Sees', data.tenant ? null : 'Customers', 'Password', 'Last sign-in', ''].filter(function (h) { return h !== null; }).map(function (h) { return el('th', { text: h }); }));
     var rows = data.users.map(function (u) {
       var role = el('select', { 'aria-label': 'Role of ' + u.email }, data.roles.map(function (r) {
-        return el('option', { value: r, text: r.charAt(0).toUpperCase() + r.slice(1) });
+        return el('option', { value: r, text: data.role_names[r] || r, title: data.role_what[r] || '' });
       }));
       role.value = u.role;
       var save = el('button', { class: 'btn primary', type: 'button', text: 'Save' });
@@ -187,11 +469,25 @@
       drawCustomers();
       role.addEventListener('change', function () { save.disabled = false; drawCustomers(); });
       save.addEventListener('click', function () {
-        save.disabled = true;
-        api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'PUT', headers: JSON_HEADERS,
-          body: JSON.stringify({ role: role.value, customers: role.value === 'admin' ? [] : picked }) })
-          .then(function () { say('ok', 'Saved ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); save.disabled = false; });
+        var body = { role: role.value, customers: role.value === 'admin' || data.tenant ? [] : picked };
+        // someone who saw everything because of their role: what do they see now?
+        var ask = seesAll(u.role) && !seesAll(role.value) ? askAccess(u.email, role.value, u.access, 'Save') : Promise.resolve(undefined);
+        ask.then(function (a) { if (a !== null) { if (a) body.access = a; saveUser(body); } });
       });
+      function saveUser(body) {
+        save.disabled = true;
+        api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(body) })
+          .then(function () { say('ok', 'Saved ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); save.disabled = false; });
+      }
+      var seesCell = el('td', null, [el('span', { class: u.sees_nothing ? 'none-yet' : '', text: u.sees.charAt(0).toUpperCase() + u.sees.slice(1) })]);
+      if (!seesAll(u.role)) {
+        var change = el('button', { class: 'link', type: 'button', text: u.sees_nothing ? 'Choose' : 'Change', 'aria-label': 'Change what ' + u.email + ' sees' });
+        change.addEventListener('click', function () {
+          askAccess(u.email, u.role, u.access, 'Save').then(function (a) { if (a) saveUser({ role: u.role, customers: u.customers, access: a }); });
+        });
+        seesCell.appendChild(document.createTextNode(' '));
+        seesCell.appendChild(change);
+      }
       // one click to disable for now (role and customers kept), one to enable again
       var toggle = el('button', { class: 'btn', type: 'button', text: u.disabled ? 'Enable' : 'Disable',
         title: u.disabled ? 'Let ' + u.email + ' sign in again' : 'Stop ' + u.email + ' signing in for now (their role and customers are kept)' });
@@ -226,12 +522,14 @@
       var emailCell = el('td', null, [el('span', { class: 'mono', text: u.email })]);
       if (u.disabled) emailCell.appendChild(el('span', { class: 'off-tag', text: 'Disabled' }));
       return el('tr', { class: u.disabled ? 'off' : '' }, [
-        emailCell, el('td', null, [role]), custCell,
+        emailCell, el('td', null, [role]), seesCell, data.tenant ? null : custCell,
         el('td', { class: 'pw' + (u.password === 'none' ? ' muted' : ''), text: pw[0], title: pw[1] }),
         el('td', { text: when(u.last_sign_in_at) + (u.last_provider ? ' (' + u.last_provider + ')' : '') }),
-        el('td', null, [el('div', { class: 'actions' }, [save, reset, toggle, remove])])
+        el('td', null, [el('div', { class: 'actions' }, [save, move(u), reset, toggle, remove])])
       ]);
     });
+    $('untagged').hidden = !data.untagged.length;
+    $('untagged').textContent = 'Not tagged, so hidden from anyone who doesn\u2019t see everything: ' + data.untagged.join(', ') + '.';
     var u = $('users');
     u.textContent = '';
     u.appendChild(rows.length ? el('table', null, [el('thead', null, [head]), el('tbody', null, rows)])
@@ -263,17 +561,22 @@
 
   $('add-user').addEventListener('submit', function (e) {
     e.preventDefault();
-    var email = $('new-email').value.trim().toLowerCase();
+    var email = $('new-email').value.trim().toLowerCase(), role = $('new-role').value;
+    if (data.users.some(function (u) { return u.email === email; })) { say('err', email + ' is already a user; change them below.'); return; }
+    var ask = seesAll(role) ? Promise.resolve(undefined) : askAccess(email, role, { all: false, tags: [], except: [] }, 'Add user');
+    ask.then(function (a) { if (a !== null) addUser(email, role, a); });
+  });
+  function addUser(email, role, access) {
     api('/api/admin/users/' + encodeURIComponent(email), { method: 'PUT', headers: JSON_HEADERS,
-      body: JSON.stringify({ role: $('new-role').value, customers: [], page_url: PAGE_URL }) })
+      body: JSON.stringify({ role: role, customers: [], page_url: PAGE_URL, access: access }) })
       .then(function (u) {
         $('new-email').value = '';
-        var lead = 'Added ' + email + '. Tick their customers below, then Save.';
+        var lead = 'Added ' + email + ', who sees ' + u.sees + (data.tenant ? '.' : '. Tick their customers below, then Save.');
         if (u.invitation) sayTemporary(lead, email, u.invitation); else say('ok', lead);
         return load();
       },
             function (err) { say('err', err.message); });
-  });
+  }
   $('add-customer').addEventListener('submit', function (e) {
     e.preventDefault();
     var name = $('new-customer').value.trim();

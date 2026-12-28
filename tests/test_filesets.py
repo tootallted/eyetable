@@ -69,7 +69,7 @@ def test_an_uploaded_file_becomes_a_set_of_files_in_one_table(store, folder):
     assert store.get_group(group.id).members == ["ledger_aggregated"]
 
     [r] = engine.reload_source("ledger_aggregated")
-    assert (r.status, r.rows, r.note) == ("succeeded", 4, "3 files matching ledger_*.csv")
+    assert (r.status, r.rows) == ("succeeded", 4) and r.note.startswith("3 files matching ledger_*.csv; warning: cost_center is new")
     got = rows(store, "ledger_aggregated__data")
     cols = list(got[0])
     assert cols[:5] == ["ET_id", "account", "amount", "memo", "cost_center"]  # every column from every file, once

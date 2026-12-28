@@ -1,8 +1,9 @@
 """Command line interface: `eyetable --help`."""
 
 import json
+import re
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 import typer
 from rich.console import Console
@@ -10,7 +11,7 @@ from rich.table import Table
 
 from eyetable.config import load_settings
 from eyetable.connectors.postman import import_postman, parse_pagination_option
-from eyetable.credentials import env_ref
+from eyetable.credentials import KEY_SETTING, OLD_KEY_SETTING, env_ref, env_refs, key_ring, own_setting
 from eyetable.engine import Engine
 from eyetable.store import CoreStore
 
@@ -19,6 +20,11 @@ source_app = typer.Typer(help="Register and manage data sources.", no_args_is_he
 app.add_typer(source_app, name="source")
 users_app = typer.Typer(help="Who may sign in to the source management page, and their role.", no_args_is_help=True)
 app.add_typer(users_app, name="users")
+secrets_app = typer.Typer(help="The key stored secrets are encrypted with, and the settings sources may use.",
+                          no_args_is_help=True)
+app.add_typer(secrets_app, name="secrets")
+tenants_app = typer.Typer(help="Several organizations in one server, each with an eyetable and a database of its own.", no_args_is_help=True)
+app.add_typer(tenants_app, name="tenants")
 console = Console()
 
 
@@ -30,6 +36,11 @@ def _engine() -> Engine:
 def _fail(message: str) -> None:
     console.print(f"[red]error:[/red] {message}")
     raise typer.Exit(1)
+
+
+def _usable(config: dict) -> list[str]:
+    """The settings a command typed on the server names, to approve for sources (never eyetable's own)."""
+    return [n for n in env_refs(config) if not own_setting(n)]
 
 
 def _pairs(items: list[str] | None, what: str) -> dict[str, str]:
@@ -80,7 +91,7 @@ def add_db(
     if schema:
         config["schemas"] = schema
     try:
-        _engine().add_source(name, "database", config, replace=replace)
+        _engine().add_source(name, "database", config, replace=replace, approve_env=_usable(config))
     except Exception as exc:
         _fail(str(exc))
     console.print(f"connected and registered database source [bold]{name}[/bold]")
@@ -117,7 +128,9 @@ def add_postman(
                 _fail(f"--paginate {item!r}: {exc}")
             config["pagination"][key] = settings
     try:
-        _engine().add_source(name, "postman", config, replace=replace)
+        _engine().add_source(name, "postman", config, replace=replace,
+                             approve_env=[*_usable({"names": [env_ref(n) for n in secrets]}),
+                                          *_usable(config["variables"])])
     except Exception as exc:
         if secrets:
             console.print("set these before registering: " + ", ".join(secrets))
@@ -245,9 +258,7 @@ def serve(
 
     import uvicorn
 
-    from eyetable.api import DEFAULT_CORS_ORIGINS, DEFAULT_MAX_UPLOAD_BYTES, create_app
-    from eyetable.google_auth import GoogleConnection
-    from eyetable.query import QueryRunner
+    from eyetable.api import DEFAULT_CORS_ORIGINS, DEFAULT_MAX_UPLOAD_BYTES
     from eyetable.signin import DEFAULT_GOOGLE_CLIENT_ID, SignIn
 
     s = load_settings()
@@ -259,78 +270,152 @@ def serve(
         )
     origins = [o.strip() for o in os.environ.get("EYETABLE_CORS_ORIGINS", "").split(",") if o.strip()]
     max_mb = os.environ.get("EYETABLE_MAX_UPLOAD_MB")
-    store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
-    store.init()
-    from eyetable.keys import keep_history_for_keyed
+    from eyetable import serving
+    from eyetable.notify import Mailer, NotifyError
 
-    turned_on, left = keep_history_for_keyed(store)  # every table with a natural key keeps history
-    if turned_on:
-        console.print(f"history: now kept for {', '.join(turned_on)} (from each table's next load)")
-    if left:
-        console.print(f"[yellow]note:[/yellow] history not kept for {', '.join(left)}: its natural key no longer "
-                      "holds (blank or repeated values); fix the data or choose another key")
-    views = store.refresh_current_views()  # <table>_current beside every table: its current rows
-    console.print(f"views: {len(views)} <table>_current view{'s' if len(views) != 1 else ''} of current rows")
-    query_url = os.environ.get("EYETABLE_QUERY_DATABASE_URL") or None
-    if query_url is None and store.db.dialect.name == "postgresql":
-        console.print(
-            "[yellow]note:[/yellow] EYETABLE_QUERY_DATABASE_URL is not set, so the query window runs as the main "
-            "database role (still read-only); scripts/setup-postgres.ps1 creates a SELECT-only role for it"
-        )
-    runner = QueryRunner(store, query_url, float(os.environ.get("EYETABLE_QUERY_TIMEOUT_S", "30")))
-    author = None
-    author_url = os.environ.get("EYETABLE_AUTHOR_DATABASE_URL")
-    if author_url:  # saving views and procedures from the query window (authoring.py)
-        from eyetable.authoring import Author, AuthorError
+    say = console.print
+    try:
+        mailer = Mailer.from_env()
+    except (NotifyError, ValueError) as exc:
+        mailer = None
+        say(f"[yellow]note:[/yellow] group run emails are off: {exc}")
 
-        try:
-            author = Author(store, author_url, os.environ.get("EYETABLE_VIEWS_SCHEMA") or "eyetable_views",
-                            reader=runner.reader)
-            author.setup()
-            runner.views_schema = author.schema if not author.problem else None
-            console.print(f"views: saving to {author.schema}" if not author.problem
-                          else f"[yellow]note:[/yellow] {author.problem}")
-        except AuthorError as exc:
-            console.print(f"[yellow]note:[/yellow] {exc}")
-            author = None
-    app_ = create_app(
-        Engine(store, scan_keys="background"),  # key scans after loads don't hold up the page
-        token,
-        cors_origins=origins or DEFAULT_CORS_ORIGINS,
-        max_upload_bytes=int(max_mb) * 1024 * 1024 if max_mb else DEFAULT_MAX_UPLOAD_BYTES,
-        query_runner=runner,
-        author=author,
-        hook_key=os.environ.get("EYETABLE_HOOK_KEY") or None,
-        signin=SignIn(
+    def signin() -> SignIn:
+        return SignIn(
             token,
             allowed=os.environ.get("EYETABLE_ALLOWED_USERS"),
             google_client_id=os.environ.get("EYETABLE_GOOGLE_SIGNIN_CLIENT_ID") or DEFAULT_GOOGLE_CLIENT_ID,
             ms_client_id=os.environ.get("EYETABLE_MS_CLIENT_ID"),
             ms_tenant_id=os.environ.get("EYETABLE_MS_TENANT_ID"),
             session_hours=float(os.environ.get("EYETABLE_SESSION_HOURS", "12")),
-        ),
-        google=GoogleConnection(
-            store,
-            os.environ.get("GOOGLE_CLIENT_ID"),
-            os.environ.get("GOOGLE_CLIENT_SECRET"),
-            os.environ.get("EYETABLE_SECRET_KEY"),
-        ),
-    )
+        )
+
+    shared = {"cors_origins": origins or DEFAULT_CORS_ORIGINS,
+              "max_upload_bytes": int(max_mb) * 1024 * 1024 if max_mb else DEFAULT_MAX_UPLOAD_BYTES}
+    app_ = serving.server(s, token, signin, mailer, shared, say)
     console.print(f"source management: [bold]http://{host}:{port}/source_management/[/bold]")
     import logging
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from eyetable.notify import Mailer, NotifyError
-
-    try:
-        app_.state.group_runner.mailer = Mailer.from_env()
-    except (NotifyError, ValueError) as exc:
-        console.print(f"[yellow]note:[/yellow] group run emails are off: {exc}")
-    mailer = app_.state.group_runner.mailer
     console.print(f"group run emails: {'via ' + mailer.host + ':' + str(mailer.port) if mailer else 'off (no EYETABLE_SMTP_HOST)'}")
     app_.state.group_runner.start()  # scheduled group runs happen inside this process
+    app_.state.fast_models.start()  # models' totals, after each load
     console.print("scheduler: running (checks for due groups every 30 s)")
+    if hasattr(app_, "tenants"):  # after the home eyetable: its schedules don't wait for the others to start
+        app_.tenants.start()
+        for t in app_.tenants.list():
+            if not t["home"]:
+                console.print(f"tenant {t['name']}: " + ("running" if t["running"] else t["status"] if t["status"] != "active"
+                                                         else "[red]couldn't start (see the log)[/red]"))
+    logging.getLogger("uvicorn.access").addFilter(_hide_keys)  # some addresses end in ?key=...
     uvicorn.run(app_, host=host, port=port)
+
+
+def _hide_keys(record: Any) -> bool:
+    if isinstance(record.args, tuple):
+        record.args = tuple(re.sub(r"([?&]key=)[^&\s]+", r"\1...", a) if isinstance(a, str) else a for a in record.args)
+    return True
+
+
+def _stored_secrets(store: CoreStore, keys: str | None) -> list[dict]:
+    """Everything encrypted with this server's key: this eyetable's secrets, and the tenants' logins and keys."""
+    from eyetable import vault
+
+    control = _control()
+    return vault.survey(store, keys) + ([{**r, "where": f"tenant directory: {r['where']}"} for r in vault.survey(control, keys)] if control else [])
+
+
+@secrets_app.command("status")
+def secrets_status() -> None:
+    """How many stored secrets each key opens, and the settings sources may use. Shows no secrets."""
+    from eyetable import vault
+
+    store = _engine().store
+    keys = key_ring()
+    if not keys:
+        _fail(f"{KEY_SETTING} is not set (.env)")
+    table = Table("stored in", "current key", "old key", "unreadable")
+    rows = _stored_secrets(store, keys)
+    for r in rows:
+        table.add_row(r["where"], str(r["current"]), str(r["old"]), str(r["unreadable"]))
+    console.print(table)
+    if any(r["old"] for r in rows):
+        console.print("some secrets still need the old key: restart eyetable, then run [bold]eyetable secrets rotate[/bold]")
+    elif "," in keys and not any(r["unreadable"] for r in rows):
+        console.print(f"nothing needs the old key any more: delete the {OLD_KEY_SETTING} line from .env")
+    console.print("settings sources may use: " + (", ".join(sorted(store.approved_env())) or "none"))
+    for source, names in vault.refused_env(store).items():
+        console.print(f"[yellow]refused:[/yellow] {source} uses {', '.join(names)}")
+
+
+@secrets_app.command("new-key")
+def secrets_new_key() -> None:
+    """Put a new encryption key in .env, keeping the present one as the old key. Step 1 of replacing it."""
+    import os
+
+    from cryptography.fernet import Fernet
+
+    from eyetable import vault
+    from eyetable.config import env_file, replace_in_env
+
+    store = _engine().store  # reads .env
+    keys = key_ring()
+    if not keys:
+        _fail(f"{KEY_SETTING} is not set (.env), so there is no key to replace")
+    rows = _stored_secrets(store, keys)
+    if any(r["old"] for r in rows):
+        _fail("the last replacement isn't finished: restart eyetable and run eyetable secrets rotate first")
+    path = env_file()
+    if path is None:
+        _fail(f"there is no .env file; set {KEY_SETTING} to a new key and {OLD_KEY_SETTING} to the present one by hand")
+    try:
+        # the old key goes in first: if writing stops halfway, nothing is lost
+        replace_in_env(path, KEY_SETTING, os.environ[KEY_SETTING],
+                       {OLD_KEY_SETTING: os.environ[KEY_SETTING], KEY_SETTING: Fernet.generate_key().decode()})
+    except (ValueError, OSError) as exc:
+        _fail(str(exc))
+    console.print(f"a new {KEY_SETTING} is in {path}; the one before it is now {OLD_KEY_SETTING}. Both open what's stored.\n"
+                  "1. Copy the new key somewhere safe, such as a password manager. Keep the old one too: backups need it.\n"
+                  "2. Restart eyetable.\n"
+                  "3. Run [bold]eyetable secrets rotate[/bold].")
+
+
+@secrets_app.command("rotate")
+def secrets_rotate(
+    force: Annotated[bool, typer.Option(help="Don't check that the server has been restarted with the new key.")] = False,
+) -> None:
+    """Encrypt every stored secret again with the current key. All of them or none. Step 2 of replacing it."""
+    from eyetable import vault
+
+    try:
+        done = vault.rotate(_engine().store, key_ring(), force=force)
+        control = _control()
+        if control:  # the tenants' logins and keys; each tenant's own secrets are under its own key, which stays as it is
+            done += vault.rotate(control, key_ring(), force=force)
+    except ValueError as exc:
+        _fail(str(exc))
+    console.print(f"{done} secret{'s' if done != 1 else ''} encrypted again with the current key")
+    if "," in (key_ring() or ""):
+        console.print(f"eyetable no longer needs the old key: delete the {OLD_KEY_SETTING} line from .env. Keep a copy of "
+                      "the old key for as long as you keep database backups made before today.")
+
+
+@secrets_app.command("allow")
+def secrets_allow(names: Annotated[list[str], typer.Argument(help="Environment settings, such as CRM_DB_PASSWORD.")]) -> None:
+    """Let sources use these settings as ${NAME}. A source can send them to wherever it points."""
+    try:
+        _engine().store.approve_env(names)
+    except ValueError as exc:
+        _fail(str(exc))
+    console.print(f"sources may use {', '.join(names)}")
+
+
+@secrets_app.command("disallow")
+def secrets_disallow(name: str) -> None:
+    """Stop sources using a setting. Ones that use it fail until it's allowed again."""
+    if not _engine().store.disallow_env(name):
+        _fail(f"{name} wasn't allowed")
+    console.print(f"sources may no longer use {name}")
 
 
 @app.command()
@@ -353,45 +438,252 @@ def gsheet(
         raise typer.Exit(1)
 
 
-def _directory():
-    from eyetable.users import Directory
+def _control():
+    """The directory of tenants, if this server has several (EYETABLE_CONTROL_DATABASE_URL)."""
+    import os
+
+    from eyetable.control import Control
+
+    load_settings()
+    url = os.environ.get("EYETABLE_CONTROL_DATABASE_URL")
+    if not url:
+        return None
+    control = Control(url, key_ring())
+    control.init()
+    return control
+
+
+def _tenant(control, name: str | None) -> dict:
+    """A tenant by its name (or id); the home one if none is given."""
+    from eyetable.users import UsersError
+
+    found = [t for t in control.list_tenants() if (t["home"] if not name else name.lower() == t["name"].lower() or name == str(t["id"]))]
+    if not found:
+        raise UsersError(f"there's no tenant named {name}")
+    return found[0]
+
+
+def _directory(tenant: str | None = None):
+    from eyetable.control import TenantPeople
+    from eyetable.users import Directory, UsersError
 
     s = load_settings()
-    store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
+    control = _control()
+    if control is None:
+        if tenant:
+            raise UsersError("this eyetable serves one organization; eyetable tenants setup makes it serve several")
+        store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
+        store.init()
+        return Directory(store)
+    t = _tenant(control, tenant)
+    if t["home"]:
+        store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
+    else:
+        from eyetable import provision
+
+        store = CoreStore(control.open_tenant(t["id"])[0]["main"], provision.META_SCHEMA, provision.DATA_SCHEMA)
     store.init()
-    return Directory(store)
+    return Directory(store, TenantPeople(control, t["id"]))
 
 
 @users_app.command("add")
 def users_add(
     email: str,
-    role: Annotated[str, typer.Option(help="admin, operator or reader")] = "reader",
+    role: Annotated[str, typer.Option(help="super-admin, power-user, developer or read-only")] = "reader",
+    see: Annotated[Optional[str], typer.Option(
+        help='Which data they see: all, "all,-finance" (everything but), "sales,toys" (only those tags) or nothing. '
+             "Left out, it stays as it was; a new user sees nothing yet. Super admins and power users see everything.")] = None,
+    tenant: Annotated[Optional[str], typer.Option(help="Which tenant they belong to, if the server has several (the home one).")] = None,
 ) -> None:
-    """Let someone sign in (or change their role). An admin belongs to every customer."""
-    from eyetable.users import UsersError
+    """Let someone sign in (or change their role). A super admin belongs to every customer."""
+    from eyetable import access
+    from eyetable.users import ROLE_NAMES, UsersError
 
     try:
-        user = _directory().save_user(email, role)
+        user = _directory(tenant).save_user(email, role, access=access.parse(see) if see else None)
     except UsersError as exc:
         raise typer.BadParameter(str(exc)) from None
-    console.print(f"{user['email']} is a{'n' if user['role'] == 'admin' else ''} {user['role']}")
+    console.print(f"{user['email']}: {ROLE_NAMES[user['role']]}, sees {user['sees']}")
 
 
 @users_app.command("list")
-def users_list() -> None:
+def users_list(
+    tenant: Annotated[Optional[str], typer.Option(help="Which tenant's people, if the server has several (the home one).")] = None,
+) -> None:
     """Every user, their role and when they last signed in."""
-    for u in _directory().users():
+    from eyetable.users import ROLE_NAMES
+
+    for u in _directory(tenant).users():
         seen = u["last_sign_in_at"].strftime("%Y-%m-%d %H:%M") + f" ({u['last_provider']})" if u["last_sign_in_at"] else "never signed in"
-        console.print(f"{u['email']:40} {u['role']:9} {seen}" + ("  DISABLED" if u["disabled"] else ""))
+        console.print(f"{u['email']:40} {ROLE_NAMES[u['role']]:12} {seen}  sees {u['sees']}" + ("  DISABLED" if u["disabled"] else ""))
 
 
 @users_app.command("remove")
-def users_remove(email: str) -> None:
+def users_remove(
+    email: str,
+    tenant: Annotated[Optional[str], typer.Option(help="Which tenant they belong to, if the server has several (the home one).")] = None,
+) -> None:
     """Stop someone signing in."""
     from eyetable.users import UsersError
 
     try:
-        _directory().remove_user(email)
+        _directory(tenant).remove_user(email)
     except UsersError as exc:
         raise typer.BadParameter(str(exc)) from None
     console.print(f"{email} removed")
+
+
+# -- tenants (tenants.py) ------------------------------------------------------------------
+
+def _tenants():
+    control = _control()
+    if control is None or control.home() is None:
+        _fail("this eyetable serves one organization; eyetable tenants setup makes it serve several")
+    return control
+
+
+@tenants_app.command("setup")
+def tenants_setup(
+    name: Annotated[str, typer.Option(help="Your own organization's name: the home tenant, which keeps today's data.")],
+    yes: Annotated[bool, typer.Option("--yes", help="Don't ask before making the changes.")] = False,
+) -> None:
+    """Make this server serve several tenants. Shows what will change, and asks first.
+
+    Makes the shared directory (a small database of its own) and copies everyone who may sign in to it.
+    Your customers become tenants, still without an eyetable. No data moves: today's eyetable is the home
+    tenant's. Stop the server first, and start it again after."""
+    import os
+
+    from eyetable import provision
+    from eyetable.config import add_to_env, env_file
+    from eyetable.control import Control
+    from eyetable.users import UsersError
+
+    s = load_settings()
+    if not key_ring():
+        _fail(f"{KEY_SETTING} is not set (.env): the tenants' logins are kept encrypted with it")
+    provision_url = os.environ.get("EYETABLE_PROVISION_DATABASE_URL")
+    if not provision_url:
+        _fail("EYETABLE_PROVISION_DATABASE_URL is not set (.env); see Tenants in the README")
+    path = env_file()
+    control_url = os.environ.get("EYETABLE_CONTROL_DATABASE_URL")
+    if not control_url and path is None:
+        _fail("there's no .env file to put the new setting in")
+    control = _control()
+    if control and control.home():
+        _fail(f"already done: {control.home()['name']} is the home tenant")
+
+    store = CoreStore(s.database_url, s.meta_schema, s.data_schema)
+    store.init()
+    users, customers, members = store.list_users(), store.list_customers(), store.customer_members()
+    names = {c["id"]: c["name"] for c in customers}
+    of = {u["email"]: [names[i] for i in sorted(names) if u["email"] in members.get(i, [])] for u in users}
+    home_name = name.strip()
+    others = [c["name"] for c in customers if c["name"].lower() != home_name.lower()]
+    goes: dict[str, str] = {}
+    console.print(f"home tenant: [bold]{home_name}[/bold], with everything in eyetable today")
+    console.print(f"other tenants, without an eyetable yet: {', '.join(others) or 'none'}")
+    for u in users:
+        mine = of[u["email"]]
+        only = mine[0] if len(mine) == 1 and mine[0] in others else None
+        goes[u["email"]] = only or home_name
+        if u["role"] == "admin":
+            where = "super admin of every tenant"
+        elif only:
+            where = f"moves to {only}: can't use eyetable until {only}'s is made"
+        elif len(mine) > 1:
+            where = f"stays in {home_name}: was in {', '.join(mine)}, so choose one (eyetable tenants move)"
+        else:
+            where = f"stays in {home_name}"
+        console.print(f"  {u['email']}: {where}")
+    if os.environ.get("EYETABLE_ALLOWED_USERS"):
+        console.print("[yellow]note:[/yellow] addresses on EYETABLE_ALLOWED_USERS that aren't users can still sign in, to the home tenant only")
+    if not yes and not typer.confirm("Make these changes?"):
+        raise typer.Exit(1)
+    try:
+        if not control_url:
+            control_url = provision.create_control(provision_url)
+            add_to_env(path, "EYETABLE_CONTROL_DATABASE_URL", control_url)
+        control = Control(control_url, key_ring())
+        control.init()
+        made = {t["name"].lower(): t for t in control.list_tenants()}  # from a setup that was interrupted
+        for other in others:
+            made.setdefault(other.lower(), None)
+            made[other.lower()] = made[other.lower()] or control.add_tenant(other)
+        for u in users:
+            if not control.knows(u["email"]) and goes[u["email"]] != home_name:
+                control.copy_user(u, made[goes[u["email"]].lower()]["id"])
+        home = control.add_tenant(home_name, home=True)  # last but for its own people: only now does the server accept the directory
+        for u in users:
+            if not control.knows(u["email"]):
+                control.copy_user(u, home["id"])
+    except (provision.ProvisionError, UsersError, ValueError) as exc:
+        _fail(str(exc))
+    if store.db.dialect.name == "postgresql":
+        try:
+            left = provision.fence(s.database_url, [os.environ.get(n) for n in (
+                "EYETABLE_QUERY_DATABASE_URL", "EYETABLE_LIMITED_DATABASE_URL", "EYETABLE_AUTHOR_DATABASE_URL")])
+            console.print(f"only {', '.join(left)} may connect to {home_name}'s database now")
+        except Exception as exc:
+            console.print(f"[yellow]note:[/yellow] couldn't close {home_name}'s database to other logins ({str(exc).splitlines()[0]}); "
+                          "as the Postgres superuser, run REVOKE CONNECT ON DATABASE ... FROM PUBLIC")
+    console.print("done: start the server again")
+
+
+def _change_tenant(work) -> None:
+    from eyetable.users import UsersError
+
+    try:
+        work()
+    except UsersError as exc:
+        _fail(str(exc))
+
+
+@tenants_app.command("list")
+def tenants_list() -> None:
+    """Every tenant, whether it's running, and how many people it has."""
+    table = Table("id", "name", "status", "people", "may reach")
+    for t in _tenants().list_tenants():
+        table.add_row(str(t["id"]), t["name"] + (" (home)" if t["home"] else ""), t["status"], str(t["users"]), ", ".join(t["allow"]))
+    console.print(table)
+
+
+@tenants_app.command("add")
+def tenants_add(name: str) -> None:
+    """Add a tenant (or finish one on the list): its own database, logins and encryption key. The server starts it within a minute."""
+    import os
+
+    from eyetable import tenants
+
+    control = _tenants()
+
+    def work() -> None:
+        t = next((t for t in control.list_tenants() if t["name"].lower() == name.strip().lower()), None) or control.add_tenant(name)
+        tenants.create(control, t["id"], os.environ.get("EYETABLE_PROVISION_DATABASE_URL"))
+        console.print(f"{t['name']} has its own eyetable now; the server starts it within a minute")
+
+    _change_tenant(work)
+
+
+@tenants_app.command("pause")
+def tenants_pause(name: str, resume: Annotated[bool, typer.Option("--resume", help="Start it again.")] = False) -> None:
+    """Stop a tenant's eyetable: nobody signs in and nothing loads. Its data stays."""
+    control = _tenants()
+    _change_tenant(lambda: control.pause_tenant(_tenant(control, name)["id"], not resume))
+    console.print(f"{name} {'resumed' if resume else 'paused'}")
+
+
+@tenants_app.command("allow")
+def tenants_allow(name: str, addresses: Annotated[Optional[list[str]], typer.Argument(help="host:port, such as localhost:15432. None: clears the list.")] = None) -> None:
+    """Which private addresses a tenant's sources may reach from this server. Replaces the list."""
+    control = _tenants()
+    _change_tenant(lambda: control.allow_addresses(_tenant(control, name)["id"], addresses or []))
+    console.print(f"{name}'s sources may reach {', '.join(addresses) if addresses else 'public addresses only'}")
+
+
+@tenants_app.command("move")
+def tenants_move(email: str, tenant: str) -> None:
+    """Put someone in another tenant. What they see there starts from nothing."""
+    control = _tenants()
+    _change_tenant(lambda: control.move_user(email, _tenant(control, tenant)["id"]))
+    console.print(f"{email} belongs to {tenant} now")

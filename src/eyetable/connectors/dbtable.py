@@ -11,6 +11,7 @@ from eyetable.connectors.database import DatabaseConnector
 from eyetable.dbconnect import ConnectionError_, db_tables, friendly, list_objects, make_engine
 from eyetable.entra import EntraSignInNeeded
 from eyetable.models import ColumnInfo, DatasetInfo
+from eyetable.network import Network
 
 
 class DbTableConnector(DatabaseConnector):
@@ -26,9 +27,9 @@ class DbTableConnector(DatabaseConnector):
     reads_since = True  # read() can ask the database for only the rows past a value (incremental loads)
     reads_in_parts = True  # read() can split a big table into ranges of a column (read_in_parts)
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, network: Network | None = None):
         self.config = config
-        self._engine, self.warnings = make_engine(config)
+        self._engine, self.warnings = make_engine(config, network=network)
         self.parts_read: dict[str, int] = {}  # key -> how many parts the last read_in_parts took
 
     def test(self) -> None:

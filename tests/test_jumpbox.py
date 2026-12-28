@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from eyetable import dbconnect, jumpbox
 from eyetable.api import create_app
 from eyetable.engine import Engine
+from eyetable.network import Network
 
 TOKEN = "test-token-0123456789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -146,7 +147,7 @@ def echo():
 def app(store):
     app = create_app(Engine(store, environ={"EYETABLE_SECRET_KEY": KEY}), TOKEN)
     yield app
-    jumpbox._hosts.close()
+    store.network.jumps.close()
 
 
 @pytest.fixture
@@ -214,8 +215,8 @@ def test_setting_up_a_jump_box(app):
         server.close()
 
 
-def test_a_changed_host_key_is_refused(app):
-    hosts = jumpbox._hosts
+def test_a_changed_host_key_is_refused(app, store):
+    hosts = store.network.jumps
     hosts.add("corp", "127.0.0.1", 22, "eyetable")
     server = SSHServer(hosts._row("corp").public_key)
     impostor = SSHServer(hosts._row("corp").public_key)
@@ -231,11 +232,11 @@ def test_a_changed_host_key_is_refused(app):
         impostor.close()
 
 
-def test_the_tunnel_carries_a_connection_and_comes_back(jump, echo):
+def test_the_tunnel_carries_a_connection_and_comes_back(jump, echo, store):
     c, server = jump
-    hosts = jumpbox._hosts
-    port = jumpbox.forward("corp", "127.0.0.1", echo)
-    assert jumpbox.forward("corp", "127.0.0.1", echo) == port  # one tunnel, reused
+    hosts = store.network.jumps
+    port = store.network.forward("corp", "127.0.0.1", echo)
+    assert store.network.forward("corp", "127.0.0.1", echo) == port  # one tunnel, reused
     for word in (b"bolt", b"nut"):
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
             s.sendall(word)
@@ -256,17 +257,18 @@ def test_the_tunnel_carries_a_connection_and_comes_back(jump, echo):
 
 
 def test_connection_strings_are_rewritten(monkeypatch):
-    monkeypatch.setattr(jumpbox, "forward", lambda name, host, port: 40000 + port % 1000)
+    net = Network()
+    monkeypatch.setattr(net, "forward", lambda name, host, port: 40000 + port % 1000)
     pairs = dbconnect.parse_odbc("Driver={ODBC Driver 18 for SQL Server};Server=tcp:db.corp.local,1433;Database=erp;Encrypt=yes;")
-    out = dict(dbconnect._odbc_through_jump(pairs, "corp", "ODBC Driver 18 for SQL Server"))
+    out = dict(dbconnect._odbc_through_jump(pairs, "corp", "ODBC Driver 18 for SQL Server", net))
     assert out["Server"] == "tcp:127.0.0.1,40433" and out["HostNameInCertificate"] == "db.corp.local"
-    out17 = dict(dbconnect._odbc_through_jump(dbconnect.parse_odbc("Driver={x};Server=db;"), "corp", "ODBC Driver 17 for SQL Server"))
+    out17 = dict(dbconnect._odbc_through_jump(dbconnect.parse_odbc("Driver={x};Server=db;"), "corp", "ODBC Driver 17 for SQL Server", net))
     assert out17["Server"] == "tcp:127.0.0.1,40433" and "HostNameInCertificate" not in out17  # default port 1433
     with pytest.raises(dbconnect.ConnectionError_, match="instance name"):
-        dbconnect._odbc_through_jump(dbconnect.parse_odbc("Driver={x};Server=db\\SQLEXPRESS;"), "corp", "x")
-    url = dbconnect._url_through_jump(sa.make_url("postgresql+psycopg://u@db.corp.local/erp"), "corp")
+        dbconnect._odbc_through_jump(dbconnect.parse_odbc("Driver={x};Server=db\\SQLEXPRESS;"), "corp", "x", net)
+    url = dbconnect._url_through_jump(sa.make_url("postgresql+psycopg://u@db.corp.local/erp"), "corp", net)
     assert url.host == "db.corp.local" and url.port == 40432 and url.query["hostaddr"] == "127.0.0.1"
-    url = dbconnect._url_through_jump(sa.make_url("mysql+pymysql://u@db.corp.local:3307/erp"), "corp")
+    url = dbconnect._url_through_jump(sa.make_url("mysql+pymysql://u@db.corp.local:3307/erp"), "corp", net)
     assert (url.host, url.port) == ("127.0.0.1", 40307)
 
 
@@ -283,13 +285,13 @@ def test_sources_choose_a_jump_box_and_it_cant_go_while_used(jump, store, source
     assert c.delete("/api/jumps/corp", headers=AUTH).json() == {"removed": "corp"}
 
 
-def test_postgres_through_the_jump_box(jump):
+def test_postgres_through_the_jump_box(jump, store):
     if not PG_URL:
         pytest.skip("set EYETABLE_TEST_DATABASE_URL to run the Postgres tests")
     c, server = jump
     url = sa.make_url(PG_URL)
     prepared = dbconnect.prepare(url.render_as_string(hide_password=False).replace("+psycopg", ""), KEY)
-    engine, _ = dbconnect.make_engine({**prepared.config, "jump": "corp"}, prepared.password)
+    engine, _ = dbconnect.make_engine({**prepared.config, "jump": "corp"}, prepared.password, network=store.network)
     try:
         with engine.connect() as conn:
             assert conn.execute(sa.text("SELECT 1 + 1")).scalar() == 2
@@ -303,7 +305,7 @@ def test_postgres_through_the_jump_box(jump):
     assert c.post("/api/db/inspect", headers=AUTH, json={"connection": "postgresql://u:p@h/db", "jump": "nope"}).status_code == 404
 
 
-def test_sql_server_through_the_jump_box(jump):
+def test_sql_server_through_the_jump_box(jump, store):
     if not MSSQL:
         pytest.skip("set EYETABLE_TEST_MSSQL_SERVER to run the SQL Server tests")
     pairs = [(k, v) for k, v in dbconnect.parse_odbc(MSSQL) if k.lower() != "server"] + [("Server", "127.0.0.1,1433")]
@@ -312,7 +314,7 @@ def test_sql_server_through_the_jump_box(jump):
             pass
     except OSError:
         pytest.skip("SQL Server doesn't take TCP connections on 127.0.0.1,1433 here")
-    engine, _ = dbconnect.make_engine({"odbc": dbconnect.build_odbc(pairs), "jump": "corp"})
+    engine, _ = dbconnect.make_engine({"odbc": dbconnect.build_odbc(pairs), "jump": "corp"}, network=store.network)
     try:
         with engine.connect() as conn:
             assert conn.execute(sa.text("SELECT 40 + 2")).scalar() == 42

@@ -12,8 +12,19 @@ user manual; read the section for the feature you are touching before changing i
   - `api.py` — the web API behind the source management page (`eyetable serve`, port 8765)
   - `engine.py` — discover / ingest orchestration; `store.py` — the core database (`eyetable` meta schema, `eyetable_raw` data schema)
   - `connectors/` — one connector per source kind (`base.py` defines the interface: discover + read)
+  - `drift.py` — what changed since a table's last load, as warnings with what to do; `Held` when a load must not go in
+  - `lineage.py` — where a column comes from, as text; `audit.py` — the change log: a new route that changes something goes in its
+    `CHANGES` (never quoting a secret) or `QUIET`
+  - `modeling.py` — a model's SQL, each row counted once, and people's row limits (`conditions`); `cubes.py` — its kept totals.
+    Every way of asking a model goes through `api.ask_model`, which applies the limits
+  - `saved.py` — saved secrets, by name, shared by sources; the places that may hold one are in it, and typed text never is one
+  - `billing.py` — what each tenant is billed, and cancelling with notice (kept in the control database)
+  - `odata.py`, `mcp.py`, `exports.py` — reading models and tables from Power BI and AI assistants, with a data key, as its owner
+  - `dynamics.py` — Business Central and Dynamics 365 as a "dbtable" source, through their web APIs
   - `loadqueue.py`, `schedule.py`, `groups.py`, `incremental.py`, `resume.py` — queued, scheduled, incremental and resumable loads
   - `credentials.py`, `keys.py`, `signin.py`, `entra.py`, `google_auth.py` — secrets and sign-in
+  - `tenants.py`, `control.py`, `provision.py`, `serving.py`, `people.py`, `network.py` — several tenants in one server: each has
+    its own `create_app` over its own database. Never share state between them; a new API route must pass `tests/test_tenants.py`
 - `docs/` — GitHub Pages site. `docs/source_management/index.html` is the whole
   source management page (one large HTML file with inline JS), also served by the API.
 - `tests/` — pytest; runs against SQLite and a mocked HTTP transport (no Postgres, no network).

@@ -45,6 +45,7 @@ import httpx
 from eyetable.connectors.base import Connector, Record
 from eyetable.credentials import env_ref
 from eyetable.identifiers import sanitize
+from eyetable.network import Network
 from eyetable.tls import mounts
 from eyetable.xmldata import XmlDocument, parse_xml, type_columns
 from eyetable.models import ColumnInfo, DatasetInfo
@@ -404,7 +405,7 @@ def _next_link(response: httpx.Response, payload: Any, next_path: str | None) ->
 class PostmanConnector(Connector):
     type = "postman"
 
-    def __init__(self, config: dict, client: httpx.Client | None = None):
+    def __init__(self, config: dict, client: httpx.Client | None = None, network: Network | None = None):
         super().__init__(config)
         self.collection = unwrap_collection(config["collection"])
         environment = config.get("environment")
@@ -418,7 +419,7 @@ class PostmanConnector(Connector):
                 self.pagination[key] = pagination_settings(spec)
             except ValueError as exc:
                 raise ValueError(f"pagination for {key!r}: {exc}") from None
-        self._client = client or httpx.Client(
+        self._client = client or (network or Network()).http_client(
             timeout=config.get("timeout", 30), follow_redirects=True,
             mounts=mounts(config["client_cert"]) if config.get("client_cert") else None,
         )
