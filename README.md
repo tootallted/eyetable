@@ -2109,9 +2109,14 @@ queue, jump boxes and people. Your own organization is the **home** tenant, and
 its data stays exactly where it is.
 
 **Who gets where.** A person belongs to one tenant and always lands there,
-whatever they ask for. A super admin belongs to none: they pick a tenant in the
-header, and each browser tab can show a different one. People see only their own
-tenant's name, never who else is on the server.
+whatever they ask for. A super admin belongs to none: they pick a tenant with
+**Switch tenant**, and each browser tab can show a different one. People see only
+their own tenant's name, never who else is on the server.
+
+**Which one you're in** shows in a coloured bar across the top of every page,
+which stays there as you scroll, and in the browser tab's title. The home tenant's
+bar is grey and marked **Home**; the others get a colour each (after eight, colours
+repeat, so go by the name). A server without tenants has no bar.
 
 **Turning it on**, once, on the server:
 

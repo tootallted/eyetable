@@ -1,6 +1,7 @@
 """Several tenants in one server (tenants.py): one never reaches another's data, whatever it asks for."""
 
 import re
+from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
@@ -288,6 +289,24 @@ def test_only_super_admins_choose_a_tenant(world):
     assert r.status_code == 200
     r = w.c.get("/api/sources", headers={**w.as_("power@red.co", "blue"), "Origin": "https://tootallted.github.io"})
     assert r.status_code == 403 and r.headers["access-control-allow-origin"]  # so the page can say why
+
+
+def test_the_page_can_say_which_tenant_it_shows(world):
+    """What the bar across the top is made from: the tenant, and for a super admin only, the ones to switch to."""
+    w = world
+    home = w.c.get("/api/session", headers=MASTER).json()
+    assert home["tenant"]["home"] and len(home["tenants"]) > 1
+    blue = w.c.get("/api/session", headers={**MASTER, "X-Eyetable-Tenant": str(w.ids["blue"])}).json()["tenant"]
+    assert blue["id"] == w.ids["blue"] and not blue["home"]
+    assert blue["name"] in [t["name"] for t in home["tenants"]]
+    red = w.c.get("/api/session", headers=w.as_("power@red.co")).json()
+    assert red["tenant"]["id"] == w.ids["red"] and len(red.get("tenants") or []) <= 1
+    assert blue["name"] not in str(red)
+    pages = Path(__file__).parent.parent / "docs" / "source_management"
+    texts = [(pages / p).read_text(encoding="utf-8") for p in ("index.html", "admin.html")]
+    assert all('id="tenant-bar"' in t for t in texts)
+    colours = [re.search(r"TENANT_COLOURS = (\[.*?\]);", t).group(1) for t in texts]
+    assert colours[0] == colours[1]  # a tenant looks the same on both
 
 
 def test_pausing_a_tenant_stops_it_and_only_it(world):

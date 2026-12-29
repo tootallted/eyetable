@@ -22,6 +22,10 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .tenant-bar { position: sticky; top: 0; z-index: 15; display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap;
+                padding: 7px 16px; background: var(--tenant, #334155); color: #fff; font-size: 13.5px; }
+  .tenant-bar b { font-size: 16px; overflow-wrap: anywhere; min-width: 0; }
+  .tenant-bar .home { padding: 0 8px; border: 1px solid rgb(255 255 255 / .6); border-radius: 999px; font-size: 12px; }
   header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
   header b { font-size: 16px; } header .who { color: var(--muted); font-size: 13px; margin-left: auto; }
   a { color: var(--accent); }
@@ -74,6 +78,7 @@
 </style>
 </head>
 <body>
+<div class="tenant-bar" id="tenant-bar" role="region" aria-label="Tenant" hidden></div>
 <header>
   <b>eyetable</b><span class="muted">Admin</span>
   <a href="./">Back to source management</a>
@@ -202,6 +207,20 @@
       ' They choose their own when they sign in; it works for 7 days.']));
   }
 
+  // Which tenant's people and tokens these are: the same bar and colours as index.html.
+  var TENANT_COLOURS = ['#0f766e', '#7c3aed', '#b45309', '#1d4ed8', '#be185d', '#15803d', '#a21caf', '#4d7c0f'];
+  function renderTenant(t) {
+    var bar = $('tenant-bar');
+    bar.textContent = '';
+    bar.hidden = !t;
+    document.title = (t ? t.name + ' \u00b7 ' : '') + 'eyetable admin';
+    if (!t) return;
+    bar.style.setProperty('--tenant', t.home ? '#334155' : TENANT_COLOURS[t.id % TENANT_COLOURS.length]);
+    bar.appendChild(el('span', { text: 'Tenant' }));
+    bar.appendChild(el('b', { text: t.name }));
+    if (t.home) bar.appendChild(el('span', { class: 'home', text: 'Home', title: 'Your own organization\u2019s eyetable' }));
+  }
+
   function load() {
     if (!token) { say('err', 'Sign in on the source management page first, then open Admin from there.'); return; }
     return api('/api/session').then(function (me) {
@@ -213,6 +232,7 @@
       data = d;
       $('users-card').hidden = false;
       $('customers-card').hidden = !!d.tenant;  // with tenants, those are the customers
+      renderTenant(d.tenant);
       render();
       if (d.tenant) return loadTenants();
     }, function (err) {
