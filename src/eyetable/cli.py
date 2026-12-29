@@ -305,7 +305,7 @@ def serve(
         app_.tenants.start()
         for t in app_.tenants.list():
             if not t["home"]:
-                console.print(f"tenant {t['name']}: " + ("running" if t["running"] else t["status"] if t["status"] != "active"
+                console.print(f"tenant {t['label']}: " + ("running" if t["running"] else t["status"] if t["status"] != "active"
                                                          else "[red]couldn't start (see the log)[/red]"))
     logging.getLogger("uvicorn.access").addFilter(_hide_keys)  # some addresses end in ?key=...
     uvicorn.run(app_, host=host, port=port)
@@ -454,13 +454,13 @@ def _control():
 
 
 def _tenant(control, name: str | None) -> dict:
-    """A tenant by its name (or id); the home one if none is given."""
+    """A tenant as someone names it (control.find_tenant); the home one if none is given."""
     from eyetable.users import UsersError
 
-    found = [t for t in control.list_tenants() if (t["home"] if not name else name.lower() == t["name"].lower() or name == str(t["id"]))]
+    found = control.find_tenant(name) if name else control.home()
     if not found:
         raise UsersError(f"there's no tenant named {name}")
-    return found[0]
+    return found
 
 
 def _directory(tenant: str | None = None):
@@ -493,9 +493,10 @@ def users_add(
     see: Annotated[Optional[str], typer.Option(
         help='Which data they see: all, "all,-finance" (everything but), "sales,toys" (only those tags) or nothing. '
              "Left out, it stays as it was; a new user sees nothing yet. Super admins and power users see everything.")] = None,
-    tenant: Annotated[Optional[str], typer.Option(help="Which tenant they belong to, if the server has several (the home one).")] = None,
+    tenant: Annotated[Optional[str], typer.Option(help='Which tenant to give them, such as "Acme / Prod", if the server has several (the home one). '
+                                                  "Run it again for another: they keep the ones they have.")] = None,
 ) -> None:
-    """Let someone sign in (or change their role). A super admin belongs to every customer."""
+    """Let someone sign in (or change their role). A super admin has every tenant."""
     from eyetable import access
     from eyetable.users import ROLE_NAMES, UsersError
 
@@ -521,9 +522,9 @@ def users_list(
 @users_app.command("remove")
 def users_remove(
     email: str,
-    tenant: Annotated[Optional[str], typer.Option(help="Which tenant they belong to, if the server has several (the home one).")] = None,
+    tenant: Annotated[Optional[str], typer.Option(help="Which tenant to take from them, if the server has several (the home one).")] = None,
 ) -> None:
-    """Stop someone signing in."""
+    """Stop someone signing in. With several tenants, it takes away one; they keep any others."""
     from eyetable.users import UsersError
 
     try:
@@ -550,7 +551,7 @@ def tenants_setup(
     """Make this server serve several tenants. Shows what will change, and asks first.
 
     Makes the shared directory (a small database of its own) and copies everyone who may sign in to it.
-    Your customers become tenants, still without an eyetable. No data moves: today's eyetable is the home
+    Each of your customers gets a tenant, Prod, still without an eyetable. No data moves: today's eyetable is the home
     tenant's. Stop the server first, and start it again after."""
     import os
 
@@ -580,21 +581,18 @@ def tenants_setup(
     of = {u["email"]: [names[i] for i in sorted(names) if u["email"] in members.get(i, [])] for u in users}
     home_name = name.strip()
     others = [c["name"] for c in customers if c["name"].lower() != home_name.lower()]
-    goes: dict[str, str] = {}
+    goes: dict[str, list[str]] = {}  # whose tenants each person is given
     console.print(f"home tenant: [bold]{home_name}[/bold], with everything in eyetable today")
-    console.print(f"other tenants, without an eyetable yet: {', '.join(others) or 'none'}")
+    console.print(f"customers, each with a tenant named Prod that has no eyetable yet: {', '.join(others) or 'none'}")
     for u in users:
         mine = of[u["email"]]
-        only = mine[0] if len(mine) == 1 and mine[0] in others else None
-        goes[u["email"]] = only or home_name
+        goes[u["email"]] = [n if n in others else home_name for n in mine] or [home_name]
         if u["role"] == "admin":
             where = "super admin of every tenant"
-        elif only:
-            where = f"moves to {only}: can't use eyetable until {only}'s is made"
-        elif len(mine) > 1:
-            where = f"stays in {home_name}: was in {', '.join(mine)}, so choose one (eyetable tenants move)"
+        elif home_name in goes[u["email"]]:
+            where = f"stays in {home_name}" + (f", and is given {', '.join(n for n in goes[u['email']] if n != home_name)}" if len(mine) > 1 else "")
         else:
-            where = f"stays in {home_name}"
+            where = f"moves to {', '.join(mine)}: can't use eyetable until {'it' if len(mine) == 1 else 'one'} is set up"
         console.print(f"  {u['email']}: {where}")
     if os.environ.get("EYETABLE_ALLOWED_USERS"):
         console.print("[yellow]note:[/yellow] addresses on EYETABLE_ALLOWED_USERS that aren't users can still sign in, to the home tenant only")
@@ -606,17 +604,18 @@ def tenants_setup(
             add_to_env(path, "EYETABLE_CONTROL_DATABASE_URL", control_url)
         control = Control(control_url, key_ring())
         control.init()
-        made = {t["name"].lower(): t for t in control.list_tenants()}  # from a setup that was interrupted
+        made = {t["customer"]: t["id"] for t in control.list_tenants()}  # from a setup that was interrupted
         for other in others:
-            made.setdefault(other.lower(), None)
-            made[other.lower()] = made[other.lower()] or control.add_tenant(other)
+            if other not in made:
+                made[other] = control.add_tenant("Prod", customer=other)["id"]
         for u in users:
-            if not control.knows(u["email"]) and goes[u["email"]] != home_name:
-                control.copy_user(u, made[goes[u["email"]].lower()]["id"])
-        home = control.add_tenant(home_name, home=True)  # last but for its own people: only now does the server accept the directory
+            if not control.knows(u["email"]) and home_name not in goes[u["email"]]:
+                control.copy_user(u, [made[n] for n in goes[u["email"]]])
+        # last but for its own people: only now does the server accept the directory
+        made[home_name] = control.add_tenant(home_name, home=True)["id"]
         for u in users:
             if not control.knows(u["email"]):
-                control.copy_user(u, home["id"])
+                control.copy_user(u, [made[n] for n in goes[u["email"]]])
     except (provision.ProvisionError, UsersError, ValueError) as exc:
         _fail(str(exc))
     if store.db.dialect.name == "postgresql":
@@ -642,15 +641,20 @@ def _change_tenant(work) -> None:
 @tenants_app.command("list")
 def tenants_list() -> None:
     """Every tenant, whether it's running, and how many people it has."""
-    table = Table("id", "name", "status", "people", "may reach")
+    table = Table("id", "customer", "tenant", "status", "people", "may reach")
     for t in _tenants().list_tenants():
-        table.add_row(str(t["id"]), t["name"] + (" (home)" if t["home"] else ""), t["status"], str(t["users"]), ", ".join(t["allow"]))
+        table.add_row(str(t["id"]), t["customer"], t["name"] + (" (home)" if t["home"] else ""), t["status"], str(t["users"]), ", ".join(t["allow"]))
     console.print(table)
 
 
 @tenants_app.command("add")
-def tenants_add(name: str) -> None:
-    """Add a tenant (or finish one on the list): its own database, logins and encryption key. The server starts it within a minute."""
+def tenants_add(
+    name: str,
+    customer: Annotated[Optional[str], typer.Option(help="Whose it is; a new name is a new customer. Left out, the tenant's own name.")] = None,
+) -> None:
+    """Add a tenant (or finish one on the list): its own database, logins and encryption key. The server starts it within a minute.
+
+    A customer can have several: eyetable tenants add Dev --customer "Acme"."""
     import os
 
     from eyetable import tenants
@@ -658,9 +662,9 @@ def tenants_add(name: str) -> None:
     control = _tenants()
 
     def work() -> None:
-        t = next((t for t in control.list_tenants() if t["name"].lower() == name.strip().lower()), None) or control.add_tenant(name)
+        t = control.find_tenant(f"{customer} / {name}" if customer else name) or control.add_tenant(name, customer=customer)
         tenants.create(control, t["id"], os.environ.get("EYETABLE_PROVISION_DATABASE_URL"))
-        console.print(f"{t['name']} has its own eyetable now; the server starts it within a minute")
+        console.print(f"{t['label']} has its own eyetable now; the server starts it within a minute")
 
     _change_tenant(work)
 
@@ -679,11 +683,3 @@ def tenants_allow(name: str, addresses: Annotated[Optional[list[str]], typer.Arg
     control = _tenants()
     _change_tenant(lambda: control.allow_addresses(_tenant(control, name)["id"], addresses or []))
     console.print(f"{name}'s sources may reach {', '.join(addresses) if addresses else 'public addresses only'}")
-
-
-@tenants_app.command("move")
-def tenants_move(email: str, tenant: str) -> None:
-    """Put someone in another tenant. What they see there starts from nothing."""
-    control = _tenants()
-    _change_tenant(lambda: control.move_user(email, _tenant(control, tenant)["id"]))
-    console.print(f"{email} belongs to {tenant} now")

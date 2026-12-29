@@ -1,5 +1,5 @@
-"""The server's shared directory, when it serves several tenants: the tenants, the people who may sign
-in and which tenant each belongs to, and the tenants' API tokens. No tenant's data is in it.
+"""The server's shared directory, when it serves several tenants: the customers and their tenants, the
+people who may sign in and which tenants each is given, and the tenants' API tokens. No tenant's data is in it.
 
 It's a database of its own (EYETABLE_CONTROL_DATABASE_URL), which only the server's sign-in and the
 super admins' pages use. Without that setting there's one eyetable, for one organization, and
@@ -8,7 +8,9 @@ everyone is in its own database, as before.
   * A tenant has a database, database logins and an encryption key of its own (provision.py). The
     logins' passwords and the key are kept here, encrypted with EYETABLE_SECRET_KEY.
   * The home tenant is the eyetable that was there first: its data stays in EYETABLE_DATABASE_URL.
-  * Each person belongs to one tenant. A super admin belongs to none, and can look at any.
+  * A customer has one tenant or several (dev, test, prod). It's the customer that is billed.
+  * Each person is given tenants one by one, with a role in each. Being given one of a customer's says
+    nothing about the rest. A super admin is given none, and can look at any.
 """
 
 from __future__ import annotations
@@ -28,10 +30,24 @@ from eyetable.users import UsersError
 
 TOKEN_PREFIX = "ett1."
 PENDING, ACTIVE, PAUSED = "pending", "active", "paused"
+MEMBER = "member"
+TENANT_ROLES = ("power", "operator", "reader")
 
 
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
+
+
+def label(customer: str, tenant: str) -> str:
+    """What to call a tenant: "Acme \u00b7 Prod", or just "Acme" for one with its customer's own name."""
+    return tenant if customer.lower() == tenant.lower() else f"{customer} \u00b7 {tenant}"
+
+
+def _clean(name: str, what: str) -> str:
+    name = (name or "").strip()
+    if not name or len(name) > 80:
+        raise UsersError(f"{what} needs a name of 1 to 80 characters")
+    return name
 
 
 def _hash(token: str) -> str:
@@ -44,13 +60,31 @@ class Control(PeopleTables):
         self.secret_key = secret_key
         self.metadata = sa.MetaData()
         make_people_tables(self, UTCDateTime)
-        self.users.append_column(sa.Column("tenant_id", sa.Integer, index=True))  # none: a super admin
+        # users.role here is "admin" or MEMBER: what a member may do, and which data they see, is in `members`
+        self.members = sa.Table(
+            "members",
+            self.metadata,
+            sa.Column("email", sa.String(254), primary_key=True),
+            sa.Column("tenant_id", sa.Integer, primary_key=True, autoincrement=False, index=True),
+            sa.Column("role", sa.String(16), nullable=False),
+            sa.Column("access", sa.JSON(none_as_null=True)),  # which data they see there (access.py); empty: nothing yet
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        self.customers = sa.Table(
+            "customers",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("name", sa.String(80), nullable=False, unique=True),
+            sa.Column("created_at", UTCDateTime(), nullable=False),
+        )
         self.tenants = sa.Table(
             "tenants",
             self.metadata,
             sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
             sa.Column("code", sa.String(16), nullable=False, unique=True),  # in its own web addresses: says nothing about who it is
-            sa.Column("name", sa.String(80), nullable=False, unique=True),
+            sa.Column("customer_id", sa.Integer, nullable=False),
+            sa.Column("name", sa.String(80), nullable=False),  # a customer's own have different names
             sa.Column("home", sa.Boolean, nullable=False),
             sa.Column("status", sa.String(16), nullable=False),  # pending (no database yet), active or paused
             sa.Column("logins", sa.JSON(none_as_null=True)),  # {"main", "reader", "limited", "author"}: encrypted URLs
@@ -59,6 +93,7 @@ class Control(PeopleTables):
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
+        self.tenant_names = sa.Index("ux_tenants_customer_name", self.tenants.c.customer_id, self.tenants.c.name, unique=True)
         self.api_tokens = sa.Table(
             "api_tokens",
             self.metadata,
@@ -70,11 +105,11 @@ class Control(PeopleTables):
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("created_by", sa.String(254)),
         )
-        # What each tenant is billed (billing.py); no row: the defaults
+        # What each customer is billed (billing.py); no row: the defaults
         self.billing_plans = sa.Table(
             "billing_plans",
             self.metadata,
-            sa.Column("tenant_id", sa.Integer, primary_key=True, autoincrement=False),
+            sa.Column("customer_id", sa.Integer, primary_key=True, autoincrement=False),
             sa.Column("base_cents", sa.Integer, nullable=False),
             sa.Column("included", sa.Integer, nullable=False),
             sa.Column("extra_cents", sa.Integer, nullable=False),
@@ -88,7 +123,7 @@ class Control(PeopleTables):
         self.billing_months = sa.Table(
             "billing_months",
             self.metadata,
-            sa.Column("tenant_id", sa.Integer, primary_key=True, autoincrement=False),
+            sa.Column("customer_id", sa.Integer, primary_key=True, autoincrement=False),
             sa.Column("month", sa.String(7), primary_key=True),  # 2027-01
             sa.Column("sources", sa.Integer, nullable=False),
             sa.Column("base_cents", sa.Integer, nullable=False),
@@ -104,7 +139,34 @@ class Control(PeopleTables):
         )
 
     def init(self) -> None:
-        self.metadata.create_all(self.db)
+        with self.db.begin() as conn:
+            there = sa.inspect(conn)
+            older = there.has_table("tenants") and "customer_id" not in {c["name"] for c in there.get_columns("tenants")}
+            self.metadata.create_all(conn)
+            if older:
+                self._upgrade(conn)
+
+    def _upgrade(self, conn: sa.Connection) -> None:
+        """A directory from before customers had tenants: each tenant gets a customer of its own, with the
+        same name and number, and each person is given the one tenant they belonged to."""
+        for sql in ("ALTER TABLE tenants ADD COLUMN customer_id INTEGER",
+                    "UPDATE tenants SET customer_id = id",
+                    "INSERT INTO customers (id, name, created_at) SELECT id, name, created_at FROM tenants",
+                    "INSERT INTO members (email, tenant_id, role, access, created_at, updated_at) "
+                    "SELECT email, tenant_id, role, access, created_at, updated_at FROM users WHERE tenant_id IS NOT NULL AND role <> 'admin'",
+                    f"UPDATE users SET role = '{MEMBER}', access = NULL WHERE role <> 'admin'",
+                    "DROP INDEX IF EXISTS ix_users_tenant_id",
+                    "ALTER TABLE users DROP COLUMN tenant_id",
+                    "ALTER TABLE billing_plans RENAME COLUMN tenant_id TO customer_id",
+                    "ALTER TABLE billing_months RENAME COLUMN tenant_id TO customer_id"):
+            conn.exec_driver_sql(sql)
+        if conn.dialect.name == "postgresql":  # (SQLite can't drop a constraint: there, names stay different everywhere)
+            conn.exec_driver_sql("ALTER TABLE tenants ALTER COLUMN customer_id SET NOT NULL")
+            conn.exec_driver_sql("SELECT setval(pg_get_serial_sequence('customers', 'id'), (SELECT max(id) FROM customers)) FROM customers LIMIT 1")
+            for u in sa.inspect(conn).get_unique_constraints("tenants"):
+                if u["column_names"] == ["name"]:
+                    conn.exec_driver_sql(f'ALTER TABLE tenants DROP CONSTRAINT "{u["name"]}"')
+        self.tenant_names.create(conn)
 
     def get_state(self, name: str) -> str | None:
         with self.db.connect() as conn:
@@ -118,12 +180,28 @@ class Control(PeopleTables):
     # -- tenants -------------------------------------------------------------------
 
     def list_tenants(self) -> list[dict[str, Any]]:
-        """Each tenant, home first, without its logins or key."""
+        """Each tenant, home first and then by customer, without its logins or key. `label` is what to call it."""
+        t, c, m = self.tenants.c, self.customers.c, self.members.c
         with self.db.connect() as conn:
-            rows = conn.execute(sa.select(self.tenants).order_by(self.tenants.c.home.desc(), self.tenants.c.name)).mappings().all()
-            counts = dict(conn.execute(sa.select(self.users.c.tenant_id, sa.func.count()).group_by(self.users.c.tenant_id)).all())
-        return [{**{k: r[k] for k in ("id", "code", "name", "home", "status", "created_at", "updated_at")},
-                 "allow": r["allow"] or [], "users": counts.get(r["id"], 0)} for r in rows]
+            rows = conn.execute(sa.select(self.tenants, c.name.label("customer")).join(self.customers, c.id == t.customer_id)
+                                .order_by(t.home.desc(), c.name, t.name)).mappings().all()
+            counts = dict(conn.execute(sa.select(m.tenant_id, sa.func.count()).group_by(m.tenant_id)).all())
+        return [{**{k: r[k] for k in ("id", "code", "name", "customer_id", "customer", "home", "status", "created_at", "updated_at")},
+                 "label": label(r["customer"], r["name"]), "allow": r["allow"] or [], "users": counts.get(r["id"], 0)} for r in rows]
+
+    def find_tenant(self, said: str) -> dict[str, Any] | None:
+        """The tenant someone means: its id, "Acme / Prod", "Prod" if only one has that name, or "Acme" if it has only one."""
+        said, all_ = said.strip().lower(), self.list_tenants()
+        for same in (lambda t: str(t["id"]) == said,
+                     lambda t: said in {f"{t['customer']}{sep}{t['name']}".lower() for sep in ("/", " / ", " \u00b7 ")},
+                     lambda t: t["name"].lower() == said,
+                     lambda t: t["customer"].lower() == said):
+            found = [t for t in all_ if same(t)]
+            if len(found) > 1:
+                raise UsersError(f"which one? {', '.join(t['customer'] + ' / ' + t['name'] for t in found)}", 409)
+            if found:
+                return found[0]
+        return None
 
     def tenant(self, tenant_id: int) -> dict[str, Any]:
         found = next((t for t in self.list_tenants() if t["id"] == tenant_id), None)
@@ -134,21 +212,25 @@ class Control(PeopleTables):
     def home(self) -> dict[str, Any] | None:
         return next((t for t in self.list_tenants() if t["home"]), None)
 
-    def _name(self, name: str, tenant_id: int | None = None) -> str:
-        name = (name or "").strip()
-        if not name or len(name) > 80:
-            raise UsersError("a tenant needs a name of 1 to 80 characters")
-        if any(t["name"].lower() == name.lower() and t["id"] != tenant_id for t in self.list_tenants()):
-            raise UsersError(f"there's already a tenant named {name}", 409)
+    def _name(self, name: str, customer_id: int, tenant_id: int | None = None) -> str:
+        name = _clean(name, "a tenant")
+        clash = next((t for t in self.list_tenants() if t["customer_id"] == customer_id and t["name"].lower() == name.lower() and t["id"] != tenant_id), None)
+        if clash:
+            raise UsersError(f"{clash['customer']} already has a tenant named {clash['name']}", 409)
         return name
 
-    def add_tenant(self, name: str, home: bool = False) -> dict[str, Any]:
-        name = self._name(name)
+    def add_tenant(self, name: str, home: bool = False, customer: str | None = None) -> dict[str, Any]:
+        """A tenant for `customer`, who is added if new. Left out, it's a customer with the tenant's own name."""
+        name, customer = _clean(name, "a tenant"), _clean(customer or name, "a customer")
         if home and self.home():
             raise UsersError("there's already a home tenant", 409)
+        known = self.find_customer(customer)
+        if known:
+            name = self._name(name, known["id"])
         with self.db.begin() as conn:
+            of = known["id"] if known else conn.execute(sa.insert(self.customers).values(name=customer, created_at=_now())).inserted_primary_key[0]
             new = conn.execute(sa.insert(self.tenants).values(
-                code=secrets.token_hex(6), name=name, home=home, status=ACTIVE if home else PENDING,
+                code=secrets.token_hex(6), customer_id=of, name=name, home=home, status=ACTIVE if home else PENDING,
                 created_at=_now(), updated_at=_now())).inserted_primary_key[0]
         return self.tenant(new)
 
@@ -158,15 +240,76 @@ class Control(PeopleTables):
         return self.tenant(tenant_id)
 
     def rename_tenant(self, tenant_id: int, name: str) -> dict[str, Any]:
-        self.tenant(tenant_id)
-        return self._change(tenant_id, name=self._name(name, tenant_id))
+        return self._change(tenant_id, name=self._name(name, self.tenant(tenant_id)["customer_id"], tenant_id))
+
+    def give_to_customer(self, tenant_id: int, customer: str) -> dict[str, Any]:
+        """Say which customer a tenant is, by name; a new name is a new customer. Its people and data stay as they are."""
+        t, customer = self.tenant(tenant_id), _clean(customer, "a customer")
+        if t["home"]:
+            raise UsersError("the home tenant stays with your own organization", 409)
+        known = self.find_customer(customer)
+        if known:
+            self._name(t["name"], known["id"], tenant_id)
+        return self._change(tenant_id, customer_id=(known or self.add_customer(customer))["id"])
+
+    # -- customers -------------------------------------------------------------------
+
+    def list_customers(self) -> list[dict[str, Any]]:
+        """Each customer, your own organization first, with the ids of its tenants."""
+        tenants = self.list_tenants()
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(self.customers).order_by(self.customers.c.name)).mappings().all()
+        out = [{**r, "home": any(t["home"] and t["customer_id"] == r["id"] for t in tenants),
+                "tenants": [t["id"] for t in tenants if t["customer_id"] == r["id"]]} for r in rows]
+        return sorted(out, key=lambda c: not c["home"])
+
+    def customer(self, customer_id: int) -> dict[str, Any]:
+        found = next((c for c in self.list_customers() if c["id"] == customer_id), None)
+        if found is None:
+            raise UsersError(f"there's no customer {customer_id}", 404)
+        return found
+
+    def find_customer(self, name: str) -> dict[str, Any] | None:
+        return next((c for c in self.list_customers() if c["name"].lower() == name.strip().lower()), None)
+
+    def add_customer(self, name: str) -> dict[str, Any]:
+        name = _clean(name, "a customer")
+        if self.find_customer(name):
+            raise UsersError(f"there's already a customer named {name}", 409)
+        with self.db.begin() as conn:
+            new = conn.execute(sa.insert(self.customers).values(name=name, created_at=_now())).inserted_primary_key[0]
+        return self.customer(new)
+
+    def rename_customer(self, customer_id: int, name: str) -> dict[str, Any]:
+        old, name = self.customer(customer_id), _clean(name, "a customer")
+        clash = self.find_customer(name)
+        if clash and clash["id"] != customer_id:
+            raise UsersError(f"there's already a customer named {name}", 409)
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.customers).where(self.customers.c.id == customer_id).values(name=name))
+            if len(old["tenants"]) == 1:  # its only tenant, if it goes by the customer's name, still does
+                conn.execute(sa.update(self.tenants).where(self.tenants.c.id == old["tenants"][0], self.tenants.c.name == old["name"])
+                             .values(name=name, updated_at=_now()))
+        return self.customer(customer_id)
+
+    def remove_customer(self, customer_id: int) -> dict[str, Any]:
+        """Forget a customer that has no tenants, and what it was billed."""
+        c = self.customer(customer_id)
+        if c["tenants"]:
+            raise UsersError(f"{c['name']} still has {len(c['tenants'])} tenant{'s' if len(c['tenants']) != 1 else ''}", 409)
+        if self.billing_history(customer_id):
+            raise UsersError(f"{c['name']} has been billed; it stays on the list for its record", 409)
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.billing_plans).where(self.billing_plans.c.customer_id == customer_id))
+            conn.execute(sa.delete(self.customers).where(self.customers.c.id == customer_id))
+        return c
 
     def pause_tenant(self, tenant_id: int, paused: bool) -> dict[str, Any]:
         t = self.tenant(tenant_id)
         if t["home"]:
             raise UsersError("the home tenant can't be paused", 409)
         if t["status"] == PENDING:
-            raise UsersError(f"{t['name']}'s eyetable hasn't been created yet", 409)
+            raise UsersError(f"{t['label']}'s eyetable hasn't been created yet", 409)
         return self._change(tenant_id, status=PAUSED if paused else ACTIVE)
 
     def allow_addresses(self, tenant_id: int, addresses: list[str]) -> dict[str, Any]:
@@ -180,15 +323,14 @@ class Control(PeopleTables):
         return self._change(tenant_id, allow=clean or None)
 
     def remove_tenant(self, tenant_id: int) -> dict[str, Any]:
-        """Forget a tenant that has no database and no people. One that has data is only ever paused."""
+        """Forget a tenant that has no database and no people. One that has data is only ever paused.
+        Its customer stays."""
         t = self.tenant(tenant_id)
         if t["status"] != PENDING:
-            raise UsersError(f"{t['name']} has data; pause it instead", 409)
+            raise UsersError(f"{t['label']} has data; pause it instead", 409)
         if t["users"]:
-            raise UsersError(f"{t['name']} still has {t['users']} user{'s' if t['users'] != 1 else ''}; move or remove them first", 409)
+            raise UsersError(f"{t['label']} still has {t['users']} user{'s' if t['users'] != 1 else ''}; move or remove them first", 409)
         with self.db.begin() as conn:
-            for table in (self.billing_plans, self.billing_months):
-                conn.execute(sa.delete(table).where(table.c.tenant_id == tenant_id))
             conn.execute(sa.delete(self.tenants).where(self.tenants.c.id == tenant_id))
         return t
 
@@ -209,76 +351,115 @@ class Control(PeopleTables):
 
     # -- billing (billing.py) --------------------------------------------------------
 
-    def billing_plan(self, tenant_id: int) -> dict[str, Any]:
+    def billing_plan(self, customer_id: int) -> dict[str, Any]:
         p = self.billing_plans
         with self.db.connect() as conn:
-            row = conn.execute(sa.select(p).where(p.c.tenant_id == tenant_id)).mappings().first()
-        return dict(row) if row else {**billing.DEFAULTS, "tenant_id": tenant_id, "cancelled_at": None, "cancelled_by": None, "last_day": None}
+            row = conn.execute(sa.select(p).where(p.c.customer_id == customer_id)).mappings().first()
+        return dict(row) if row else {**billing.DEFAULTS, "customer_id": customer_id, "cancelled_at": None, "cancelled_by": None, "last_day": None}
 
-    def save_billing_plan(self, tenant_id: int, **values: Any) -> dict[str, Any]:
-        """Change some of a tenant's billing. New prices count for the current month too, but not for one that's over."""
-        t = self.tenant(tenant_id)
-        if t["home"]:
-            raise UsersError("the home tenant isn't billed", 409)
+    def save_billing_plan(self, customer_id: int, **values: Any) -> dict[str, Any]:
+        """Change some of a customer's billing. New prices count for the current month too, but not for one that's over."""
+        if self.customer(customer_id)["home"]:
+            raise UsersError("your own organization isn't billed", 409)
         p, m = self.billing_plans, self.billing_months
-        new = {**self.billing_plan(tenant_id), **values, "updated_at": _now()}
+        new = {**self.billing_plan(customer_id), **values, "updated_at": _now()}
         prices = {k: new[k] for k in ("base_cents", "included", "extra_cents")}
         with self.db.begin() as conn:
-            if not conn.execute(sa.update(p).where(p.c.tenant_id == tenant_id).values(**values, updated_at=new["updated_at"])).rowcount:
+            if not conn.execute(sa.update(p).where(p.c.customer_id == customer_id).values(**values, updated_at=new["updated_at"])).rowcount:
                 conn.execute(sa.insert(p).values(**new))
-            conn.execute(sa.update(m).where(m.c.tenant_id == tenant_id, m.c.month == billing.month_of(billing.today())).values(**prices))
+            conn.execute(sa.update(m).where(m.c.customer_id == customer_id, m.c.month == billing.month_of(billing.today())).values(**prices))
         return new
 
-    def count_sources(self, tenant_id: int, sources: int) -> None:
+    def count_sources(self, customer_id: int, sources: int) -> None:
         """They have this many sources connected now: the month keeps the most it has seen."""
-        m, plan, month = self.billing_months, self.billing_plan(tenant_id), billing.month_of(billing.today())
-        this = sa.and_(m.c.tenant_id == tenant_id, m.c.month == month)
+        m, plan, month = self.billing_months, self.billing_plan(customer_id), billing.month_of(billing.today())
+        this = sa.and_(m.c.customer_id == customer_id, m.c.month == month)
         with self.db.begin() as conn:
             seen = conn.execute(sa.select(m.c.sources).where(this)).scalar()
             if seen is None:
-                conn.execute(sa.insert(m).values(tenant_id=tenant_id, month=month, sources=sources,
+                conn.execute(sa.insert(m).values(customer_id=customer_id, month=month, sources=sources,
                                                  **{k: plan[k] for k in ("base_cents", "included", "extra_cents")}))
             elif sources > seen:
                 conn.execute(sa.update(m).where(this).values(sources=sources))
 
-    def billing_history(self, tenant_id: int) -> list[dict[str, Any]]:
+    def billing_history(self, customer_id: int) -> list[dict[str, Any]]:
         m = self.billing_months
         with self.db.connect() as conn:
-            return [dict(r) for r in conn.execute(sa.select(m).where(m.c.tenant_id == tenant_id).order_by(m.c.month.desc())).mappings()]
+            return [dict(r) for r in conn.execute(sa.select(m).where(m.c.customer_id == customer_id).order_by(m.c.month.desc())).mappings()]
 
     # -- people --------------------------------------------------------------------
 
-    def place_of(self, email: str) -> tuple[str, int | None] | None:
-        """(role, tenant) of someone who may sign in, or None. A super admin's tenant is None."""
+    def account(self, email: str) -> str | None:
+        """"admin", MEMBER, or None for someone who isn't in the directory; disabled or not."""
         with self.db.connect() as conn:
-            row = conn.execute(sa.select(self.users.c.role, self.users.c.tenant_id, self.users.c.disabled).where(
-                self.users.c.email == email.strip().lower())).first()
-        return (row.role, None if row.role == "admin" else row.tenant_id) if row and not row.disabled else None
+            return conn.execute(sa.select(self.users.c.role).where(self.users.c.email == email)).scalar()
 
-    def copy_user(self, row: dict[str, Any], tenant_id: int | None) -> None:
-        """Someone from an eyetable's own users table, password and all (setting up tenants)."""
-        values = {c.name: row.get(c.name) for c in self.users.columns if c.name != "tenant_id"}
+    def may_sign_in(self, email: str) -> str | None:
+        """The same, but None for someone who is disabled."""
+        return super().get_user_role(email.strip().lower())
+
+    def roles_of(self, email: str) -> dict[int, str]:
+        """{tenant: role} for each tenant someone has been given, disabled or not. A super admin has none."""
+        m = self.members.c
+        with self.db.connect() as conn:
+            rows = conn.execute(sa.select(m.tenant_id, m.role).where(m.email == email.strip().lower())).all()
+        return {r.tenant_id: r.role for r in rows}
+
+    def tenants_of(self, email: str) -> list[dict[str, Any]]:
+        """The tenants someone has been given, as list_tenants has them."""
+        mine = self.roles_of(email)
+        return [t for t in self.list_tenants() if t["id"] in mine]
+
+    def all_members(self) -> dict[str, dict[int, str]]:
+        """{email: {tenant: role}} of everyone."""
+        out: dict[str, dict[int, str]] = {}
+        with self.db.connect() as conn:
+            for m in conn.execute(sa.select(self.members)):
+                out.setdefault(m.email, {})[m.tenant_id] = m.role
+        return out
+
+    def get_user_role(self, email: str) -> str | None:
+        """As signing in needs it, before there's a tenant: a member's role where they'd land. None: may not sign in."""
+        role = self.may_sign_in(email)
+        if role is None or role == "admin":
+            return role
+        first = landing(self.tenants_of(email))
+        return self.roles_of(email)[first["id"]] if first else MEMBER
+
+    def copy_user(self, row: dict[str, Any], tenant_ids: list[int]) -> None:
+        """Someone from an eyetable's own users table, password and all (setting up tenants). Which data
+        they saw there holds in the home tenant only: tags are each tenant's own."""
+        admin, home = row["role"] == "admin", (self.home() or {}).get("id")
+        values = {c.name: row.get(c.name) for c in self.users.columns if c.name not in ("role", "access")}
         with self.db.begin() as conn:
-            conn.execute(sa.insert(self.users).values(**values, tenant_id=None if row["role"] == "admin" else tenant_id))
+            conn.execute(sa.insert(self.users).values(**values, role="admin" if admin else MEMBER))
+            for t in [] if admin else tenant_ids:
+                conn.execute(sa.insert(self.members).values(email=row["email"], tenant_id=t, role=row["role"],
+                                                            access=row.get("access") if t == home else None, created_at=_now(), updated_at=_now()))
 
-    def move_user(self, email: str, tenant_id: int) -> None:
-        """Put someone in another tenant. What they see there is chosen afresh: tags are each tenant's own."""
+    def assign(self, email: str, roles: dict[int, str]) -> list[int]:
+        """Give someone exactly these tenants, with a role in each; the ones taken away are returned. Which
+        data they see stays as it was where they stay, and is nothing yet (for some roles) where they're new."""
         email = email.strip().lower()
-        self.tenant(tenant_id)
-        place = self._place(email)
-        if place is None:
+        if not self.knows(email):
             raise UsersError(f"{email} isn't a user", 404)
-        if place[0] == "admin":
-            raise UsersError(f"{email} is a super admin, who belongs to no tenant", 409)
-        if place[1] != tenant_id:
-            with self.db.begin() as conn:
-                conn.execute(sa.update(self.users).where(self.users.c.email == email).values(
-                    tenant_id=tenant_id, access=None, updated_at=_now()))
-
-    def _place(self, email: str) -> tuple[str, int | None] | None:
-        with self.db.connect() as conn:
-            row = conn.execute(sa.select(self.users.c.role, self.users.c.tenant_id).where(self.users.c.email == email)).first()
-        return tuple(row) if row else None
+        if self.account(email) == "admin":
+            raise UsersError(f"{email} is a super admin, who has every tenant", 409)
+        if not roles:
+            raise UsersError("choose at least one tenant, or remove them as a user instead")
+        for tenant_id, role in roles.items():
+            self.tenant(tenant_id)
+            if role not in TENANT_ROLES:
+                raise UsersError("a role in a tenant is power user, developer or read-only")
+        had, m = self.roles_of(email), self.members
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(m).where(m.c.email == email, m.c.tenant_id.not_in(list(roles))))
+            for tenant_id, role in roles.items():
+                if tenant_id not in had:
+                    conn.execute(sa.insert(m).values(email=email, tenant_id=tenant_id, role=role, created_at=_now(), updated_at=_now()))
+                elif had[tenant_id] != role:
+                    conn.execute(sa.update(m).where(m.c.email == email, m.c.tenant_id == tenant_id).values(role=role, updated_at=_now()))
+        return sorted(set(had) - set(roles))
 
     # -- API tokens ----------------------------------------------------------------
 
@@ -287,7 +468,7 @@ class Control(PeopleTables):
         name = (name or "").strip()
         if not name or len(name) > 80:
             raise UsersError("give the token a name of 1 to 80 characters, for what it's used for")
-        if role not in ("power", "operator", "reader"):
+        if role not in TENANT_ROLES:
             raise UsersError("a token's role is power user, developer or read-only")
         self.tenant(tenant_id)
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
@@ -320,6 +501,11 @@ class Control(PeopleTables):
         return dict(row) if row else None
 
 
+def landing(tenants: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Where someone with these tenants starts: the first that's running."""
+    return next((t for t in tenants if t["status"] == ACTIVE), tenants[0] if tenants else None)
+
+
 class TenantPeople:
     """One tenant's people (and the super admins), as its own eyetable sees them: everyone else in the
     directory isn't there. Has what users.Directory and signin.SignIn use of a store."""
@@ -328,9 +514,15 @@ class TenantPeople:
         self.control = control
         self.tenant_id = tenant_id
 
+    def _member(self, email: str) -> dict[str, Any] | None:
+        """Their row in this tenant."""
+        m = self.control.members
+        with self.control.db.connect() as conn:
+            row = conn.execute(sa.select(m).where(m.c.email == email, m.c.tenant_id == self.tenant_id)).mappings().first()
+        return dict(row) if row else None
+
     def _here(self, email: str) -> bool:
-        place = self.control._place(email)
-        return place is not None and (place[0] == "admin" or place[1] == self.tenant_id)
+        return self.control.account(email) == "admin" or self._member(email) is not None
 
     def _only_here(self, email: str) -> None:
         if not self._here(email):
@@ -343,41 +535,52 @@ class TenantPeople:
         return len(self.list_users())
 
     def list_users(self) -> list[dict[str, Any]]:
-        return [{k: v for k, v in u.items() if k != "tenant_id"} for u in self.control.list_users()
-                if u["role"] == "admin" or u["tenant_id"] == self.tenant_id]
+        m = self.control.members
+        with self.control.db.connect() as conn:
+            here = {r["email"]: r for r in conn.execute(sa.select(m).where(m.c.tenant_id == self.tenant_id)).mappings()}
+        return [u if u["role"] == "admin" else {**u, "role": here[u["email"]]["role"], "access": here[u["email"]]["access"]}
+                for u in self.control.list_users() if u["role"] == "admin" or u["email"] in here]
 
     def get_user_role(self, email: str) -> str | None:
-        return self.control.get_user_role(email) if self._here(email) else None
+        account = self.control.may_sign_in(email)  # None: disabled, or not there
+        if account is None or account == "admin":
+            return account
+        member = self._member(email)
+        return member["role"] if member else None
 
     def get_user_access(self, email: str) -> dict[str, Any] | None:
-        return self.control.get_user_access(email) if self._here(email) else None
+        member = self._member(email)
+        return member["access"] if member else None
 
     def save_user(self, email: str, role: str, customer_ids: list[int] | None, name: str | None = None,
                   access: dict[str, Any] | None = None) -> None:
-        now = _now()
-        values: dict[str, Any] = {"role": role, "updated_at": now}
-        if name:
-            values["name"] = name
-        if access is not None:
-            values["access"] = access
-        place = self.control._place(email)
-        if place and not self._here(email):
-            other = self.control.tenant(place[1])["name"] if place[1] is not None else "no tenant"
-            raise UsersError(f"{email} already belongs to {other}, and a person belongs to one tenant; move them instead", 409)
-        # a super admin belongs to no tenant; one who no longer is one, to the tenant this was done in
-        values["tenant_id"] = None if role == "admin" else self.tenant_id
-        users = self.control.users
+        """Someone's role and what they see in this tenant only. Someone who has other tenants keeps them, unless
+        they're made a super admin, who has them all."""
+        now, users, m = _now(), self.control.users, self.control.members
+        account, member = self.control.account(email), self._member(email)
+        values: dict[str, Any] = {"role": "admin" if role == "admin" else MEMBER, "updated_at": now, **({"name": name} if name else {})}
+        mine: dict[str, Any] = {"role": role, "updated_at": now, **({"access": access} if access is not None else {})}
         with self.control.db.begin() as conn:
-            if place:
+            if account:
                 conn.execute(sa.update(users).where(users.c.email == email).values(**values))
             else:
                 conn.execute(sa.insert(users).values(email=email, created_at=now, **values))
+            if role == "admin":
+                conn.execute(sa.delete(m).where(m.c.email == email))
+            elif member:
+                conn.execute(sa.update(m).where(m.c.email == email, m.c.tenant_id == self.tenant_id).values(**mine))
+            else:
+                conn.execute(sa.insert(m).values(email=email, tenant_id=self.tenant_id, created_at=now, **mine))
 
     def delete_user(self, email: str) -> None:
+        """Take this tenant from them. If it was their only one (or they're a super admin), they're gone altogether."""
         self._only_here(email)
-        with self.control.db.begin() as conn:
-            conn.execute(sa.delete(self.control.password_resets).where(self.control.password_resets.c.email == email))
-            conn.execute(sa.delete(self.control.users).where(self.control.users.c.email == email))
+        c = self.control
+        with c.db.begin() as conn:
+            conn.execute(sa.delete(c.members).where(c.members.c.email == email, c.members.c.tenant_id == self.tenant_id))
+            if conn.execute(sa.select(c.members.c.tenant_id).where(c.members.c.email == email)).first() is None:
+                conn.execute(sa.delete(c.password_resets).where(c.password_resets.c.email == email))
+                conn.execute(sa.delete(c.users).where(c.users.c.email == email))
 
     def set_user_disabled(self, email: str, disabled: bool) -> None:
         self._only_here(email)
@@ -394,7 +597,7 @@ class TenantPeople:
         if self._here(email):
             self.control.touch_sign_in(email, provider, name)
 
-    # The older "customers" are the tenants now (control.tenants); each eyetable sees only its own.
+    # Which customer has which tenant is the directory's (control.customers); a tenant's eyetable has none of its own.
     def list_customers(self) -> list[dict[str, Any]]:
         return []
 

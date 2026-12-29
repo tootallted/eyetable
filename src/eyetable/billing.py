@@ -1,15 +1,16 @@
-"""What each tenant is billed: a monthly base that includes some sources, and a price for each one over that.
+"""What each customer is billed, for all its tenants together: a monthly base that includes some sources, and a price for each one over that.
 
-  * The figures are each tenant's own (control.billing_plans), and a super admin may change any of them at any
-    time; a tenant without its own has the defaults below. A change counts for the whole of the current month.
+  * The figures are each customer's own (control.billing_plans), and a super admin may change any of them at any
+    time; a customer without its own has the defaults below. A change counts for the whole of the current month.
   * A source is a system they connected, however many tables come from it: a database, an API, Google Sheets,
-    Excel online, or the files they upload (api.billed_systems).
+    Excel online, or the files they upload (api.billed_systems). One
+    that two of the customer's tenants connect to counts once; its dev and prod databases are two.
   * A month costs what its busiest moment had connected (control.billing_months). A month that's over keeps
     the count and the prices it had.
-  * To stop, one of the tenant's own power users cancels on the page. It ends after the notice period, and until
-    then they can take it back. Then the tenant is paused, with its data kept.
+  * To stop, one of the customer's own power users (in every one of its tenants) cancels on the page. It ends after the notice period, and until
+    then they can take it back. Then its tenants are paused, with their data kept.
 
-Nothing here takes a payment or sends an invoice: it says what to put on one. The home tenant isn't billed.
+Nothing here takes a payment or sends an invoice: it says what to put on one. Your own organization isn't billed.
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def month_shown(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def shown(plan: dict[str, Any], months: list[dict[str, Any]]) -> dict[str, Any]:
-    """A tenant's billing as the pages show it: the plan, each month so far (newest first), and a cancellation."""
+    """A customer's billing as the pages show it: the plan, each month so far (newest first), and a cancellation."""
     return {"base": plan["base_cents"] / 100, "included": plan["included"], "extra": plan["extra_cents"] / 100, "notice_days": plan["notice_days"],
             "said": plan_said(plan), "months": [month_shown(m) for m in months],
             "cancelled": {"at": plan["cancelled_at"], "by": plan["cancelled_by"], "last_day": plan["last_day"]} if plan["last_day"] else None}

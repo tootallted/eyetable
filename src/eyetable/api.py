@@ -324,10 +324,12 @@ class CustomerIn(BaseModel):
 
 class TenantIn(BaseModel):
     name: str = Field(max_length=80)
+    customer: str | None = Field(default=None, max_length=80)  # by name; a new one is added. Left out: the tenant's own name
 
 
 class TenantChangeIn(BaseModel):
     name: str | None = Field(default=None, max_length=80)
+    customer: str | None = Field(default=None, max_length=80)
     paused: bool | None = None
     allow: list[str] | None = Field(default=None, max_length=50)
 
@@ -339,8 +341,13 @@ class BillingIn(BaseModel):
     notice_days: int | None = Field(default=None, ge=0, le=730)
 
 
-class TenantMoveIn(BaseModel):
+class MemberIn(BaseModel):
     tenant_id: int
+    role: str = Field(max_length=16)
+
+
+class MembersIn(BaseModel):
+    tenants: list[MemberIn] = Field(max_length=500)
 
 
 class TokenIn(BaseModel):
@@ -814,7 +821,8 @@ def create_app(
                 "customers": [c for c in directory.customers() if me is None or c["id"] in me["customers"]]
                 if (me or not person) else [],
                 "tenant": tenant.describe() if tenant else None,
-                "tenants": tenant.all() if tenant and request.state.role == "admin" else []}
+                "tenants": tenant.choices(person.email if person else None, request.state.role == "admin") if tenant else [],
+                "bill": sees_bill(request)}
 
     async def noted(request: Request) -> None:
         """What a call that changes something will be logged as, once it has worked (audit.py)."""
@@ -833,7 +841,7 @@ def create_app(
             log.exception("couldn't describe %s %s", request.method, route)
             change = {"action": f"{request.method} {request.url.path}"}
         if change:
-            change["home"] = route.startswith("/api/admin/tenants") or route == "/api/admin/users/{email}/tenant"
+            change["home"] = route.startswith(("/api/admin/tenants", "/api/admin/customers")) or route == "/api/admin/users/{email}/tenants"
             change["was"] = await run_in_threadpool(audit.before, store, directory, request.method, route, request.path_params)
             request.state.change = change
 
@@ -856,17 +864,23 @@ def create_app(
                                    "table_tags": [sorted(t) for t in loaded], "tags": [t for t, _ in store.all_tags()],
                                    "untagged": sorted(s.name for s in store.list_sources() if s.name not in store.tags_by_source()),
                                    "tenant": tenant.describe() if tenant else None,
+                                   # which tenants each has been given, for the page to show and change
+                                   "members": tenant.server.control.all_members() if tenant else {},
                                    "roles": list(users_mod.ROLES),
                                    "role_names": users_mod.ROLE_NAMES, "role_what": users_mod.ROLE_WHAT})
 
     @app.put("/api/admin/users/{email}", dependencies=auth)
     def admin_save_user(email: str, body: UserIn, request: Request) -> dict[str, Any]:
         """Add a user, or change one's role and customers (an admin belongs to every customer). A new
-        user is emailed a temporary password (they can also sign in with Google or Microsoft)."""
+        user is emailed a temporary password (they can also sign in with Google or Microsoft). With several
+        tenants, it's their role in this one; someone who already signs in to another keeps their password."""
         new = directory.user(email) is None
+        known = directory.people.knows(email.strip().lower())
         user = users_call(lambda: directory.save_user(
             email, body.role, body.customers, body.name, body.access.model_dump(by_alias=True) if body.access else None))
-        if new:
+        if new and known:
+            user = {**user, "invitation": {"emailed": False, "already": True}}
+        elif new:
             invitation = give_temporary_password(user["email"], request, body.page_url, reset=False)
             user = {**users_call(lambda: directory.user(user["email"])), "invitation": invitation}
         return user
@@ -899,12 +913,12 @@ def create_app(
 
     @app.get("/api/admin/tenants", dependencies=auth)
     def admin_tenants() -> dict[str, Any]:
-        return tenants_call(lambda: {"tenants": tenant.server.list(), "can_create": tenant.server.can_create})
+        return tenants_call(lambda: {"tenants": tenant.server.list(), "customers": tenant.server.customers(), "can_create": tenant.server.can_create})
 
     @app.post("/api/admin/tenants", dependencies=auth)
     def admin_add_tenant(body: TenantIn) -> dict[str, Any]:
-        """Add a tenant, and make its eyetable: a database, logins and encryption key of its own."""
-        return tenants_call(lambda: tenant.server.add(body.name))
+        """Add a tenant to a customer, and make its eyetable: a database, logins and encryption key of its own."""
+        return tenants_call(lambda: tenant.server.add(body.name, body.customer))
 
     @app.post("/api/admin/tenants/{tenant_id}/create", dependencies=auth)
     def admin_create_tenant(tenant_id: int) -> dict[str, Any]:
@@ -913,24 +927,24 @@ def create_app(
 
     @app.put("/api/admin/tenants/{tenant_id}", dependencies=auth)
     def admin_change_tenant(tenant_id: int, body: TenantChangeIn) -> dict[str, Any]:
-        """Rename a tenant, pause it (nobody signs in, nothing loads, its data stays) or resume it, or say
-        which private addresses its sources may reach."""
-        return tenants_call(lambda: tenant.server.change(tenant_id, body.name, body.paused, body.allow))
+        """Rename a tenant, pause it (nobody signs in, nothing loads, its data stays) or resume it, say which
+        private addresses its sources may reach, or which customer it is."""
+        return tenants_call(lambda: tenant.server.change(tenant_id, body.name, body.paused, body.allow, body.customer))
 
     @app.delete("/api/admin/tenants/{tenant_id}", dependencies=auth)
     def admin_remove_tenant(tenant_id: int) -> dict[str, Any]:
         """Take a tenant that has no eyetable and no people off the list. Never deletes data."""
         return tenants_call(lambda: {"removed": tenant.server.control.remove_tenant(tenant_id)})
 
-    @app.put("/api/admin/tenants/{tenant_id}/billing", dependencies=auth)
-    def admin_change_billing(tenant_id: int, body: BillingIn) -> dict[str, Any]:
-        """Change what a tenant is billed (billing.py): the monthly base, how many sources it includes, the price of
+    @app.put("/api/admin/customers/{customer_id}/billing", dependencies=auth)
+    def admin_change_billing(customer_id: int, body: BillingIn) -> dict[str, Any]:
+        """Change what a customer is billed (billing.py): the monthly base, how many sources it includes, the price of
         each one more, and the days of notice to cancel. What's left out stays as it is."""
         values = {"base_cents": body.base, "included": body.included, "extra_cents": body.extra, "notice_days": body.notice_days}
         return tenants_call(lambda: tenant.server.change_billing(
-            tenant_id, **{k: int(v * 100) if k.endswith("cents") else v for k, v in values.items() if v is not None}))
+            customer_id, **{k: int(v * 100) if k.endswith("cents") else v for k, v in values.items() if v is not None}))
 
-    # -- a tenant's own bill, for its power users ----------------------------------------------------
+    # -- a customer's own bill, for its power users ----------------------------------------------------
 
     def billed_systems() -> dict[str, str]:
         """{key: name} of the systems the sources here come from: what a bill counts."""
@@ -948,39 +962,49 @@ def create_app(
 
     app.state.billed_systems = billed_systems
 
+    def sees_bill(request: Request) -> bool:
+        """A customer's bill covers all its tenants, so it's for super admins and those who are power users in every one."""
+        if tenant is None or tenant.customer["home"]:
+            return False
+        who = user_of(request) or ""
+        return request.state.role == "admin" or tenant.runs_the_account(who if "@" in who else None, request.state.role)
+
     def billed(request: Request) -> None:
         power_only(request, "the bill")
-        if tenant is None or tenant.home:
+        if tenant is None or tenant.customer["home"]:
             raise HTTPException(409, "this eyetable isn't billed")
+        if not sees_bill(request):
+            raise HTTPException(403, "the bill covers all of your organization's tenants, so it's for people who are power users in every one of them")
 
     def own_power_user(request: Request, what: str) -> str:
         """The customer decides this for themselves: not a super admin for them, nor a script."""
         billed(request)
         who = user_of(request) or ""
         if "@" not in who or request.state.role != "power":
-            raise HTTPException(403, f"only one of {tenant.describe()['name']}'s own power users, signed in, can {what}")
+            raise HTTPException(403, f"only one of {tenant.customer['name']}'s own power users, signed in, can {what}")
         return who
 
     def tell_admins(who: str, last_day: dt.date | None) -> None:
         for email in tenant.server.admins():
             try:
-                send_mail(email, billing.cancel_email(tenant.describe()["name"], who, last_day))
+                send_mail(email, billing.cancel_email(tenant.customer["name"], who, last_day))
             except HTTPException as exc:  # the admin page says it too
                 log.warning("couldn't tell a super admin about a cancellation: %s", exc.detail)
 
     @app.get("/api/billing", dependencies=auth)
     def own_bill(request: Request) -> dict[str, Any]:
-        """What this tenant is billed: its plan, the sources counted now, each month so far, and any cancellation."""
+        """What this customer is billed: its plan, the sources counted now, each month so far, and any cancellation."""
         billed(request)
-        systems = tenant.server.count(tenant.id)
-        return jsonable_encoder({"name": tenant.describe()["name"], "systems": sorted(systems.values(), key=str.lower),
-                                 "yours": request.state.role == "power" and "@" in (user_of(request) or ""), **tenant.server.billing(tenant.id)})
+        customer = tenant.customer
+        systems = tenant.server.count(customer["id"])
+        return jsonable_encoder({"name": customer["name"], "tenants": len(customer["tenants"]), "systems": sorted(systems.values(), key=str.lower),
+                                 "yours": request.state.role == "power" and "@" in (user_of(request) or ""), **tenant.server.billing(customer["id"])})
 
     @app.post("/api/billing/cancel", dependencies=auth)
     def cancel_account(request: Request, after: BackgroundTasks) -> dict[str, Any]:
         """Cancel the account. It works until the notice period is over, then it's paused with its data kept."""
         who = own_power_user(request, "cancel the account")
-        last_day = users_call(lambda: tenant.server.cancel(tenant.id, who))
+        last_day = users_call(lambda: tenant.server.cancel(tenant.customer["id"], who))
         after.add_task(tell_admins, who, dt.date.fromisoformat(last_day))
         return {"last_day": last_day}
 
@@ -988,20 +1012,15 @@ def create_app(
     def keep_account(request: Request, after: BackgroundTasks) -> dict[str, Any]:
         """Take the cancellation back, while the notice period runs."""
         who = own_power_user(request, "keep the account")
-        users_call(lambda: tenant.server.keep(tenant.id))
+        users_call(lambda: tenant.server.keep(tenant.customer["id"]))
         after.add_task(tell_admins, who, None)
         return {"kept": True}
 
-    @app.put("/api/admin/users/{email}/tenant", dependencies=auth)
-    def admin_move_user(email: str, body: TenantMoveIn) -> dict[str, Any]:
-        """Put someone in another tenant; what they see there starts from nothing."""
-        return tenants_call(lambda: move_user(email, body.tenant_id))
-
-    def move_user(email: str, tenant_id: int) -> dict[str, Any]:
-        tenant.server.control.move_user(email, tenant_id)
-        for app_ in tenant.server.apps():
-            app_.state.store.forget_person(email)
-        return {"moved": email}
+    @app.put("/api/admin/users/{email}/tenants", dependencies=auth)
+    def admin_assign_user(email: str, body: MembersIn) -> dict[str, Any]:
+        """Give someone exactly these tenants, with a role in each. In a new one they see nothing until it's
+        chosen (power users see everything)."""
+        return tenants_call(lambda: {"tenants": tenant.server.assign(email, {m.tenant_id: users_mod.parse_role(m.role) for m in body.tenants})})
 
     @app.get("/api/admin/tokens", dependencies=auth)
     def admin_tokens() -> list[dict[str, Any]]:
@@ -1019,15 +1038,16 @@ def create_app(
 
     @app.post("/api/admin/customers", dependencies=auth)
     def admin_add_customer(body: CustomerIn) -> dict[str, Any]:
-        return users_call(lambda: directory.save_customer(body.name))
+        return users_call(lambda: tenant.server.control.add_customer(body.name) if tenant else directory.save_customer(body.name))
 
     @app.put("/api/admin/customers/{customer_id}", dependencies=auth)
     def admin_rename_customer(customer_id: int, body: CustomerIn) -> dict[str, Any]:
-        return users_call(lambda: directory.save_customer(body.name, customer_id))
+        return users_call(lambda: tenant.server.control.rename_customer(customer_id, body.name) if tenant
+                          else directory.save_customer(body.name, customer_id))
 
     @app.delete("/api/admin/customers/{customer_id}", dependencies=auth)
     def admin_remove_customer(customer_id: int) -> dict[str, Any]:
-        return users_call(lambda: {"removed": directory.remove_customer(customer_id)})
+        return users_call(lambda: {"removed": (tenant.server.control if tenant else directory).remove_customer(customer_id)})
 
     def db_source_tables(src, datasets) -> list[dict[str, Any]]:
         """Each table a database source loads, with its rows and when it last loaded."""

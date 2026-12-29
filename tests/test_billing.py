@@ -28,6 +28,15 @@ def bill(w, name="red", who=None):
     return r.json()
 
 
+def of(w, name):
+    """The customer whose tenant this is."""
+    return w.control.tenant(w.ids[name])["customer_id"]
+
+
+def listed(w):
+    return {c["name"]: c["billing"] for c in w.c.get("/api/admin/tenants", headers=w.as_("ted@home.co")).json()["customers"]}
+
+
 def connect(w, name, *systems):
     """Sources in a tenant's store, from these systems: (source name, type, config)."""
     for source, type_, config in systems:
@@ -67,7 +76,7 @@ def test_a_month_keeps_its_most_and_its_prices(day, world):  # noqa: F811
     assert bill(w)["months"][0]["sources"] == 5 and bill(w)["systems"] == ["Uploaded files"]
     day.now = dt.date(2027, 2, 1)
     recount(w)
-    r = w.c.put(f"/api/admin/tenants/{w.ids['red']}/billing", headers=w.as_("ted@home.co"), json={"base": 2000, "included": 5, "extra": "49.50"})
+    r = w.c.put(f"/api/admin/customers/{of(w, 'red')}/billing", headers=w.as_("ted@home.co"), json={"base": 2000, "included": 5, "extra": "49.50"})
     assert r.status_code == 200 and r.json()["billing"]["said"].startswith("$2,000 a month with 5 sources included, $49.50")
     feb, jan = bill(w)["months"]
     assert (jan["month"], jan["total"], jan["base"]) == ("2027-01", 2700, 2500)  # over: as it was
@@ -79,16 +88,16 @@ def test_a_month_keeps_its_most_and_its_prices(day, world):  # noqa: F811
 
 def test_only_a_super_admin_changes_the_figures(day, world):  # noqa: F811
     w = world
-    at = f"/api/admin/tenants/{w.ids['red']}/billing"
+    at = f"/api/admin/customers/{of(w, 'red')}/billing"
     for who in ("power@red.co", "power@home.co", "reader@red.co"):
         assert w.c.put(at, headers=w.as_(who), json={"base": 1}).status_code == 403
     boss = w.as_("ted@home.co")
     for bad in ({"base": -1}, {"included": -1}, {"extra": "1.005"}, {"notice_days": 9999}):
         assert w.c.put(at, headers=boss, json=bad).status_code == 422
     assert w.c.put(at, headers=boss, json={"notice_days": 60}).json()["billing"]["base"] == 2500  # the rest stays
-    assert w.c.put(f"/api/admin/tenants/{w.ids['home']}/billing", headers=boss, json={"base": 1}).status_code == 409
-    listed = {t["name"]: t["billing"] for t in w.c.get("/api/admin/tenants", headers=boss).json()["tenants"]}
-    assert listed["Home Co"] is None and listed["Red Co"]["notice_days"] == 60 and listed["Blue Co"]["notice_days"] == 30
+    assert w.c.put(f"/api/admin/customers/{of(w, 'home')}/billing", headers=boss, json={"base": 1}).status_code == 409
+    bills = listed(w)
+    assert bills["Home Co"] is None and bills["Red Co"]["notice_days"] == 60 and bills["Blue Co"]["notice_days"] == 30
 
 
 def test_who_sees_the_bill(day, world):  # noqa: F811
@@ -111,7 +120,7 @@ def test_the_customer_cancels_and_it_ends_after_the_notice(day, world):  # noqa:
     assert w.c.post("/api/billing/cancel", headers=power).json() == {"last_day": "2027-02-09"}
     assert sent[0][0] == ["ted@home.co"] and "Red Co" in sent[0][1] and "February 9, 2027" in sent[0][2]
     assert w.c.post("/api/billing/cancel", headers=power).status_code == 409
-    assert w.c.put(f"/api/admin/tenants/{w.ids['red']}/billing", headers=boss, json={"notice_days": 5}).status_code == 200
+    assert w.c.put(f"/api/admin/customers/{of(w, 'red')}/billing", headers=boss, json={"notice_days": 5}).status_code == 200
     assert bill(w)["cancelled"]["last_day"] == "2027-02-09" and bill(w)["cancelled"]["by"] == "power@red.co"  # the notice they were given
     assert w.c.post("/api/billing/keep", headers=power).status_code == 200 and bill(w)["cancelled"] is None and len(sent) == 2
     assert w.c.post("/api/billing/cancel", headers=power).json() == {"last_day": "2027-01-15"}
@@ -126,18 +135,48 @@ def test_the_customer_cancels_and_it_ends_after_the_notice(day, world):  # noqa:
     day.now = dt.date(2027, 2, 2)
     recount(w)
     shown = next(t for t in w.c.get("/api/admin/tenants", headers=w.as_("ted@home.co")).json()["tenants"] if t["name"] == "Red Co")
-    assert shown["status"] == "paused" and [m["month"] for m in shown["billing"]["months"]] == ["2027-01"]  # not billed since
+    assert shown["status"] == "paused" and [m["month"] for m in listed(w)["Red Co"]["months"]] == ["2027-01"]  # not billed since
     # they come back: a super admin resumes it, with everything there and no cancellation left to end it again
     r = w.c.put(f"/api/admin/tenants/{w.ids['red']}", headers=w.as_("ted@home.co"), json={"paused": False})
-    assert r.json()["status"] == "active" and r.json()["billing"]["cancelled"] is None
+    assert r.json()["status"] == "active" and listed(w)["Red Co"]["cancelled"] is None
     w.door.tenants.sync()
     assert "red-secret" in w.c.post("/api/query", headers=power, json={"sql": "SELECT * FROM ledger"}).text
+
+
+def test_a_customer_with_two_tenants_has_one_bill(day, world):  # noqa: F811
+    w = world
+    boss = w.as_("ted@home.co")
+    for tenant, name in (("red", "Prod"), ("blue", "Dev")):
+        assert w.c.put(f"/api/admin/tenants/{w.ids[tenant]}", headers=boss, json={"name": name, "customer": "Red Co"}).status_code == 200
+    connect(w, "red", database("a", "erp"), database("b", "crm"))
+    connect(w, "blue", database("a", "erp"), database("b", "erp-dev"))
+    give = lambda **roles: w.control.assign("power@red.co", {w.ids[n]: r for n, r in roles.items()})  # noqa: E731
+    # it names what's connected in both, so it's for someone who runs both
+    for roles in ({"red": "power"}, {"red": "power", "blue": "operator"}):
+        give(**roles)
+        for method, path in (("GET", "/api/billing"), ("POST", "/api/billing/cancel"), ("POST", "/api/billing/keep")):
+            assert w.c.request(method, path, headers=w.as_("power@red.co", "red")).status_code == 403
+        assert w.c.get("/api/session", headers=w.as_("power@red.co", "red")).json()["bill"] is False
+    token = {"Authorization": f"Bearer {w.control.add_token(w.ids['red'], 'job', 'power')}"}
+    assert w.c.get("/api/billing", headers=token).status_code == 403
+    give(red="power", blue="power")
+    assert w.c.get("/api/session", headers=w.as_("power@red.co", "red")).json()["bill"] is True
+    for tenant in ("red", "blue"):
+        got = bill(w, who=w.as_("power@red.co", tenant))
+        assert got["name"] == "Red Co" and got["systems"] == ["crm", "erp", "erp-dev", "Uploaded files"]  # one they share counts once
+        assert got["months"][0]["total"] == 2600
+    # cancelling ends both
+    last = w.c.post("/api/billing/cancel", headers=w.as_("power@red.co", "red")).json()["last_day"]
+    assert bill(w, who=w.as_("power@red.co", "blue"))["cancelled"]["last_day"] == last
+    day.now = dt.date.fromisoformat(last) + dt.timedelta(days=1)
+    w.door.tenants.sync()
+    assert {t["label"]: t["status"] for t in w.control.list_tenants()} == {"Home Co": "active", "Red Co \u00b7 Dev": "paused", "Red Co \u00b7 Prod": "paused"}
 
 
 def test_one_customers_figures_are_not_in_anothers_log(day, world):  # noqa: F811
     """A super admin looking at blue changes red: blue's power users read blue's log."""
     w = world
-    r = w.c.put(f"/api/admin/tenants/{w.ids['red']}/billing", headers=w.as_("ted@home.co", "blue"), json={"base": 1234})
+    r = w.c.put(f"/api/admin/customers/{of(w, 'red')}/billing", headers=w.as_("ted@home.co", "blue"), json={"base": 1234})
     assert r.status_code == 200
     assert w.c.put(f"/api/admin/tenants/{w.ids['red']}", headers=w.as_("ted@home.co", "blue"), json={"name": "Crimson"}).status_code == 200
     for text, where in (("1234", "home"), ("Crimson", "home")):

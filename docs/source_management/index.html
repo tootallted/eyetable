@@ -1423,7 +1423,7 @@
     var state = { base: '', token: '', connected: false, sources: [], file: null, dest: 'new', selected: null, expanded: {} };
     var $ = function (id) { return document.getElementById(id); };
 
-    var KEY_TENANT = 'eyetable.tenant';  // the tenant a super admin chose for this tab
+    var KEY_TENANT = 'eyetable.tenant';  // the tenant this tab shows, for someone with several
 
     // -- storage (each access guarded: private windows and blocked storage throw) --
     function read(store, key) { try { return window[store].getItem(key) || ''; } catch (e) { return ''; } }
@@ -1506,7 +1506,7 @@
     // One call to the API. Network failures are marked so api() can retry them.
     function request(path, options) {
       var headers = Object.assign({ Authorization: 'Bearer ' + state.token }, options.headers || {});
-      var tenant = read('sessionStorage', KEY_TENANT);  // a super admin's choice; everyone else has just their own
+      var tenant = read('sessionStorage', KEY_TENANT);  // for someone with several
       if (tenant) headers['X-Eyetable-Tenant'] = tenant;
       return fetch(state.base.replace(/\/+$/, '') + path, Object.assign({}, options, { headers: headers }))
         .catch(function () {
@@ -1520,8 +1520,11 @@
             var body = null;
             try { body = text ? JSON.parse(text) : null; } catch (e) {}
             if (tenant && (res.status === 403 || res.status === 404 || res.status === 503) && body && /tenant|eyetable (is paused|isn.t)/.test(String(body.detail))) {
-              write('sessionStorage', KEY_TENANT, '');  // the tenant chosen before is paused or gone: back to the home one
-              return request(path, options);
+              // the tenant this tab showed is paused, gone or no longer theirs: start over in the one they land in.
+              // Never send this call there instead: it was meant for the other one.
+              write('sessionStorage', KEY_TENANT, '');
+              location.reload();
+              return new Promise(function () {});
             }
             if (!res.ok) {
               var detail = body && body.detail, info = null;
@@ -5658,16 +5661,16 @@
     function renderTenant(me) {
       var bar = clear($('tenant-bar')), t = me && me.tenant;
       bar.hidden = !t;
-      document.title = (t ? t.name + ' \u00b7 ' : '') + PAGE_TITLE;
+      document.title = (t ? t.label + ' \u00b7 ' : '') + PAGE_TITLE;
       if (t) {
         bar.style.setProperty('--tenant', t.home ? '#334155' : TENANT_COLOURS[t.id % TENANT_COLOURS.length]);
         bar.appendChild(el('span', { text: 'Tenant' }));
-        bar.appendChild(el('b', { text: t.name }));
+        bar.appendChild(el('b', { text: t.label }));
         if (t.home) bar.appendChild(el('span', { class: 'home', text: 'Home', title: 'Your own organization\u2019s eyetable' }));
-        if (me.tenants && me.tenants.length > 1) {  // a super admin
+        if (me.tenants && me.tenants.length > 1) {  // a super admin, or someone given several
           var pick = el('select', { title: 'Show another tenant\u2019s eyetable in this tab' });
           me.tenants.forEach(function (x) {
-            var o = el('option', { value: String(x.id), text: x.name + (x.status === 'active' ? '' : x.status === 'paused' ? ' (paused)' : ' (not set up)') });
+            var o = el('option', { value: String(x.id), text: x.label + (x.status === 'active' ? '' : x.status === 'paused' ? ' (paused)' : ' (not set up)') });
             o.disabled = x.status !== 'active';
             o.selected = x.id === t.id;
             pick.appendChild(o);
@@ -5705,7 +5708,7 @@
       } else {
         top.appendChild(el('span', { class: 'who', text: 'API token', title: 'Connected with the API token, as an administrator' }));
       }
-      $('bill-box').hidden = !(me.tenant && !me.tenant.home);  // the home one isn't billed
+      $('bill-box').hidden = !me.bill;  // only for those who run all of the customer's tenants
       if ($('bill-box').hidden) $('bill-panel').hidden = true;
       if (role) top.appendChild(el('span', { class: 'role', text: ROLE_NAMES[role] || role,
         title: (ROLE_WHAT[role] || '') + (me.limited ? '. You see ' + me.sees : '') }));
@@ -5735,7 +5738,10 @@
 
     // Who this is (GET /api/session): their address, how they signed in, their role.
     function loadMe() {
-      return api('/api/session').then(function (me) { state.me = me; renderSession(); if (me.sees_nothing) renderSources(); }, function () {});
+      return api('/api/session').then(function (me) {
+        // someone with several: say which from now on, so nothing goes elsewhere if where they land changes
+        if (me.tenant && me.tenants.length > 1 && !read('sessionStorage', KEY_TENANT)) write('sessionStorage', KEY_TENANT, String(me.tenant.id));
+        state.me = me; renderSession(); if (me.sees_nothing) renderSources(); }, function () {});
     }
 
     // -- Sign in with Microsoft (Entra ID): eyetable itself, and OneDrive / SharePoint files ----
@@ -7333,7 +7339,7 @@
         }
         var b = el('button', { type: 'button', class: 'btn small' + (r.cancelled ? ' primary' : ' danger'), text: r.cancelled ? 'Keep the account' : 'Cancel the account' });
         b.addEventListener('click', function () {
-          if (!r.cancelled && !confirm('Cancel ' + r.name + '\u2019s account? It keeps working for the ' + r.notice_days + '-day notice period, and is billed until then. After that nobody can sign in and nothing loads. You can take this back until the last day.')) return;
+          if (!r.cancelled && !confirm('Cancel ' + r.name + '\u2019s account' + (r.tenants > 1 ? ', with all ' + r.tenants + ' of its tenants' : '') + '? It keeps working for the ' + r.notice_days + '-day notice period, and is billed until then. After that nobody can sign in and nothing loads. You can take this back until the last day.')) return;
           b.disabled = true;
           api('/api/billing/' + (r.cancelled ? 'keep' : 'cancel'), { method: 'POST' }).then(loadBill, function (err) { b.disabled = false; fail(err); });
         });

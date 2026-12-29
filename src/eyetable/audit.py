@@ -64,7 +64,7 @@ def _settings(b: dict) -> str:
 
 
 def _tenant(p: dict, b: dict) -> str:
-    did = ([f"renamed it {b['name']}"] if b.get("name") else []) + (
+    did = ([f"gave it to {b['customer']}"] if b.get("customer") else []) + ([f"renamed it {b['name']}"] if b.get("name") else []) + (
         ["paused it" if b["paused"] else "resumed it"] if b.get("paused") is not None else []) + (
         [f"let its sources reach {_names(b['allow'])}"] if b.get("allow") is not None else [])
     return f"Changed tenant {p['tenant_id']}: {_names(did)}"
@@ -72,7 +72,7 @@ def _tenant(p: dict, b: dict) -> str:
 
 def _billing(p: dict, b: dict) -> str:
     said = {"base": "a month ${}", "included": "sources included {}", "extra": "each source more ${}", "notice_days": "days of notice {}"}
-    return f"Changed what tenant {p['tenant_id']} is billed: {_names(said[k].format(b[k]) for k in said if b.get(k) is not None)}"
+    return f"Changed what customer {p['customer_id']} is billed: {_names(said[k].format(b[k]) for k in said if b.get(k) is not None)}"
 
 
 def rows_said(rules: Any) -> str:
@@ -96,11 +96,12 @@ CHANGES: dict[tuple[str, str], Callable[[dict, dict], str]] = {
     ("POST", "/api/admin/users/{email}/reset-password"): lambda p, b: f"Gave {p['email']} a new temporary password",
     ("PUT", "/api/admin/users/{email}/disabled"): lambda p, b: f"{'Disabled' if b.get('disabled') else 'Enabled'} {p['email']}",
     ("DELETE", "/api/admin/users/{email}"): lambda p, b: f"Removed the user {p['email']}",
-    ("PUT", "/api/admin/users/{email}/tenant"): lambda p, b: f"Moved {p['email']} to tenant {b.get('tenant_id')}",
-    ("POST", "/api/admin/tenants"): lambda p, b: f"Added the tenant {b.get('name')}",
+    ("PUT", "/api/admin/users/{email}/tenants"): lambda p, b: f"Gave {p['email']} these tenants: "
+        + _names(f"{t.get('tenant_id')} ({_role(t.get('role'))})" for t in b.get("tenants") or []),
+    ("POST", "/api/admin/tenants"): lambda p, b: f"Added the tenant {b.get('name')}" + (f" of {b['customer']}" if b.get("customer") else ""),
     ("POST", "/api/admin/tenants/{tenant_id}/create"): lambda p, b: f"Made the eyetable of tenant {p['tenant_id']}",
     ("PUT", "/api/admin/tenants/{tenant_id}"): _tenant,
-    ("PUT", "/api/admin/tenants/{tenant_id}/billing"): _billing,
+    ("PUT", "/api/admin/customers/{customer_id}/billing"): _billing,
     ("POST", "/api/billing/cancel"): lambda p, b: "Cancelled the account",
     ("POST", "/api/billing/keep"): lambda p, b: "Took back the cancellation of the account",
     ("DELETE", "/api/admin/tenants/{tenant_id}"): lambda p, b: f"Removed tenant {p['tenant_id']}",

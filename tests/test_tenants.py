@@ -1,5 +1,6 @@
 """Several tenants in one server (tenants.py): one never reaches another's data, whatever it asks for."""
 
+import datetime as dt
 import re
 from pathlib import Path
 
@@ -189,8 +190,8 @@ def test_a_data_key_opens_only_its_own_tenant(world):
         ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_data", "arguments": {"name": "m", "group_by": ["ledger_what"]}}}
         r = w.c.post(at[name].replace("odata", "mcp"), headers={"Authorization": f"Bearer {keys[name]}"}, json=ask)
         assert f"{name}-secret" in r.text and not others(r.text, name)
-    # moved to another organization: their key and what they were given stay behind, gone
-    assert w.c.put("/api/admin/users/reader@red.co/tenant", headers=w.as_("ted@home.co"), json={"tenant_id": w.ids["blue"]}).status_code == 200
+    # given another tenant instead: their key and what they were given stay behind, gone
+    assert w.c.put("/api/admin/users/reader@red.co/tenants", headers=w.as_("ted@home.co"), json={"tenants": [{"tenant_id": w.ids["blue"], "role": "reader"}]}).status_code == 200
     assert w.stores["red"].list_data_keys("reader@red.co") == []
     assert w.c.get(at["red"], headers={"Authorization": f"Bearer {keys['red']}"}).status_code == 401
 
@@ -237,20 +238,189 @@ def test_api_tokens_and_webhooks_are_a_tenants_own(world):
 # -- people -----------------------------------------------------------------------------
 
 
-def test_people_belong_to_one_tenant(world):
+def give(w, email, **roles):
+    return w.c.put(f"/api/admin/users/{email}/tenants", headers=w.as_("ted@home.co"),
+                   json={"tenants": [{"tenant_id": w.ids[n], "role": r} for n, r in roles.items()]})
+
+
+def test_people_are_given_tenants_one_by_one(world):
     w = world
     red, blue = w.as_("ted@home.co", "red"), w.as_("ted@home.co", "blue")
-    emails = lambda h: {u["email"] for u in w.c.get("/api/admin/users", headers=h).json()["users"]}  # noqa: E731
-    assert emails(red) == {"ted@home.co", "power@red.co", "operator@red.co", "reader@red.co"}
-    r = w.c.put("/api/admin/users/power@red.co", headers=blue, json={"role": "power"})
-    assert r.status_code == 409 and "Red Co" in r.text
+    listed = lambda h: {u["email"]: u for u in w.c.get("/api/admin/users", headers=h).json()["users"]}  # noqa: E731
+    assert set(listed(red)) == {"ted@home.co", "power@red.co", "operator@red.co", "reader@red.co"}
     for method, path in (("DELETE", "/api/admin/users/power@red.co"), ("POST", "/api/admin/users/power@red.co/reset-password")):
         assert w.c.request(method, path, headers=blue, **({"json": {}} if method == "POST" else {})).status_code == 404
+
+    # added to a second one: another role there, what they see chosen afresh, and the first left alone
+    w.control.set_password("power@red.co", "a-hash", False)
+    r = w.c.put("/api/admin/users/power@red.co", headers=blue, json={"role": "reader"})
+    assert r.status_code == 200 and r.json()["invitation"] == {"emailed": False, "already": True}
+    assert w.control.get_password("power@red.co") | {"password_hash": "a-hash", "must_change_password": False} == w.control.get_password("power@red.co")
+    assert (listed(red)["power@red.co"]["role"], listed(blue)["power@red.co"]["role"]) == ("power", "reader")
+    assert listed(blue)["power@red.co"]["sees_nothing"]
+    me = w.c.get("/api/session", headers=w.as_("power@red.co", "blue")).json()
+    assert me["tenant"]["label"] == "Blue Co" and me["role"] == "reader" and me["sees_nothing"]
+    assert [t["name"] for t in me["tenants"]] == ["Blue Co", "Red Co"]  # theirs, and not the home one
+    assert w.c.post("/api/sources/ledger/reload", headers=w.as_("power@red.co", "blue"), json={}).status_code == 403  # read-only there
+    assert "red-secret" in w.c.get("/api/sources/ledger/preview", headers=w.as_("power@red.co", "red")).text
+
+    # taken away from one, they keep the other; from the last, they're gone
+    assert w.c.delete("/api/admin/users/power@red.co", headers=red).status_code == 200
+    assert w.c.get("/api/sources", headers=w.as_("power@red.co", "red")).status_code == 403
+    assert w.c.get("/api/session", headers=w.as_("power@red.co")).json()["tenant"]["label"] == "Blue Co"
+    assert w.c.delete("/api/admin/users/power@red.co", headers=blue).status_code == 200
+    assert not w.control.knows("power@red.co") and w.c.get("/api/sources", headers=w.as_("power@red.co")).status_code == 401
+
+
+def test_giving_someone_exactly_these_tenants(world):
+    w = world
     session = w.as_("operator@red.co")
-    assert w.c.put("/api/admin/users/operator@red.co/tenant", headers=red, json={"tenant_id": w.ids["blue"]}).status_code == 200
+    assert give(w, "operator@red.co", blue="operator").status_code == 200
     me = w.c.get("/api/session", headers=session).json()  # at once, in the session they have
     assert me["tenant"]["name"] == "Blue Co" and me["sees_nothing"]  # what they saw in red says nothing about blue
-    assert w.c.put("/api/admin/users/ted@home.co/tenant", headers=red, json={"tenant_id": w.ids["blue"]}).status_code == 409
+    assert give(w, "reader@red.co", red="reader", blue="Power user").status_code == 200
+    assert "red-secret" in w.c.get("/api/sources/ledger/preview", headers=w.as_("reader@red.co", "red")).text  # as before
+    members = w.c.get("/api/admin/users", headers=w.as_("ted@home.co")).json()["members"]
+    assert members["reader@red.co"] == {str(w.ids["red"]): "reader", str(w.ids["blue"]): "power"}
+    assert give(w, "ted@home.co", red="reader").status_code == 409  # a super admin has them all
+    assert give(w, "reader@red.co").status_code == 400 and give(w, "nobody@x.co", red="reader").status_code == 404
+    assert give(w, "reader@red.co", red="admin").status_code == 400
+    assert w.c.put("/api/admin/users/reader@red.co/tenants", headers=w.as_("ted@home.co"),
+                   json={"tenants": [{"tenant_id": 999, "role": "reader"}]}).status_code == 404
+    assert w.control.roles_of("reader@red.co") == {w.ids["red"]: "reader", w.ids["blue"]: "power"}  # none of those changed anything
+    # disabled: everywhere at once, and still so after their tenants change
+    w.control.set_user_disabled("reader@red.co", True)
+    assert give(w, "reader@red.co", red="reader").status_code == 200
+    assert w.c.get("/api/sources", headers=w.as_("reader@red.co")).status_code == 401
+    # a super admin who no longer is one has only the tenant it was done in
+    people = Directory(w.stores["red"], TenantPeople(w.control, w.ids["red"]))
+    people.save_user("operator@red.co", "admin")
+    assert w.control.roles_of("operator@red.co") == {} and "home-secret" in w.c.get("/api/sources/ledger/preview", headers=session).text
+    people.save_user("operator@red.co", "reader")
+    assert w.control.roles_of("operator@red.co") == {w.ids["red"]: "reader"}
+
+
+def test_a_customers_other_tenants_stay_out_of_reach(world):
+    """Red Co has a dev and a prod. Someone given only dev isn't told there's a prod, and can't open it by asking."""
+    w = world
+    boss = w.as_("ted@home.co")
+    for tenant, name in (("red", "Prod"), ("blue", "Dev")):
+        assert w.c.put(f"/api/admin/tenants/{w.ids[tenant]}", headers=boss, json={"name": name, "customer": "Red Co"}).status_code == 200
+    got = w.c.get("/api/admin/tenants", headers=boss).json()
+    assert [t["label"] for t in got["tenants"]] == ["Home Co", "Red Co \u00b7 Dev", "Red Co \u00b7 Prod"]
+    assert {c["name"]: len(c["tenants"]) for c in got["customers"]} == {"Home Co": 1, "Red Co": 2, "Blue Co": 0}
+    dev = "power@blue.co"
+    me = w.c.get("/api/session", headers=w.as_(dev)).json()
+    assert me["tenant"]["label"] == "Red Co \u00b7 Dev" and me["tenants"] == [] and "Prod" not in str(me) and me["bill"] is False
+    for method, route, path in every_call(w):
+        r = w.c.request(method, path, headers=w.as_(dev), **({"json": {}} if method in ("POST", "PUT") else {}))
+        said = r.text.replace("#redtag", "")  # it was in the address: "no source is tagged #redtag"
+        assert not others(said, "blue") and "Prod" not in said, (method, path)
+    refused = {w.c.get("/api/sources", headers={**w.as_(dev), "X-Eyetable-Tenant": str(i)}).text for i in (w.ids["red"], w.ids["home"], 999)}
+    assert len(refused) == 1 and "given" in refused.pop()  # the same whether it's there or not
+    # given both, they choose
+    assert give(w, dev, red="reader", blue="power").status_code == 200
+    assert [t["name"] for t in w.c.get("/api/session", headers=w.as_(dev)).json()["tenants"]] == ["Dev", "Prod"]
+    for tenant in ("red", "blue"):
+        Directory(w.stores[tenant], TenantPeople(w.control, w.ids[tenant])).save_user(dev, "power")
+        r = w.c.get("/api/sources/ledger/preview", headers=w.as_(dev, tenant))
+        assert f"{tenant}-secret" in r.text and not others(r.text, tenant)
+    # with dev paused, they start in prod
+    assert w.c.put(f"/api/admin/tenants/{w.ids['blue']}", headers=boss, json={"paused": True}).status_code == 200
+    assert "red-secret" in w.c.get("/api/sources/ledger/preview", headers=w.as_(dev)).text
+
+
+@pytest.mark.parametrize("claim", ["red", "blue"])
+def test_someone_with_two_tenants_gets_only_the_one_they_asked_for(world, claim):
+    w = world
+    assert give(w, "power@red.co", red="power", blue="power").status_code == 200
+    before = {n: _snapshot(w.stores[n]) for n in w.ids if n != claim}
+    for method, route, path in every_call(w):
+        body = {"json": {}} if method in ("POST", "PUT") else {}
+        r = w.c.request(method, path, headers=w.as_("power@red.co", claim), follow_redirects=False, **body)
+        said = r.text.replace("#redtag", "")  # it was in the address: "no source is tagged #redtag"
+        assert not others(said, claim), (method, path)
+        r = w.c.request(method, path, headers=w.as_("power@red.co", "home"), follow_redirects=False, **body)
+        assert not others(r.text, "nobody"), (method, path)
+    assert {n: _snapshot(w.stores[n]) for n in before} == before
+
+
+def test_customers_and_the_names_of_their_tenants(world):
+    w = world
+    c = w.control
+    dev = c.add_tenant("Dev", customer="acme")
+    prod = c.add_tenant("Prod", customer="Acme")
+    assert prod["customer_id"] == dev["customer_id"] and prod["label"] == "acme \u00b7 Prod"
+    assert c.add_tenant("Prod", customer="Globex")["label"] == "Globex \u00b7 Prod"  # the same name, another customer
+    with pytest.raises(UsersError, match="already has a tenant"):
+        c.add_tenant("prod", customer="Acme")
+    assert c.find_tenant("Acme / dev")["id"] == c.find_tenant("dev")["id"] == dev["id"]
+    assert c.find_tenant("globex")["label"] == "Globex \u00b7 Prod" and c.find_tenant("nothing") is None
+    for unclear in ("prod", "acme"):
+        with pytest.raises(UsersError, match="which one"):
+            c.find_tenant(unclear)
+    boss, red = w.as_("ted@home.co"), next(x for x in c.list_customers() if x["name"] == "Red Co")
+    assert w.c.put(f"/api/admin/customers/{red['id']}", headers=boss, json={"name": "Crimson"}).json()["name"] == "Crimson"
+    assert c.tenant(w.ids["red"])["label"] == "Crimson"  # its only tenant goes by its name, still
+    assert w.c.put(f"/api/admin/customers/{red['id']}", headers=boss, json={"name": "Acme"}).status_code == 409
+    assert w.c.delete(f"/api/admin/customers/{red['id']}", headers=boss).status_code == 409  # it has a tenant
+    new = w.c.post("/api/admin/customers", headers=boss, json={"name": "Initech"}).json()
+    assert w.c.delete(f"/api/admin/customers/{new['id']}", headers=boss).status_code == 200
+    assert w.c.put(f"/api/admin/tenants/{w.ids['home']}", headers=boss, json={"customer": "Acme"}).status_code == 409
+    with pytest.raises(UsersError, match="already has a tenant"):
+        c.give_to_customer(c.find_tenant("Globex")["id"], "Acme")
+
+
+def older_directory(url):
+    """The directory as it was when a person belonged to one tenant, and a tenant was a customer."""
+    from eyetable.store import UTCDateTime as When
+
+    m, C, I, S = sa.MetaData(), sa.Column, sa.Integer, sa.String(80)
+    users = sa.Table("users", m, C("email", S, primary_key=True), C("role", S, nullable=False), C("name", S), C("created_at", When()), C("updated_at", When()),
+                     C("last_sign_in_at", When()), C("last_provider", S), C("disabled", sa.Boolean), C("password_hash", S), C("must_change_password", sa.Boolean),
+                     C("password_set_at", When()), C("access", sa.JSON(none_as_null=True)), C("tenant_id", I, index=True))
+    tenants = sa.Table("tenants", m, C("id", I, primary_key=True, autoincrement=True), C("code", S, nullable=False, unique=True), C("name", S, nullable=False, unique=True),
+                       C("home", sa.Boolean, nullable=False), C("status", S, nullable=False), C("logins", sa.JSON(none_as_null=True)), C("secret_key", S),
+                       C("allow", sa.JSON(none_as_null=True)), C("created_at", When(), nullable=False), C("updated_at", When(), nullable=False))
+    prices = lambda: (C("base_cents", I, nullable=False), C("included", I, nullable=False), C("extra_cents", I, nullable=False))  # noqa: E731
+    plans = sa.Table("billing_plans", m, C("tenant_id", I, primary_key=True, autoincrement=False), *prices(), C("notice_days", I, nullable=False),
+                     C("cancelled_at", When()), C("cancelled_by", S), C("last_day", sa.Date), C("updated_at", When(), nullable=False))
+    months = sa.Table("billing_months", m, C("tenant_id", I, primary_key=True, autoincrement=False), C("month", S, primary_key=True), C("sources", I, nullable=False), *prices())
+    engine = sa.create_engine(url)
+    m.create_all(engine)
+    now = dt.datetime.now(dt.timezone.utc)
+    row = lambda name, home=False: {"code": name, "name": name, "home": home, "status": "active", "created_at": now, "updated_at": now}  # noqa: E731
+    cents = {"base_cents": 100, "included": 1, "extra_cents": 5}
+    with engine.begin() as conn:
+        for t in (row("Red Co"), row("Home Co", True)):
+            conn.execute(sa.insert(tenants).values(**t))
+        for email, role, tenant, access in (("ted@home.co", "admin", None, None), ("p@red.co", "power", 1, None), ("r@red.co", "reader", 1, {"tags": ["x"]})):
+            conn.execute(sa.insert(users).values(email=email, role=role, tenant_id=tenant, access=access, password_hash="h", created_at=now, updated_at=now))
+        conn.execute(sa.insert(plans).values(tenant_id=1, notice_days=60, updated_at=now, **cents))
+        conn.execute(sa.insert(months).values(tenant_id=1, month="2026-12", sources=4, **cents))
+    engine.dispose()
+
+
+def upgraded(url):
+    older_directory(url)
+    for _ in range(2):  # the second time there's nothing to do
+        c = Control(url, KEY)
+        c.init()
+    assert [(t["label"], t["customer"], t["users"]) for t in c.list_tenants()] == [("Home Co", "Home Co", 0), ("Red Co", "Red Co", 2)]
+    red = c.find_tenant("Red Co")
+    assert c.roles_of("p@red.co") == {red["id"]: "power"} and c.roles_of("ted@home.co") == {} and c.account("ted@home.co") == "admin"
+    people = TenantPeople(c, red["id"])
+    assert people.get_user_access("r@red.co") == {"tags": ["x"]} and people.get_user_role("r@red.co") == "reader"
+    assert c.get_password("r@red.co")["password_hash"] == "h"
+    assert c.billing_plan(red["customer_id"])["notice_days"] == 60 and c.billing_history(red["customer_id"])[0]["sources"] == 4
+    dev = c.add_tenant("Dev", customer="Red Co")
+    c.assign("r@red.co", {red["id"]: "reader", dev["id"]: "operator"})
+    c.add_customer("Another")  # numbered after the ones that were there
+    return c
+
+
+def test_a_directory_from_before_customers_had_tenants(tmp_path):
+    upgraded(f"sqlite:///{(tmp_path / 'old').as_posix()}.db")
 
 
 def test_inviting_and_signing_in_with_a_password(world):
@@ -328,11 +498,11 @@ def test_a_tenant_without_an_eyetable_yet(world):
     r = w.c.post("/api/admin/tenants", headers=MASTER, json={"name": "Green Co"})
     assert r.status_code == 409 and "EYETABLE_PROVISION_DATABASE_URL" in r.text  # on the list, for when it's set
     green = next(t for t in w.control.list_tenants() if t["name"] == "Green Co")
-    w.control.move_user("reader@red.co", green["id"])
+    w.control.assign("reader@red.co", {green["id"]: "reader"})
     r = w.c.get("/api/sources", headers=w.as_("reader@red.co"))
     assert r.status_code == 503 and "isn't set up yet" in r.text
     assert w.c.delete(f"/api/admin/tenants/{green['id']}", headers=MASTER).status_code == 409
-    w.control.move_user("reader@red.co", w.ids["red"])
+    w.control.assign("reader@red.co", {w.ids["red"]: "reader"})
     assert w.c.delete(f"/api/admin/tenants/{green['id']}", headers=MASTER).status_code == 200
 
 

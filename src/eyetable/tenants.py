@@ -6,7 +6,8 @@ another, so no API call can answer with another tenant's data by mistake: it has
 
 In front of them is one door (FrontDoor), which decides whose request each is:
 
-  * someone signed in: the tenant they belong to in the directory (control.py), whatever they ask for
+  * someone signed in: a tenant they've been given in the directory (control.py). If they have several (their
+    customer's dev and prod, say), the one they name, or else the first; never one they haven't been given
   * a super admin, or the server's API token: the tenant they name (X-Eyetable-Tenant), or the home one
   * a tenant's own API token: that tenant
   * /t/<code>/...: a tenant's published models, which are opened by a key rather than a person
@@ -29,7 +30,7 @@ from typing import Any
 from starlette.concurrency import run_in_threadpool
 
 from eyetable import billing, provision
-from eyetable.control import ACTIVE, PAUSED, PENDING, TOKEN_PREFIX, Control, TenantPeople
+from eyetable.control import ACTIVE, PAUSED, PENDING, TOKEN_PREFIX, Control, TenantPeople, landing
 from eyetable.signin import SignIn
 from eyetable.users import Directory, UsersError
 
@@ -58,10 +59,29 @@ class TenantLink:
 
     def describe(self) -> dict[str, Any]:
         t = self.server.control.tenant(self.id)
-        return {k: t[k] for k in ("id", "name", "home")}
+        return {k: t[k] for k in ("id", "name", "customer", "label", "home")}
 
-    def all(self) -> list[dict[str, Any]]:
-        return [{k: t[k] for k in ("id", "name", "home", "status")} for t in self.server.control.list_tenants()]
+    def choices(self, email: str | None, admin: bool) -> list[dict[str, Any]]:
+        """The tenants someone may switch between: all of them for a super admin, or else the ones they've been given.
+        None for someone with only one: what else is here isn't theirs to know."""
+        control = self.server.control
+        mine = control.list_tenants() if admin else control.tenants_of(email) if email else []
+        return [{k: t[k] for k in ("id", "name", "customer", "label", "home", "status")} for t in mine] if admin or len(mine) > 1 else []
+
+    @property
+    def customer(self) -> dict[str, Any]:
+        """Whose tenant this is: who is billed for it."""
+        control = self.server.control
+        return control.customer(control.tenant(self.id)["customer_id"])
+
+    def runs_the_account(self, email: str | None, role: str) -> bool:
+        """Whether a power user here may see their customer's bill and cancel: only if they're one in every tenant the
+        customer has. The bill covers them all, and someone given only dev isn't told about prod, or able to end it."""
+        control, customer = self.server.control, self.customer
+        theirs = {t["id"] for t in control.list_tenants() if t["customer_id"] == customer["id"] and t["status"] != PENDING}
+        if role != "power":
+            return False
+        return theirs <= {self.id} or (bool(email) and theirs <= {t for t, r in control.roles_of(email).items() if r == "power"})
 
     def token(self, given: str) -> dict[str, Any] | None:
         """This tenant's API token, if `given` is one (another tenant's isn't)."""
@@ -113,8 +133,8 @@ class Tenants:
                 app = self._apps.get(t["id"])
                 if t["home"]:
                     continue
-                if t["status"] == ACTIVE and self._ended(t["id"]):
-                    log.info("tenant %s cancelled and its notice is over: pausing it", t["id"])
+                if t["status"] == ACTIVE and self._ended(t["customer_id"]):
+                    log.info("customer %s cancelled and its notice is over: pausing tenant %s", t["customer_id"], t["id"])
                     t = self.control.pause_tenant(t["id"], True)
                 if t["status"] != ACTIVE:
                     if app is not None:
@@ -131,55 +151,63 @@ class Tenants:
                         continue
                     self._apps[t["id"]] = app
                 app.state.store.network.guard.allow = set(t["allow"])
-                if time.monotonic() - self._counted.get(t["id"], -1e9) >= COUNT_EVERY_S:
+            for customer_id in {t["customer_id"] for t in self.control.list_tenants() if t["id"] in self._apps and not t["home"]}:
+                if time.monotonic() - self._counted.get(customer_id, -1e9) >= COUNT_EVERY_S:
                     try:
-                        self.count(t["id"])
+                        self.count(customer_id)
                     except Exception:
-                        log.exception("couldn't count tenant %s's sources", t["id"])
+                        log.exception("couldn't count customer %s's sources", customer_id)
 
     # -- billing (billing.py) --------------------------------------------------------
 
-    def _ended(self, tenant_id: int) -> bool:
-        last_day = self.control.billing_plan(tenant_id)["last_day"]
+    def _ended(self, customer_id: int) -> bool:
+        last_day = self.control.billing_plan(customer_id)["last_day"]
         return last_day is not None and billing.today() > last_day
 
-    def count(self, tenant_id: int) -> dict[str, str]:
-        """The systems a running tenant has connected, noted for this month's bill."""
+    def count(self, customer_id: int) -> dict[str, str]:
+        """The systems a customer has connected, in all its running tenants, noted for this month's bill. One
+        that several of them connect to counts once."""
+        customer = self.control.customer(customer_id)
         with self._lock:
-            app = self._apps.get(tenant_id)
-            if app is None:
+            apps = [self._apps[t] for t in customer["tenants"] if t in self._apps]
+            if not apps or customer["home"]:
                 return {}
-            systems = app.state.billed_systems()
-            self.control.count_sources(tenant_id, len(systems))
-            self._counted[tenant_id] = time.monotonic()
+            systems: dict[str, str] = {}
+            for app in apps:
+                systems.update(app.state.billed_systems())
+            self.control.count_sources(customer_id, len(systems))
+            self._counted[customer_id] = time.monotonic()
             return systems
 
-    def billing(self, tenant_id: int) -> dict[str, Any] | None:
-        if tenant_id == self.home_id:
-            return None
-        return billing.shown(self.control.billing_plan(tenant_id), self.control.billing_history(tenant_id))
+    def billing(self, customer_id: int) -> dict[str, Any]:
+        return billing.shown(self.control.billing_plan(customer_id), self.control.billing_history(customer_id))
 
-    def change_billing(self, tenant_id: int, **values: int) -> dict[str, Any]:
-        with self._lock:
-            self.control.save_billing_plan(tenant_id, **values)
-        return self._one(tenant_id)
+    def customers(self) -> list[dict[str, Any]]:
+        """Each customer, with its bill (your own organization has none)."""
+        return [{**c, "billing": None if c["home"] else self.billing(c["id"])} for c in self.control.list_customers()]
 
-    def cancel(self, tenant_id: int, who: str) -> dt.date:
-        """A tenant cancels: its last day is after the notice it has to give. A second time changes nothing."""
+    def change_billing(self, customer_id: int, **values: int) -> dict[str, Any]:
         with self._lock:
-            plan = self.control.billing_plan(tenant_id)
+            self.control.save_billing_plan(customer_id, **values)
+        return next(c for c in self.customers() if c["id"] == customer_id)
+
+    def cancel(self, customer_id: int, who: str) -> dt.date:
+        """A customer cancels: the last day, for all its tenants, is after the notice it has to give. A second
+        time changes nothing."""
+        with self._lock:
+            plan = self.control.billing_plan(customer_id)
             if plan["last_day"]:
                 raise UsersError("the account is already cancelled", 409)
             last_day = billing.today() + dt.timedelta(days=plan["notice_days"])
-            self.control.save_billing_plan(tenant_id, cancelled_at=dt.datetime.now(dt.timezone.utc), cancelled_by=who, last_day=last_day)
+            self.control.save_billing_plan(customer_id, cancelled_at=dt.datetime.now(dt.timezone.utc), cancelled_by=who, last_day=last_day)
             return last_day
 
-    def keep(self, tenant_id: int) -> None:
+    def keep(self, customer_id: int) -> None:
         """Take a cancellation back."""
         with self._lock:
-            if not self.control.billing_plan(tenant_id)["last_day"]:
+            if not self.control.billing_plan(customer_id)["last_day"]:
                 raise UsersError("the account isn't cancelled", 409)
-            self.control.save_billing_plan(tenant_id, cancelled_at=None, cancelled_by=None, last_day=None)
+            self.control.save_billing_plan(customer_id, cancelled_at=None, cancelled_by=None, last_day=None)
 
     def admins(self) -> "list[str]":
         return [u["email"] for u in self.control.list_users() if u["role"] == "admin" and not u["disabled"]]
@@ -217,13 +245,13 @@ class Tenants:
         return bool(self._provision_url)
 
     def list(self) -> list[dict[str, Any]]:
-        return [{**t, "running": t["id"] in self._apps, "billing": self.billing(t["id"])} for t in self.control.list_tenants()]
+        return [{**t, "running": t["id"] in self._apps} for t in self.control.list_tenants()]
 
     def _one(self, tenant_id: int) -> dict[str, Any]:
         return next(t for t in self.list() if t["id"] == tenant_id)
 
-    def add(self, name: str) -> dict[str, Any]:
-        return self.create(self.control.add_tenant(name)["id"])
+    def add(self, name: str, customer: str | None = None) -> dict[str, Any]:
+        return self.create(self.control.add_tenant(name, customer=customer)["id"])
 
     def create(self, tenant_id: int) -> dict[str, Any]:
         """Make a tenant's database, logins and key, and start its eyetable."""
@@ -232,18 +260,28 @@ class Tenants:
             self.sync()
         return self._one(tenant_id)
 
-    def change(self, tenant_id: int, name: str | None, paused: bool | None, allow: list[str] | None) -> dict[str, Any]:
-        self.control.tenant(tenant_id)
+    def change(self, tenant_id: int, name: str | None, paused: bool | None, allow: list[str] | None, customer: str | None = None) -> dict[str, Any]:
+        t = self.control.tenant(tenant_id)
+        if customer is not None:
+            t = self.control.give_to_customer(tenant_id, customer)
         if name is not None:
             self.control.rename_tenant(tenant_id, name)
         if allow is not None:
             self.control.allow_addresses(tenant_id, allow)
         if paused is not None:
             self.control.pause_tenant(tenant_id, paused)
-            if not paused and tenant_id != self.home_id and self._ended(tenant_id):  # they came back
-                self.keep(tenant_id)
+            if not paused and self._ended(t["customer_id"]):  # they came back
+                self.keep(t["customer_id"])
         self.sync()
         return self._one(tenant_id)
+
+    def assign(self, email: str, roles: dict[int, str]) -> list[dict[str, Any]]:
+        """Give someone exactly these tenants. What they'd been given by name in one that's taken away goes too."""
+        for tenant_id in self.control.assign(email, roles):
+            app = self.app(tenant_id)
+            if app is not None:
+                app.state.store.forget_person(email)
+        return self.control.tenants_of(email)
 
 
 def create(control: Control, tenant_id: int, provision_url: str | None) -> dict[str, Any]:
@@ -252,11 +290,11 @@ def create(control: Control, tenant_id: int, provision_url: str | None) -> dict[
 
     t = control.tenant(tenant_id)
     if t["status"] != PENDING:
-        raise UsersError(f"{t['name']} already has its eyetable", 409)
+        raise UsersError(f"{t['label']} already has its eyetable", 409)
     if not control.secret_key:
         raise UsersError("set EYETABLE_SECRET_KEY first: the tenant's logins and key are kept encrypted with it", 409)
     if not provision_url:
-        raise UsersError(f"{t['name']} is on the list, but its database couldn't be made: EYETABLE_PROVISION_DATABASE_URL isn't "
+        raise UsersError(f"{t['label']} is on the list, but its database couldn't be made: EYETABLE_PROVISION_DATABASE_URL isn't "
                          "set on the server (see the README)", 409)
     try:
         logins = provision.create_tenant(provision_url, tenant_id)
@@ -308,14 +346,18 @@ class FrontDoor:
         if given and secrets.compare_digest(given.encode(), self.tenants.token.encode()):
             return self._asked(asked, path)
         person = self.tenants.front.check_session(given) if given else None
-        place = control.place_of(person.email) if person else None
-        if person is None or place is None:  # not signed in, or only on the home eyetable's list in .env
+        account = control.may_sign_in(person.email) if person else None
+        if person is None or account is None:  # not signed in, or only on the home eyetable's list in .env
             return home, path, None
-        if place[0] == "admin":
+        if account == "admin":
             return self._asked(asked, path)
-        if asked and asked != str(place[1]):
-            return home, path, (403, "you belong to another organization's eyetable")
-        return self._to(place[1], path)
+        mine = control.tenants_of(person.email)
+        if asked:  # the same answer whether there's no such tenant or it's just not theirs
+            if asked not in {str(t["id"]) for t in mine}:
+                return home, path, (403, "that isn't a tenant you've been given; ask your eyetable administrator")
+            return self._to(int(asked), path)
+        first = landing(mine)
+        return self._to(first["id"] if first else None, path)
 
     def _asked(self, asked: str, path: str) -> tuple[Any, str, tuple[int, str] | None]:
         if not asked:
@@ -328,10 +370,10 @@ class FrontDoor:
         home = self.tenants.home
         t = next((t for t in self.tenants.control.list_tenants() if t["id"] == tenant_id), None)
         if t is None:
-            return home, path, (403, "you don't belong to an organization here yet; ask your eyetable administrator")
+            return home, path, (403, "you haven't been given a tenant here yet; ask your eyetable administrator")
         if t["status"] == PENDING:
-            return home, path, (503, f"{t['name']}'s eyetable isn't set up yet")
+            return home, path, (503, f"{t['label']}'s eyetable isn't set up yet")
         if t["status"] == PAUSED:
-            return home, path, (403, f"{t['name']}'s eyetable is paused; ask your eyetable administrator")
+            return home, path, (403, f"{t['label']}'s eyetable is paused; ask your eyetable administrator")
         app = self.tenants.app(t["id"])
-        return (app, path, None) if app else (home, path, (503, f"{t['name']}'s eyetable isn't running; ask your eyetable administrator"))
+        return (app, path, None) if app else (home, path, (503, f"{t['label']}'s eyetable isn't running; ask your eyetable administrator"))

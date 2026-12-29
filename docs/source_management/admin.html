@@ -72,6 +72,11 @@
   .tagset { display: flex; flex-wrap: wrap; gap: 6px 14px; max-height: 200px; overflow-y: auto; padding: 0 0 4px 26px; }
   .tagset label { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
   .sum { padding: 8px 12px; border-radius: 8px; background: var(--surface-2); font-size: 13.5px; }
+  .places { display: grid; gap: 6px; max-height: 50vh; overflow-y: auto; }
+  .places label { display: flex; gap: 8px; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+  .places div { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  tr.cust td { background: var(--surface-2); padding-left: 8px; }
+  tr.of td:first-child { padding-left: 24px; }
   .none-yet { color: var(--warn); }
   .link { font: inherit; font-size: 13px; border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; }
   @media (max-width: 700px) { input[type=email] { min-width: 0; width: 100%; } }
@@ -88,11 +93,15 @@
   <div id="msg" role="status"></div>
 
   <section class="card" id="tenants-card" hidden>
-    <h2>Tenants</h2>
-    <p class="hint">Each tenant has an eyetable of its own: its own database, logins, encryption key, schedules and people.
-      Pick one to see its people below. Pausing one stops its sign-ins and loads; its data stays.</p>
+    <h2>Customers and their tenants</h2>
+    <p class="hint">A customer can have several tenants, such as Dev, Test and Prod. Each is an eyetable of its own: its own database,
+      logins, encryption key, schedules and people. People are given tenants one by one, so someone with Dev doesn't see Prod.
+      <b>Show</b> one to see its people below. Pausing one stops its sign-ins and loads; its data stays.</p>
     <form class="row" id="add-tenant">
-      <input type="text" id="new-tenant" maxlength="80" placeholder="Tenant name" required aria-label="Tenant name">
+      <input type="text" id="new-tenant-of" maxlength="80" placeholder="Customer" list="customer-names" required aria-label="Customer: pick one, or type a new one" autocomplete="off">
+      <datalist id="customer-names"></datalist>
+      <input type="text" id="new-tenant" maxlength="80" placeholder="Tenant, such as Prod" list="tenant-names" required aria-label="Tenant name" autocomplete="off">
+      <datalist id="tenant-names"><option value="Dev"></option><option value="Test"></option><option value="Prod"></option></datalist>
       <button class="btn primary" type="submit">Add tenant</button>
     </form>
     <div class="table-wrap" id="tenants"></div>
@@ -143,6 +152,15 @@
     <div class="choices" id="see-choices"></div>
     <div class="sum" id="see-sum" role="status"></div>
     <div class="actions"><button class="btn" type="button" id="see-cancel">Cancel</button><button class="btn primary" type="submit" id="see-ok"></button></div>
+  </form>
+</dialog>
+<dialog id="places" aria-labelledby="places-title">
+  <form method="dialog" id="places-form">
+    <h2 id="places-title"></h2>
+    <p class="hint">They see and switch between only the tenants you tick. In a new one, developers and read-only users see no data until you choose it there.</p>
+    <div class="places" id="places-list"></div>
+    <div class="banner err" id="places-problem" hidden></div>
+    <div class="actions"><button class="btn" type="button" id="places-close">Cancel</button><button class="btn primary" type="submit" id="places-save">Save</button></div>
   </form>
 </dialog>
 <dialog id="bill" aria-labelledby="bill-title">
@@ -213,11 +231,11 @@
     var bar = $('tenant-bar');
     bar.textContent = '';
     bar.hidden = !t;
-    document.title = (t ? t.name + ' \u00b7 ' : '') + 'eyetable admin';
+    document.title = (t ? t.label + ' \u00b7 ' : '') + 'eyetable admin';
     if (!t) return;
     bar.style.setProperty('--tenant', t.home ? '#334155' : TENANT_COLOURS[t.id % TENANT_COLOURS.length]);
     bar.appendChild(el('span', { text: 'Tenant' }));
-    bar.appendChild(el('b', { text: t.name }));
+    bar.appendChild(el('b', { text: t.label }));
     if (t.home) bar.appendChild(el('span', { class: 'home', text: 'Home', title: 'Your own organization\u2019s eyetable' }));
   }
 
@@ -259,9 +277,10 @@
   function loadTenants() {
     return Promise.all([api('/api/admin/tenants'), api('/api/admin/tokens')]).then(function (r) {
       data.tenants = r[0].tenants;
+      data.of = r[0].customers;
       renderTenants(r[0]);
       renderTokens(r[1]);
-      render();  // the people table offers a move once the tenants are known
+      render();  // the people table names their other tenants once those are known
     }, function (err) { say('err', err.message); });
   }
   function fill(box, titles, rows, none) {
@@ -271,48 +290,72 @@
   }
   function renderTenants(r) {
     $('tenants-card').hidden = false;
-    $('users-title').textContent = 'Users of ' + data.tenant.name;
-    fill($('tenants'), ['Tenant', 'Status', 'Users', 'Billing', 'Private addresses it may reach', ''], r.tenants.map(function (t) {
-      var here = t.id === data.tenant.id, path = '/api/admin/tenants/' + t.id, acts = [];
-      if (t.status === 'active' && !here) acts.push(button('Show', 'Show its people here, and its eyetable in Source management', function () { choose(t); }, 'primary'));
-      if (t.status === 'pending') {
-        acts.push(button('Set up', 'Make its database, logins and encryption key, and start its eyetable', function (b) {
-          act(b, function () { return put(path + '/create', {}, 'POST'); }, t.name + ' has its own eyetable now.'); }, 'primary'));
-      }
-      acts.push(button('Rename', 'Rename ' + t.name, function (b) {
-        var name = prompt('New name for ' + t.name, t.name);
-        if (name && name.trim() !== t.name) act(b, function () { return put(path, { name: name.trim() }); }, 'Renamed to ' + name.trim() + '.');
+    $('users-title').textContent = 'Users of ' + data.tenant.label;
+    var names = $('customer-names');
+    names.textContent = '';
+    r.customers.forEach(function (c) { names.appendChild(el('option', { value: c.name })); });
+    var rows = [];
+    r.customers.forEach(function (c) {
+      var its = r.tenants.filter(function (t) { return t.customer_id === c.id; }), at = '/api/admin/customers/' + c.id, acts = [];
+      acts.push(button('Add tenant', 'Add another tenant for ' + c.name, function () { $('new-tenant-of').value = c.name; $('new-tenant').focus(); }));
+      acts.push(button('Rename', 'Rename the customer ' + c.name, function (b) {
+        var name = prompt('New name for ' + c.name, c.name);
+        if (name && name.trim() !== c.name) act(b, function () { return put(at, { name: name.trim() }); }, 'Renamed to ' + name.trim() + '.');
       }));
-      if (t.billing) acts.push(button('Billing', 'What ' + t.name + ' is billed, and its notice period', function () { openBill(t); }));
-      if (!t.home && t.status !== 'pending') {
-        acts.push(button('Addresses', 'Which private addresses its sources may reach from this server', function (b) {
-          var a = prompt('Private addresses ' + t.name + '\u2019s sources may reach from this server, as host:port, separated by commas. ' +
-            'Empty: public addresses only.', t.allow.join(', '));
-          if (a !== null) act(b, function () { return put(path, { allow: a.split(',') }); }, 'Saved what ' + t.name + ' may reach.');
-        }));
-        acts.push(t.status === 'paused'
-          ? button('Resume', 'Let its people in again, and its schedules run', function (b) { act(b, function () { return put(path, { paused: false }); }, t.name + ' is running again.'); })
-          : button('Pause', 'Stop its sign-ins and loads; its data stays', function (b) {
-            if (!confirm('Pause ' + t.name + '? Nobody there can sign in and nothing loads until you resume it. Its data stays.')) return;
-            if (here) { try { sessionStorage.removeItem('eyetable.tenant'); } catch (e) {} }
-            act(b, function () { return put(path, { paused: true }); }, t.name + ' is paused.');
-          }, 'danger'));
-      }
-      if (t.status === 'pending') {
-        acts.push(button('Remove', 'Take it off the list', function (b) {
-          if (confirm('Take ' + t.name + ' off the list?')) act(b, function () { return api(path, { method: 'DELETE' }); }, 'Removed ' + t.name + '.');
-        }, 'danger'));
-      }
-      var status = t.status === 'paused' ? 'Paused' : t.status === 'pending' ? 'Not set up' : t.running ? 'Running' : 'Couldn\u2019t start: see the server\u2019s log';
-      return el('tr', null, [el('td', null, [el('span', { text: t.name }), here ? el('span', { class: 'on-tag', text: 'Shown' }) : null]),
-        el('td', { text: status + (t.home ? ' (home)' : '') }), el('td', { text: String(t.users) }), billCell(t),
-        el('td', { class: 'mono', text: t.home ? 'Any' : t.allow.join(', ') || 'None' }), el('td', null, [el('div', { class: 'actions' }, acts)])]);
-    }), 'No tenants yet.');
+      if (c.billing) acts.push(button('Billing', 'What ' + c.name + ' is billed, and its notice period', function () { openBill(c); }));
+      if (!its.length) acts.push(button('Remove', 'Take this customer off the list', function (b) {
+        if (confirm('Take ' + c.name + ' off the list?')) act(b, function () { return api(at, { method: 'DELETE' }); }, 'Removed ' + c.name + '.');
+      }, 'danger'));
+      var bill = billCell(c);
+      bill.setAttribute('colspan', '3');
+      rows.push(el('tr', { class: 'cust' }, [el('td', null, [el('b', { text: c.name })]), bill, el('td', null, [el('div', { class: 'actions' }, acts)])]));
+      its.forEach(function (t) { rows.push(tenantRow(t)); });
+    });
+    fill($('tenants'), ['Customer and tenants', 'Status', 'Users', 'Private addresses it may reach', ''], rows, 'No tenants yet.');
   }
-  // What a tenant is billed (billing.py): its own figures, which only this page changes.
+  function tenantRow(t) {
+    var here = t.id === data.tenant.id, path = '/api/admin/tenants/' + t.id, acts = [];
+    if (t.status === 'active' && !here) acts.push(button('Show', 'Show its people here, and its eyetable in Source management', function () { choose(t); }, 'primary'));
+    if (t.status === 'pending') {
+      acts.push(button('Set up', 'Make its database, logins and encryption key, and start its eyetable', function (b) {
+        act(b, function () { return put(path + '/create', {}, 'POST'); }, t.label + ' has its own eyetable now.'); }, 'primary'));
+    }
+    acts.push(button('Rename', 'Rename ' + t.label, function (b) {
+      var name = prompt('New name for ' + t.label, t.name);
+      if (name && name.trim() !== t.name) act(b, function () { return put(path, { name: name.trim() }); }, 'Renamed to ' + name.trim() + '.');
+    }));
+    if (!t.home) acts.push(button('Customer', 'Say which customer this tenant is', function (b) {
+      var whose = prompt('Which customer is ' + t.label + '? A new name is a new customer. Its people and data stay as they are.', t.customer);
+      if (whose && whose.trim() !== t.customer) act(b, function () { return put(path, { customer: whose.trim() }); }, t.name + ' is ' + whose.trim() + '\u2019s now.');
+    }));
+    if (!t.home && t.status !== 'pending') {
+      acts.push(button('Addresses', 'Which private addresses its sources may reach from this server', function (b) {
+        var a = prompt('Private addresses ' + t.label + '\u2019s sources may reach from this server, as host:port, separated by commas. ' +
+          'Empty: public addresses only.', t.allow.join(', '));
+        if (a !== null) act(b, function () { return put(path, { allow: a.split(',') }); }, 'Saved what ' + t.label + ' may reach.');
+      }));
+      acts.push(t.status === 'paused'
+        ? button('Resume', 'Let its people in again, and its schedules run', function (b) { act(b, function () { return put(path, { paused: false }); }, t.label + ' is running again.'); })
+        : button('Pause', 'Stop its sign-ins and loads; its data stays', function (b) {
+          if (!confirm('Pause ' + t.label + '? Nobody there can sign in and nothing loads until you resume it. Its data stays.')) return;
+          if (here) { try { sessionStorage.removeItem('eyetable.tenant'); } catch (e) {} }
+          act(b, function () { return put(path, { paused: true }); }, t.label + ' is paused.');
+        }, 'danger'));
+    }
+    if (t.status === 'pending') {
+      acts.push(button('Remove', 'Take it off the list', function (b) {
+        if (confirm('Take ' + t.label + ' off the list?')) act(b, function () { return api(path, { method: 'DELETE' }); }, 'Removed ' + t.label + '.');
+      }, 'danger'));
+    }
+    var status = t.status === 'paused' ? 'Paused' : t.status === 'pending' ? 'Not set up' : t.running ? 'Running' : 'Couldn\u2019t start: see the server\u2019s log';
+    return el('tr', { class: 'of' }, [el('td', null, [el('span', { text: t.name }), here ? el('span', { class: 'on-tag', text: 'Shown' }) : null]),
+      el('td', { text: status + (t.home ? ' (home)' : '') }), el('td', { text: String(t.users) }),
+      el('td', { class: 'mono', text: t.home ? 'Any' : t.allow.join(', ') || 'None' }), el('td', null, [el('div', { class: 'actions' }, acts)])]);
+  }
+  // What a customer is billed, for all its tenants (billing.py): its own figures, which only this page changes.
   function dollars(n) { return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: n % 1 ? 2 : 0 }); }
-  function billCell(t) {
-    var b = t.billing, m = b && b.months[0];
+  function billCell(c) {
+    var b = c.billing, m = b && b.months[0];
     if (!b) return el('td', { class: 'muted', text: 'Not billed' });
     return el('td', null, [el('div', { text: m ? dollars(m.total) + ' for ' + m.month : dollars(b.base) + ' a month' }),
       m ? el('div', { class: 'hint', text: m.sources + ' source' + (m.sources === 1 ? '' : 's') + ', ' + b.included + ' included' }) : null,
@@ -335,7 +378,7 @@
     e.preventDefault();
     var t = billOf, save = $('bill-save');
     save.disabled = true;
-    put('/api/admin/tenants/' + t.id + '/billing', { base: $('bill-base').value, included: Number($('bill-included').value), extra: $('bill-extra').value,
+    put('/api/admin/customers/' + t.id + '/billing', { base: $('bill-base').value, included: Number($('bill-included').value), extra: $('bill-extra').value,
       notice_days: Number($('bill-notice').value) }).then(function (r) {
       save.disabled = false;
       $('bill').close();
@@ -346,7 +389,7 @@
 
   function renderTokens(tokens) {
     $('tokens-card').hidden = false;
-    $('tokens-title').textContent = 'API tokens of ' + data.tenant.name;
+    $('tokens-title').textContent = 'API tokens of ' + data.tenant.label;
     fill($('tokens'), ['For', 'Role', 'Made', ''], tokens.map(function (t) {
       return el('tr', null, [el('td', { text: t.name }), el('td', { text: data.role_names[t.role] }),
         el('td', { text: when(t.created_at) + (t.created_by ? ' by ' + t.created_by : '') }),
@@ -357,9 +400,10 @@
   }
   $('add-tenant').addEventListener('submit', function (e) {
     e.preventDefault();
-    var name = $('new-tenant').value.trim(), b = e.submitter || $('add-tenant').querySelector('button');
-    if (!confirm('Add ' + name + '? This makes a database of its own for it.')) return;
-    act(b, function () { return put('/api/admin/tenants', { name: name }, 'POST').then(function () { $('new-tenant').value = ''; }).then(function () { b.disabled = false; }); }, name + ' has its own eyetable now. Show it to invite its people.');
+    var name = $('new-tenant').value.trim(), whose = $('new-tenant-of').value.trim(), full = whose + ' \u00b7 ' + name, b = e.submitter || $('add-tenant').querySelector('button');
+    var known = data.of.some(function (c) { return c.name.toLowerCase() === whose.toLowerCase(); });
+    if (!confirm('Add ' + full + '?' + (known ? '' : ' ' + whose + ' is a new customer.') + ' This makes a database of its own for it.')) return;
+    act(b, function () { return put('/api/admin/tenants', { name: name, customer: whose }, 'POST').then(function () { $('new-tenant').value = $('new-tenant-of').value = ''; }).then(function () { b.disabled = false; }); }, full + ' has its own eyetable now. Show it to add its people.');
   });
   $('add-token').addEventListener('submit', function (e) {
     e.preventDefault();
@@ -453,22 +497,53 @@
     });
   }
 
-  // A person belongs to one tenant; this puts them in another.
-  function move(u) {
-    var others = (data.tenants || []).filter(function (t) { return t.id !== data.tenant.id; });
-    if (!others.length || u.role === 'admin') return null;
-    var pick = el('select', { 'aria-label': 'Move ' + u.email + ' to another tenant' }, [el('option', { value: '', text: 'Move to\u2026' })].concat(
-      others.map(function (t) { return el('option', { value: String(t.id), text: t.name }); })));
-    pick.addEventListener('change', function () {
-      var to = pick.options[pick.selectedIndex].text;
-      if (!confirm('Move ' + u.email + ' to ' + to + '? They lose access to ' + data.tenant.name + ', and see nothing in ' + to + ' until you choose what.')) { pick.value = ''; return; }
-      act(pick, function () { return put('/api/admin/users/' + encodeURIComponent(u.email) + '/tenant', { tenant_id: Number(pick.value) }); }, u.email + ' belongs to ' + to + ' now.');
-    });
-    return pick;
+  // The tenants someone has been given, and changing them (a super admin has them all).
+  function theirs(u) {
+    var has = (data.members || {})[u.email] || {};
+    return (data.tenants || []).filter(function (t) { return has[t.id]; });
   }
+  function placesCell(u) {
+    if (u.role === 'admin') return el('td', null, [el('span', { class: 'all', text: 'All tenants' })]);
+    var change = button('Change', 'Choose which tenants ' + u.email + ' has', function () { openPlaces(u); });
+    change.className = 'link';
+    change.setAttribute('aria-label', 'Change which tenants ' + u.email + ' has');
+    return el('td', null, [theirs(u).map(function (t) { return t.label; }).join(', ') + ' ', data.tenants ? change : null]);
+  }
+  function openPlaces(u) {
+    var has = data.members[u.email] || {}, list = $('places-list'), rows = [];
+    $('places-title').textContent = 'Which tenants does ' + u.email + ' have?';
+    $('places-problem').hidden = true;
+    list.textContent = '';
+    data.tenants.forEach(function (t) {
+      var box = el('input', { type: 'checkbox' }), role = el('select', { 'aria-label': 'Role in ' + t.label }, data.roles.filter(function (r) { return r !== 'admin'; })
+        .map(function (r) { return el('option', { value: r, text: data.role_names[r] || r }); }));
+      box.checked = !!has[t.id];
+      role.value = has[t.id] || 'reader';
+      role.disabled = !box.checked;
+      box.addEventListener('change', function () { role.disabled = !box.checked; });
+      rows.push({ id: t.id, box: box, role: role });
+      list.appendChild(el('div', null, [el('label', null, [box, t.label]), role]));
+    });
+    $('places-form').onsubmit = function (e) {
+      e.preventDefault();
+      var picked = rows.filter(function (r) { return r.box.checked; }).map(function (r) { return { tenant_id: r.id, role: r.role.value }; });
+      var problem = $('places-problem'), now = picked.map(function (p) { return p.tenant_id; });
+      // someone who saw everything because of their role: what they see next has to be chosen there
+      var less = data.tenants.filter(function (t) { return has[t.id] === 'power' && picked.some(function (p) { return p.tenant_id === t.id && p.role !== 'power'; }); });
+      $('places-save').disabled = true;
+      put('/api/admin/users/' + encodeURIComponent(u.email) + '/tenants', { tenants: picked }).then(function () {
+        $('places').close();
+        var fresh = data.tenants.filter(function (t) { return now.indexOf(t.id) >= 0 && !has[t.id] && picked.some(function (p) { return p.tenant_id === t.id && p.role !== 'power'; }); }).concat(less);
+        say('ok', 'Saved ' + u.email + '\u2019s tenants.' + (fresh.length ? ' Now choose what they see in ' + fresh.map(function (t) { return t.label; }).join(', ') + '.' : ''));
+        return load();
+      }, function (err) { problem.textContent = err.message; problem.hidden = false; }).then(function () { $('places-save').disabled = false; });
+    };
+    $('places').showModal();
+  }
+  $('places-close').addEventListener('click', function () { $('places').close(); });
 
   function render() {
-    var head = el('tr', null, ['Email', 'Role', 'Sees', data.tenant ? null : 'Customers', 'Password', 'Last sign-in', ''].filter(function (h) { return h !== null; }).map(function (h) { return el('th', { text: h }); }));
+    var head = el('tr', null, ['Email', data.tenant ? 'Role here' : 'Role', 'Sees', data.tenant ? 'Tenants' : 'Customers', 'Password', 'Last sign-in', ''].filter(function (h) { return h !== null; }).map(function (h) { return el('th', { text: h }); }));
     var rows = data.users.map(function (u) {
       var role = el('select', { 'aria-label': 'Role of ' + u.email }, data.roles.map(function (r) {
         return el('option', { value: r, text: data.role_names[r] || r, title: data.role_what[r] || '' });
@@ -510,7 +585,7 @@
       }
       // one click to disable for now (role and customers kept), one to enable again
       var toggle = el('button', { class: 'btn', type: 'button', text: u.disabled ? 'Enable' : 'Disable',
-        title: u.disabled ? 'Let ' + u.email + ' sign in again' : 'Stop ' + u.email + ' signing in for now (their role and customers are kept)' });
+        title: u.disabled ? 'Let ' + u.email + ' sign in again' : 'Stop ' + u.email + ' signing in for now' + (data.tenant ? ', to any tenant' : '') + ' (their role and ' + (data.tenant ? 'tenants' : 'customers') + ' are kept)' });
       toggle.addEventListener('click', function () {
         toggle.disabled = true;
         api('/api/admin/users/' + encodeURIComponent(u.email) + '/disabled', { method: 'PUT', headers: JSON_HEADERS,
@@ -535,17 +610,18 @@
         : ['None', 'No password: they sign in with Google or Microsoft (Reset password gives them one)'];
       var remove = el('button', { class: 'btn danger', type: 'button', text: 'Remove' });
       remove.addEventListener('click', function () {
-        if (!confirm('Remove ' + u.email + '? They can no longer sign in.')) return;
+        var others = theirs(u).length > 1;
+        if (!confirm(others ? 'Take ' + data.tenant.label + ' away from ' + u.email + '? They keep their other tenants.' : 'Remove ' + u.email + '? They can no longer sign in.')) return;
         api('/api/admin/users/' + encodeURIComponent(u.email), { method: 'DELETE' })
           .then(function () { say('ok', 'Removed ' + u.email + '.'); return load(); }, function (err) { say('err', err.message); });
       });
       var emailCell = el('td', null, [el('span', { class: 'mono', text: u.email })]);
       if (u.disabled) emailCell.appendChild(el('span', { class: 'off-tag', text: 'Disabled' }));
       return el('tr', { class: u.disabled ? 'off' : '' }, [
-        emailCell, el('td', null, [role]), seesCell, data.tenant ? null : custCell,
+        emailCell, el('td', null, [role]), seesCell, data.tenant ? placesCell(u) : custCell,
         el('td', { class: 'pw' + (u.password === 'none' ? ' muted' : ''), text: pw[0], title: pw[1] }),
         el('td', { text: when(u.last_sign_in_at) + (u.last_provider ? ' (' + u.last_provider + ')' : '') }),
-        el('td', null, [el('div', { class: 'actions' }, [save, move(u), reset, toggle, remove])])
+        el('td', null, [el('div', { class: 'actions' }, [save, reset, toggle, remove])])
       ]);
     });
     $('untagged').hidden = !data.untagged.length;
@@ -592,7 +668,8 @@
       .then(function (u) {
         $('new-email').value = '';
         var lead = 'Added ' + email + ', who sees ' + u.sees + (data.tenant ? '.' : '. Tick their customers below, then Save.');
-        if (u.invitation) sayTemporary(lead, email, u.invitation); else say('ok', lead);
+        if (u.invitation && u.invitation.already) say('ok', lead + ' They already sign in to another tenant, so no email was sent: they switch to this one at the top of the page.');
+        else if (u.invitation) sayTemporary(lead, email, u.invitation); else say('ok', lead);
         return load();
       },
             function (err) { say('err', err.message); });

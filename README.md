@@ -2103,15 +2103,16 @@ or a Microsoft ID token), and `GET /api/session` (who you are).
 
 ### Tenants
 
-One server can serve several organizations. Each tenant gets an eyetable of its
-own: its own database, database logins, encryption key, sources, schedules, load
+One server can serve several customers, and a customer can have several tenants,
+such as Dev, Test and Prod. Each tenant gets an eyetable of its own: its own database, database logins, encryption key, sources, schedules, load
 queue, jump boxes and people. Your own organization is the **home** tenant, and
 its data stays exactly where it is.
 
-**Who gets where.** A person belongs to one tenant and always lands there,
-whatever they ask for. A super admin belongs to none: they pick a tenant with
-**Switch tenant**, and each browser tab can show a different one. People see only
-their own tenant's name, never who else is on the server.
+**Who gets where.** People are given tenants one by one, with a role in each: a
+developer in Dev can be read-only in Prod. Being given one of a customer's tenants
+says nothing about its others, not even that they exist. Someone with several picks
+one with **Switch tenant**, and each browser tab can show a different one. A super
+admin has them all.
 
 **Which one you're in** shows in a coloured bar across the top of every page,
 which stays there as you scroll, and in the browser tab's title. The home tenant's
@@ -2125,18 +2126,25 @@ repeat, so go by the name). A server without tenants has no bar.
 2. Run `scripts/setup-postgres.ps1` as an administrator, and stop eyetable.
 3. Run `eyetable tenants setup --name "Your organization"`. It lists what will
    change and asks first. Then it makes the shared directory (a small database of
-   tenants and people), copies your users there, and turns each customer into a
-   tenant that isn't set up yet.
+   customers, tenants and people), copies your users there, and gives each customer a
+   tenant named Prod that isn't set up yet.
 4. Start eyetable.
 
-Someone who was in one customer moves to that tenant, and can't use eyetable
-until it's set up. Someone in several stays in the home tenant, and is listed so
-you can choose: `eyetable tenants move ann@example.com "Acme"`.
+Everyone is given the tenants of the customers they were in, and can use each once
+it's set up. What they see there is chosen afresh. Someone in no customer stays in the
+home tenant.
 
-**Adding a tenant.** On the admin page, **Add tenant** (or **Set up**, for one on
-the list) makes everything in one step and starts it. **Show** it, then add its
-people below, each with a role and the tags they see. From the command line it's
-`eyetable tenants add "Acme"`, and `eyetable users add … --tenant "Acme"`.
+**Adding a tenant.** On the admin page, pick the customer (or type a new one), name
+the tenant, and **Add tenant** makes everything in one step and starts it. **Set up**
+does the same for one on the list. **Customer** says which customer an existing tenant
+is. From the command line: `eyetable tenants add Dev --customer "Acme"`.
+
+**Giving people tenants.** **Show** a tenant and add its people below, each with a role
+and the tags they see. **Change**, under **Tenants**, ticks all of someone's tenants
+in one place. Someone who already signs in to another tenant keeps their password.
+**Remove** takes away the tenant shown, and removes them altogether if it was their only
+one. **Disable** stops them signing in to any. From the command line:
+`eyetable users add ann@example.com --tenant "Acme / Dev"`.
 
 **Pausing a tenant** stops its sign-ins, webhooks and schedules at once. A load
 that's already running finishes. Its data stays, and **Resume** brings it back.
@@ -2148,25 +2156,28 @@ only as a hash. `EYETABLE_API_TOKEN` and `EYETABLE_HOOK_KEY` still work, for the
 home tenant; with the first, the header `X-Eyetable-Tenant: <id>` picks another.
 A tenant's published models have `/t/<code>` before their address.
 
-**Billing.** Each tenant but the home one has a monthly base price that includes
-some sources, and a price for each source over that: $2,500, 3 and $100 unless you
+**Billing.** Each customer has one bill for all its tenants: a monthly base price that
+includes some sources, and a price for each source over that: $2,500, 3 and $100 unless you
 change them. On the admin page, **Billing** changes any of them for one customer,
 at any time.
 
-* **A source is a system**, however many tables come from it: each database and
-  each API is one, all their Google Sheets together are one, and so are their Excel
+* **A source is a system**, however many tables come from it, and one that two of the
+  customer's tenants connect to counts once. Its dev and prod databases are two. Each
+  database and each API is one, all their Google Sheets together are one, and so are their Excel
   files online and the files they upload.
 * **A month counts the most sources connected at once** during it, and is billed
   whole. New prices count for all of the current month; months that are over keep
   the prices they had.
-* The tenant's power users see their plan, what's counted and each month's total
-  under **Billing and your account**, in Load queue. Nobody else there does.
+* The customer's power users see their plan, what's counted and each month's total
+  under **Billing and your account**, in Load queue. As it covers every tenant, that
+  takes being a power user in all of them. Nobody else there sees it.
 * eyetable works out the figures. It doesn't send invoices or take payments.
 
-**Cancelling.** The customer does it: one of their own power users, signed in,
-presses **Cancel the account**. A super admin or a script can't do it for them. It
-keeps working for the notice period (30 days unless you change it for them), and
-they can take it back until the last day. Then it's paused, with its data kept.
+**Cancelling.** The customer does it: one of the power users who sees the bill, signed
+in, presses **Cancel the account**, which ends all of the customer's tenants. A super
+admin or a script can't do it for them. Everything keeps working for the notice period
+(30 days unless you change it for them), and they can take it back until the last day.
+Then the tenants are paused, with their data kept.
 Super admins are emailed, if email is set up, and the admin page shows the last
 day. To end one sooner, pause it; to bring one back, resume it.
 

@@ -17,6 +17,7 @@ from eyetable.credentials import OWN_SETTINGS
 from eyetable.signin import Person, SignIn
 from eyetable.store import CoreStore
 from eyetable.users import Directory
+from test_tenants import upgraded
 
 PG = os.environ.get("EYETABLE_TEST_PG_URL")
 pytestmark = pytest.mark.skipif(not PG, reason="EYETABLE_TEST_PG_URL is not set")
@@ -81,17 +82,18 @@ def test_from_one_organization_to_several(tmp_path, monkeypatch):
                 os.environ.update(before)
 
     r = eyetable("tenants", "setup", "--name", "Home Co", input="n\n")
-    assert r.exit_code == 1 and "choose one" in r.output and "CONTROL" not in env.read_text(), r.output
+    assert r.exit_code == 1 and "moves to Red Co, Blue Co" in " ".join(r.output.split()) and "CONTROL" not in env.read_text(), r.output
     r = eyetable("tenants", "setup", "--name", "Home Co", input="y\n")
     assert r.exit_code == 0, r.output
     line = next(x for x in env.read_text().splitlines() if x.startswith("EYETABLE_CONTROL_DATABASE_URL="))
     control = Control(line.split("=", 1)[1], KEY)
-    ids = {t["name"]: t["id"] for t in control.list_tenants()}
-    assert control.place_of("ted@home.co") == ("admin", None) and control.place_of("only@red.co") == ("power", ids["Red Co"])
-    assert {control.place_of(e)[1] for e in ("both@x.co", "none@home.co")} == {ids["Home Co"]}
+    ids = {t["customer"]: t["id"] for t in control.list_tenants()}
+    assert [t["label"] for t in control.list_tenants()] == ["Home Co", "Blue Co \u00b7 Prod", "Red Co \u00b7 Prod"]
+    assert control.account("ted@home.co") == "admin" and control.roles_of("only@red.co") == {ids["Red Co"]: "power"}
+    assert control.roles_of("both@x.co") == {ids["Red Co"]: "operator", ids["Blue Co"]: "operator"} and control.roles_of("none@home.co") == {ids["Home Co"]: "reader"}
     assert control.get_password("only@red.co")["password_hash"] == "a-hash"
     assert eyetable("tenants", "setup", "--name", "Home Co", "--yes").exit_code != 0  # once
-    for name in ("red co", "Blue Co"):
+    for name in ("red co", "Blue Co / Prod"):
         r = eyetable("tenants", "add", name)
         assert r.exit_code == 0, r.output
     assert eyetable("tenants", "add", "Red Co").exit_code != 0
@@ -155,8 +157,9 @@ def test_from_one_organization_to_several(tmp_path, monkeypatch):
         assert "Blue" not in ask("only@red.co", "SELECT * FROM pg_database").text
 
         # added on the page
-        r = c.post("/api/admin/tenants", headers=h("ted@home.co"), json={"name": "Green Co"})
-        assert r.status_code == 200 and r.json()["running"], r.text
+        r = c.post("/api/admin/tenants", headers=h("ted@home.co"), json={"name": "Dev", "customer": "Red Co"})
+        assert r.status_code == 200 and r.json()["running"] and r.json()["label"] == "Red Co \u00b7 Dev", r.text
+        assert c.get("/api/sources", headers={**h("only@red.co"), "X-Eyetable-Tenant": str(r.json()["id"])}).status_code == 403  # not given it
         green = {**h("ted@home.co"), "X-Eyetable-Tenant": str(r.json()["id"])}
         assert c.get("/api/sources", headers=green).json() == []
         # a view saved from the query window lands in the tenant's own database
@@ -169,6 +172,15 @@ def test_from_one_organization_to_several(tmp_path, monkeypatch):
     # replacing the server's key covers the directory: the tenants' logins still open, with only the new key
     assert vault.rotate(control, f"{NEW_KEY},{KEY}", force=True) >= 10
     assert Control(line.split("=", 1)[1], NEW_KEY).open_tenant(ids["Red Co"])[0] == logins["Red Co"]
+
+
+def test_a_directory_from_before_customers_had_tenants():
+    clear()
+    run(PG, "CREATE DATABASE eyetable_control")
+    control = upgraded(shows(PG, ("database", "eyetable_control")))
+    control.add_tenant("Dev", customer="Another")  # two customers may both have a Dev
+    control.db.dispose()
+    clear()
 
 
 def test_a_failure_leaves_nothing_behind():
