@@ -107,7 +107,7 @@ def server(settings: Settings, token: str, signin: Callable[[], SignIn], mailer:
         store.network.guard = Guard(row["allow"])
         store.init()
         # Its environment is its own key and nothing else: a source can't use ${NAME} to read the server's settings
-        engine = Engine(store, environ={KEY_SETTING: key or ""}, scan_keys="background", server_files=False)
+        engine = Engine(store, environ={KEY_SETTING: key or ""}, scan_keys="background", server_files=row["folders"])
         prefix = f"tenant {row['label']}: "
         return one(store, engine, token, own, keys=key, reader_url=logins["reader"], limited_url=logins["limited"],
                    author_url=logins["author"], views_schema=provision.VIEWS_SCHEMA, mailer=mailer, shared=shared,

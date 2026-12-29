@@ -199,3 +199,79 @@ def test_a_failure_leaves_nothing_behind():
     assert run(PG, "SELECT rolname FROM pg_roles WHERE rolname ~ '^eyetable_t7'") == []
     assert run(PG, "SELECT datname FROM pg_database WHERE datname = 'eyetable_t7'") == []
     clear()
+
+
+def test_promoting_between_real_databases(monkeypatch):
+    """Views, database sources and types as Postgres has them: from one tenant's database to another's."""
+    clear()
+    for name in OWN_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    home, prov = shows(PG, ("username", "et_home"), ("password", "x"), ("database", "et_home")), shows(PG, ("username", "et_provision"), ("password", "x"))
+    for sql in ("CREATE ROLE et_home LOGIN PASSWORD 'x'", "CREATE DATABASE et_home OWNER et_home", "CREATE ROLE et_provision LOGIN CREATEDB CREATEROLE PASSWORD 'x'"):
+        run(PG, sql)
+    # two stages' own databases, one a column behind
+    run(home, "CREATE SCHEMA dev_erp"), run(home, "CREATE SCHEMA test_erp")
+    run(home, "CREATE TABLE dev_erp.orders (id int PRIMARY KEY, what text, price numeric(10,2))"), run(home, "INSERT INTO dev_erp.orders VALUES (1, 'dev', 1.5)")
+    run(home, "CREATE TABLE test_erp.orders (id int PRIMARY KEY, what text)"), run(home, "INSERT INTO test_erp.orders VALUES (1, 'test')")
+    url = provision.create_control(prov)
+    monkeypatch.setenv("EYETABLE_SECRET_KEY", KEY), monkeypatch.setenv("EYETABLE_CONTROL_DATABASE_URL", url), monkeypatch.setenv("EYETABLE_PROVISION_DATABASE_URL", prov)
+    control = Control(url, KEY)
+    control.init()
+    control.add_tenant("Home Co", home=True)
+    door = serving.server(Settings(home, "eyetable", "eyetable_raw"), TOKEN, lambda: SignIn(TOKEN), None, {"requests_per_minute": 100_000}, lambda text: None)
+    try:
+        dev, test = (door.tenants.add(n, "Acme")["id"] for n in ("Dev", "Test"))
+        address = f"{sa.make_url(PG).host}:{sa.make_url(PG).port or 5432}"
+        for t in (dev, test):
+            door.tenants.change(t, None, None, [address])
+        door.tenants.sync()
+        c = TestClient(door)
+        h = lambda t: {"Authorization": f"Bearer {TOKEN}", "X-Eyetable-Tenant": str(t)}  # noqa: E731
+
+        def ok(method, path, t, **body):
+            r = c.request(method, path, headers=h(t), **({"json": body} if body else {}))
+            assert r.status_code < 300, (path, r.text)
+            return r.json()
+
+        ok("PUT", f"/api/admin/customers/{control.find_customer('Acme')['id']}/path", dev, tenants=[dev, test])
+        engine = door.tenants.app(dev).state.engine
+        engine.load_db_objects(home, [{"schema": "dev_erp", "name": "orders", "kind": "table", "source": "orders"}])
+        ok("PUT", "/api/tables/orders__data/key", dev, columns=["id"])
+        ok("POST", "/api/objects", dev, name="b_orders", sql="SELECT id, what, price FROM orders")
+        ok("POST", "/api/objects", dev, name="a_orders", sql="SELECT count(*) AS n FROM eyetable_views.b_orders")  # by name, before the one it reads
+        ok("POST", "/api/models", dev, name="orders", sql="SELECT * FROM eyetable_views.b_orders")
+
+        p = ok("GET", "/api/promotion", dev)
+        items = {i["id"]: i for i in p["items"]}
+        assert not items["source:orders"]["ready"] and items["view:a_orders"]["needs"] == ["view:b_orders"] and items["model:orders"]["needs"] == ["view:b_orders"]
+        assert items["view:b_orders"]["needs"] == ["source:orders"]
+        bad = c.put("/api/promotion/places/orders", headers=h(dev), json={"tenant_id": test, "connection": home, "schema": "nowhere"})
+        assert bad.status_code == 400 and "nothing was changed" in bad.text
+        ok("PUT", "/api/promotion/places/orders", dev, tenant_id=test, connection=home, schema="test_erp")
+        p = ok("GET", "/api/promotion", dev)
+        r = ok("POST", "/api/promotion", dev, items=[i["id"] for i in p["items"]], seen=p["seen"], load=True)
+        results = {x["id"]: x for x in r["results"]}
+        assert {x["status"] for x in r["results"]} == {"done"}, r
+        assert "no column price" in str(results["source:orders"]["issues"])  # that database is behind: said before the load is
+        queue = door.tenants.app(test).state.load_queue
+        assert queue.wait(queue.list()[0]["id"], 30)["status"] == "succeeded"
+        rows = ok("POST", "/api/query", test, sql="SELECT * FROM eyetable_views.b_orders")["rows"]
+        assert rows == [[1, "test", None]] or rows == [{"id": 1, "what": "test", "price": None}], rows
+        assert ok("POST", "/api/query", test, sql="SELECT * FROM eyetable_views.a_orders")["rows"]
+        again = {i["id"]: i for i in ok("GET", "/api/promotion", dev)["items"]}
+        assert {i["state"] for i in again.values()} == {"same"}, [(i["id"], i["changes"]) for i in again.values()]
+        before = run(control.open_tenant(test)[0]["main"], "SELECT * FROM eyetable_raw.orders__data")
+        # a column that has to be wider, while a view uses it: the rest goes, and it's said
+        run(home, "ALTER TABLE dev_erp.orders ALTER COLUMN id TYPE text"), run(home, "ALTER TABLE dev_erp.orders ADD COLUMN note text")
+        run(control.open_tenant(dev)[0]["main"], "ALTER TABLE eyetable_raw.orders__data ADD COLUMN note text")
+        run(control.open_tenant(test)[0]["main"], "ALTER TABLE eyetable_raw.orders__data ADD COLUMN mine text")
+        p = ok("GET", "/api/promotion", dev)
+        item = next(i for i in p["items"] if i["id"] == "source:orders")
+        assert any("note (text)" in x for x in item["changes"]) and "mine in Test" in str(item["issues"])
+        r = ok("POST", "/api/promotion", dev, items=["source:orders"], seen=p["seen"])
+        after = run(control.open_tenant(test)[0]["main"], "SELECT * FROM eyetable_raw.orders__data")
+        assert r["results"][0]["status"] == "done" and [a[:4] for a in after] == [b[:4] for b in before]
+    finally:
+        door.tenants.stop()
+        for app in door.tenants.apps():
+            app.state.store.db.dispose()

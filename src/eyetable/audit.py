@@ -66,7 +66,8 @@ def _settings(b: dict) -> str:
 def _tenant(p: dict, b: dict) -> str:
     did = ([f"gave it to {b['customer']}"] if b.get("customer") else []) + ([f"renamed it {b['name']}"] if b.get("name") else []) + (
         ["paused it" if b["paused"] else "resumed it"] if b.get("paused") is not None else []) + (
-        [f"let its sources reach {_names(b['allow'])}"] if b.get("allow") is not None else [])
+        [f"let its sources reach {_names(b['allow'])}"] if b.get("allow") is not None else []) + (
+        [f"let its file sources read {_names(b['folders'])}"] if b.get("folders") is not None else [])
     return f"Changed tenant {p['tenant_id']}: {_names(did)}"
 
 
@@ -104,6 +105,10 @@ CHANGES: dict[tuple[str, str], Callable[[dict, dict], str]] = {
     ("PUT", "/api/admin/customers/{customer_id}/billing"): _billing,
     ("POST", "/api/billing/cancel"): lambda p, b: "Cancelled the account",
     ("POST", "/api/billing/keep"): lambda p, b: "Took back the cancellation of the account",
+    ("PUT", "/api/admin/customers/{customer_id}/path"): lambda p, b: f"Set the promotion path of customer {p['customer_id']} to tenants "
+        + (" \u2192 ".join(map(str, b.get("tenants") or [])) or "none"),
+    ("POST", "/api/promotion"): lambda p, b: f"Promoted to the next tenant: {_names(b.get('items'))}",
+    ("PUT", "/api/promotion/places/{name}"): lambda p, b: f"Set where {p['name']} reads in tenant {b.get('tenant_id')}",
     ("DELETE", "/api/admin/tenants/{tenant_id}"): lambda p, b: f"Removed tenant {p['tenant_id']}",
     ("POST", "/api/admin/tokens"): lambda p, b: f"Made the API token {b.get('name')} ({_role(b.get('role', 'power'))})",
     ("DELETE", "/api/admin/tokens/{token_id}"): lambda p, b: f"Removed API token {p['token_id']}",

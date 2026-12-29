@@ -90,6 +90,8 @@ class Control(PeopleTables):
             sa.Column("logins", sa.JSON(none_as_null=True)),  # {"main", "reader", "limited", "author"}: encrypted URLs
             sa.Column("secret_key", sa.Text),  # what its stored secrets are encrypted with, itself encrypted
             sa.Column("allow", sa.JSON(none_as_null=True)),  # private "host:port"s its sources may reach (network.Guard)
+            sa.Column("folders", sa.JSON(none_as_null=True)),  # folders on the server its file sources may read (filesets.py)
+            sa.Column("next_id", sa.Integer),  # the tenant this one is promoted to (promote.py): the same customer's
             sa.Column("created_at", UTCDateTime(), nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
@@ -145,6 +147,11 @@ class Control(PeopleTables):
             self.metadata.create_all(conn)
             if older:
                 self._upgrade(conn)
+            if there.has_table("tenants"):
+                have = {c["name"] for c in sa.inspect(conn).get_columns("tenants")}
+                for name, kind in (("folders", "JSON"), ("next_id", "INTEGER")):  # added later
+                    if name not in have:
+                        conn.exec_driver_sql(f"ALTER TABLE tenants ADD COLUMN {name} {kind}")
 
     def _upgrade(self, conn: sa.Connection) -> None:
         """A directory from before customers had tenants: each tenant gets a customer of its own, with the
@@ -186,8 +193,8 @@ class Control(PeopleTables):
             rows = conn.execute(sa.select(self.tenants, c.name.label("customer")).join(self.customers, c.id == t.customer_id)
                                 .order_by(t.home.desc(), c.name, t.name)).mappings().all()
             counts = dict(conn.execute(sa.select(m.tenant_id, sa.func.count()).group_by(m.tenant_id)).all())
-        return [{**{k: r[k] for k in ("id", "code", "name", "customer_id", "customer", "home", "status", "created_at", "updated_at")},
-                 "label": label(r["customer"], r["name"]), "allow": r["allow"] or [], "users": counts.get(r["id"], 0)} for r in rows]
+        return [{**{k: r[k] for k in ("id", "code", "name", "customer_id", "customer", "home", "status", "next_id", "created_at", "updated_at")},
+                 "label": label(r["customer"], r["name"]), "allow": r["allow"] or [], "folders": r["folders"] or [], "users": counts.get(r["id"], 0)} for r in rows]
 
     def find_tenant(self, said: str) -> dict[str, Any] | None:
         """The tenant someone means: its id, "Acme / Prod", "Prod" if only one has that name, or "Acme" if it has only one."""
@@ -250,6 +257,8 @@ class Control(PeopleTables):
         known = self.find_customer(customer)
         if known:
             self._name(t["name"], known["id"], tenant_id)
+        if not known or known["id"] != t["customer_id"]:  # a path is one customer's
+            self._leave_path(tenant_id)
         return self._change(tenant_id, customer_id=(known or self.add_customer(customer))["id"])
 
     # -- customers -------------------------------------------------------------------
@@ -322,6 +331,54 @@ class Control(PeopleTables):
         self.tenant(tenant_id)
         return self._change(tenant_id, allow=clean or None)
 
+    def allow_folders(self, tenant_id: int, folders: list[str]) -> dict[str, Any]:
+        """The folders on the server the tenant's file sources may read, with what's in them."""
+        from pathlib import Path
+
+        clean = sorted({f.strip().strip('"') for f in folders if f.strip().strip('"')})
+        for f in clean:
+            path = Path(f)
+            if not path.is_absolute() or path == Path(path.anchor):
+                raise UsersError(f"{f} isn't a full path to a folder, like C:\\data\\acme (a whole drive can't be given)")
+        self.tenant(tenant_id)
+        return self._change(tenant_id, folders=clean or None)
+
+    # -- the promotion path (promote.py) ----------------------------------------------
+
+    def path_of(self, tenant_id: int) -> list[dict[str, Any]]:
+        """The tenants of the promotion path a tenant is on, first to last; empty if it's on none."""
+        all_ = {t["id"]: t for t in self.list_tenants()}
+        before = {t["next_id"]: t["id"] for t in all_.values() if t["next_id"]}
+        first = tenant_id
+        while first in before:
+            first = before[first]
+        path = []
+        while first in all_:
+            path.append(all_[first])
+            first = all_[first]["next_id"]
+        return path if len(path) > 1 else []
+
+    def set_path(self, customer_id: int, tenant_ids: list[int]) -> list[dict[str, Any]]:
+        """Make these, in this order, the customer's promotion path. Fewer than two: it has none."""
+        self.customer(customer_id)
+        theirs = {t["id"]: t for t in self.list_tenants() if t["customer_id"] == customer_id}
+        if len(set(tenant_ids)) != len(tenant_ids):
+            raise UsersError("each tenant is on the path once")
+        if set(tenant_ids) - set(theirs):
+            raise UsersError("a promotion path is between one customer's own tenants")
+        if len(tenant_ids) == 1:
+            raise UsersError("a path needs two tenants or more")
+        after = dict(zip(tenant_ids, tenant_ids[1:]))
+        with self.db.begin() as conn:
+            for t in theirs:
+                conn.execute(sa.update(self.tenants).where(self.tenants.c.id == t).values(next_id=after.get(t)))
+        return self.path_of(tenant_ids[0]) if tenant_ids else []
+
+    def _leave_path(self, tenant_id: int) -> None:
+        """Take a tenant off its path; the ones either side of it aren't joined up."""
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.tenants).where(sa.or_(self.tenants.c.id == tenant_id, self.tenants.c.next_id == tenant_id)).values(next_id=None))
+
     def remove_tenant(self, tenant_id: int) -> dict[str, Any]:
         """Forget a tenant that has no database and no people. One that has data is only ever paused.
         Its customer stays."""
@@ -330,6 +387,7 @@ class Control(PeopleTables):
             raise UsersError(f"{t['label']} has data; pause it instead", 409)
         if t["users"]:
             raise UsersError(f"{t['label']} still has {t['users']} user{'s' if t['users'] != 1 else ''}; move or remove them first", 409)
+        self._leave_path(tenant_id)
         with self.db.begin() as conn:
             conn.execute(sa.delete(self.tenants).where(self.tenants.c.id == tenant_id))
         return t

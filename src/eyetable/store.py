@@ -530,6 +530,28 @@ class CoreStore(PeopleTables):
             sa.Column("value", sa.Text, nullable=False),
             sa.Column("updated_at", UTCDateTime(), nullable=False),
         )
+        # Promotion between a customer's tenants (promote.py). Where a source reads here, when that was said before the
+        # source itself was promoted (config: its connection), and whether it's an API request of this tenant's own.
+        self.source_places = sa.Table(
+            "source_places",
+            self.metadata,
+            sa.Column("source", sa.String(64), primary_key=True),
+            sa.Column("type", sa.String(32), nullable=False),
+            sa.Column("config", JSONType),
+            sa.Column("own", sa.Boolean, nullable=False),
+            sa.Column("by", sa.String(320)),
+            sa.Column("updated_at", UTCDateTime(), nullable=False),
+        )
+        # What was promoted into this tenant, and what wasn't seamless about it
+        self.promotions = sa.Table(
+            "promotions",
+            self.metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("at", UTCDateTime(), nullable=False),
+            sa.Column("by", sa.String(320), nullable=False),
+            sa.Column("from_id", sa.Integer, nullable=False),
+            sa.Column("report", JSONType, nullable=False),
+        )
         self.uploads = sa.Table(
             "uploads",
             self.metadata,
@@ -938,6 +960,39 @@ class CoreStore(PeopleTables):
                 .values(status="failed", finished_at=_now())
             )
             return result.rowcount
+
+    # -- promotion between tenants (promote.py) ---------------------------------
+
+    def list_places(self) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            return [dict(r) for r in conn.execute(sa.select(self.source_places)).mappings()]
+
+    def get_place(self, source: str) -> dict[str, Any] | None:
+        return next((p for p in self.list_places() if p["source"] == source), None)
+
+    def save_place(self, source: str, type_: str, config: dict[str, Any] | None, own: bool, by: str | None) -> None:
+        t = self.source_places
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(t).where(t.c.source == source))
+            conn.execute(sa.insert(t).values(source=source, type=type_, config=config, own=own, by=by, updated_at=_now()))
+
+    def remove_place(self, source: str) -> None:
+        with self.db.begin() as conn:
+            conn.execute(sa.delete(self.source_places).where(self.source_places.c.source == source))
+
+    def forget_place_config(self, source: str) -> None:
+        """The source is here now, and holds its connection itself."""
+        with self.db.begin() as conn:
+            conn.execute(sa.update(self.source_places).where(self.source_places.c.source == source).values(config=None))
+
+    def add_promotion(self, by: str, from_id: int, report: dict[str, Any]) -> int:
+        with self.db.begin() as conn:
+            return conn.execute(sa.insert(self.promotions).values(at=_now(), by=by[:320], from_id=from_id, report=report)).inserted_primary_key[0]
+
+    def list_promotions(self, from_id: int, limit: int = 20) -> list[dict[str, Any]]:
+        t = self.promotions
+        with self.db.connect() as conn:
+            return [dict(r) for r in conn.execute(sa.select(t).where(t.c.from_id == from_id).order_by(t.c.id.desc()).limit(limit)).mappings()]
 
     # -- destinations ----------------------------------------------------------
 

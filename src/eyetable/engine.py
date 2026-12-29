@@ -101,7 +101,7 @@ class Engine:
         connector_factory: ConnectorFactory = build_connector,
         environ: Mapping[str, str] | None = None,
         scan_keys: str = "inline",
-        server_files: bool = True,
+        server_files: "bool | list[str]" = True,
     ):
         """`scan_keys`: after each load, scan the table for key candidates "inline" (before
         the load returns), in the "background" (the API server, so a load isn't held up), or "off"."""
@@ -110,7 +110,7 @@ class Engine:
         self.store = store
         self._factory = connector_factory
         self._environ = environ
-        self.server_files = server_files  # whether sources may read folders on the server (filesets.py)
+        self.server_files = server_files  # whether sources may read folders on the server, or which (filesets.py)
         if self.secret_key and not store.secret_key:
             store.secret_key = self.secret_key  # to open destinations' stored connections
         self._scan_keys = scan_keys

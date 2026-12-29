@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>eyetable promote</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --surface: #fff; --surface-2: #f1f3f6; --text: #1d2330; --muted: #5d6676; --border: #dde1e8;
+    --accent: #255f85; --accent-soft: #e3eef6; --ok: #146c43; --ok-soft: #e3f4ea; --err: #b42318; --err-soft: #fdecea;
+    --warn: #8a5a00; --warn-soft: #fff4db;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #12151b; --surface: #1a1f27; --surface-2: #222833; --text: #e6e9ef; --muted: #9aa3b2; --border: #2c333f;
+      --accent: #7aa2ff; --accent-soft: #1e2a44; --ok: #5fd19a; --ok-soft: #173326; --err: #ff8a80; --err-soft: #3a1d1b;
+      --warn: #f2c36b; --warn-soft: #3a2e14;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .tenant-bar { position: sticky; top: 0; z-index: 15; display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap;
+                padding: 7px 16px; background: var(--tenant, #334155); color: #fff; font-size: 13.5px; }
+  .tenant-bar b { font-size: 16px; overflow-wrap: anywhere; min-width: 0; }
+  .tenant-bar .home { padding: 0 8px; border: 1px solid rgb(255 255 255 / .6); border-radius: 999px; font-size: 12px; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  header b { font-size: 16px; } header .who { color: var(--muted); font-size: 13px; margin-left: auto; }
+  a { color: var(--accent); }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: grid; gap: 12px; }
+  h2 { margin: 0; font-size: 16px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type=text], input[type=email], select { font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+  .btn { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .btn.primary { color: #10131a; } }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .link { font: inherit; font-size: 13px; border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; text-align: left; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+  th { color: var(--muted); font-weight: 500; }
+  .banner { padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+  .banner.ok { background: var(--ok-soft); color: var(--ok); } .banner.err { background: var(--err-soft); color: var(--err); }
+  .banner.warn { background: var(--warn-soft); color: var(--warn); }
+  .muted { color: var(--muted); } .hint { overflow-wrap: anywhere; }
+  .stages { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .stage { padding: 4px 14px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); }
+  .stage.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .bar { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap; padding: 12px 16px; margin: 0 -16px -16px;
+         background: var(--surface); border-top: 1px solid var(--border); border-radius: 0 0 12px 12px; }
+  .bar label { display: inline-flex; gap: 6px; align-items: center; } .bar .btn { margin-left: auto; font-size: 15px; padding: 7px 18px; }
+  .kind { margin: 6px 0 0; font-size: 14px; }
+  .item { display: grid; grid-template-columns: 22px minmax(130px, 1fr) minmax(0, 3fr); gap: 4px 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .item > label { font-weight: 600; overflow-wrap: anywhere; cursor: pointer; } .item input { margin-top: 4px; align-self: start; }
+  .item .what { display: grid; gap: 6px; min-width: 0; } .item ul { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
+  .tag { display: inline-block; padding: 0 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; background: var(--surface-2); color: var(--muted); }
+  .tag.new { background: var(--ok-soft); color: var(--ok); } .tag.changed { background: var(--accent-soft); color: var(--accent); }
+  .tag.stop { background: var(--err-soft); color: var(--err); }
+  .issue { padding: 6px 10px; border-radius: 6px; border-left: 3px solid var(--warn); background: var(--warn-soft); font-size: 13px; overflow-wrap: anywhere; }
+  .issue.stop { border-color: var(--err); background: var(--err-soft); }
+  .issue .todo { color: var(--muted); } .issue b { font-weight: 600; }
+  dialog { width: min(600px, calc(100vw - 32px)); border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--surface); color: var(--text); }
+  dialog::backdrop { background: rgb(0 0 0 / .4); }
+  dialog form { display: grid; gap: 12px; } dialog h2 { overflow-wrap: anywhere; }
+  .field { display: grid; gap: 4px; } .field input, .field textarea, .field select { width: 100%; font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+  .actions { display: flex; gap: 6px; justify-content: flex-end; }
+  summary { cursor: pointer; color: var(--accent); }
+  #msg { scroll-margin-top: 60px; } #grid table { min-width: 560px; }
+  [hidden] { display: none !important; }
+  @media (max-width: 700px) { .item { grid-template-columns: 22px minmax(0, 1fr); } .item .what { grid-column: 2; } .bar .btn { margin-left: 0; width: 100%; } }
+</style>
+</head>
+<body>
+<div class="tenant-bar" id="tenant-bar" role="region" aria-label="Tenant" hidden></div>
+<header>
+  <b>eyetable</b><span class="muted">Promote</span>
+  <a href="./">Back to source management</a>
+  <span class="who" id="who"></span>
+</header>
+<main>
+  <div id="msg" role="status"></div>
+  <section class="card" id="compare" hidden>
+    <h2 id="title"></h2>
+    <div class="stages" id="stages"></div>
+    <p class="hint" id="about"></p>
+    <div id="items"></div>
+    <div class="bar">
+      <span id="count" role="status"></span>
+      <label title="Groups that are new there and switched on here"><input type="checkbox" id="schedules" checked> Start new schedules there</label>
+      <label title="Otherwise they load at their next scheduled time"><input type="checkbox" id="load"> Load the promoted sources there now</label>
+      <button class="btn primary" type="button" id="promote" disabled></button>
+    </div>
+  </section>
+  <section class="card" id="where" hidden>
+    <h2>Where each stage reads</h2>
+    <p class="hint">Every stage can read its own database, API, folder, file or sheet. Promoting never changes this, and passwords are never shown.</p>
+    <div class="table-wrap" id="grid"></div>
+  </section>
+  <section class="card" id="past" hidden>
+    <h2>Promoted before</h2>
+    <div id="history"></div>
+  </section>
+</main>
+<dialog id="place" aria-labelledby="place-title">
+  <form method="dialog" id="place-form">
+    <h2 id="place-title"></h2>
+    <p class="hint" id="place-now"></p>
+    <div id="place-fields" style="display:grid;gap:12px"></div>
+    <label class="row"><input type="checkbox" id="place-test" checked> Check that it can be read before saving</label>
+    <div class="banner err" id="place-problem" role="alert" hidden></div>
+    <div class="actions"><button class="btn" type="button" id="place-close">Cancel</button><button class="btn primary" type="submit" id="place-save">Save</button></div>
+  </form>
+</dialog>
+<script>
+(function () {
+  'use strict';
+  // Uses the sign-in of the source management page (this tab, or this browser with "Stay signed in").
+  function read(store, key) { try { return window[store].getItem(key) || ''; } catch (e) { return ''; } }
+  var base = (read('sessionStorage', 'eyetable.apiBase') || read('localStorage', 'eyetable.apiBase') || location.origin).replace(/\/+$/, '');
+  var token = read('sessionStorage', 'eyetable.apiToken') || read('localStorage', 'eyetable.apiToken');
+  var $ = function (id) { return document.getElementById(id); };
+
+  function el(tag, attrs, children) {
+    var n = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) {
+      if (k === 'text') n.textContent = attrs[k];
+      else if (k === 'class') n.className = attrs[k];
+      else n.setAttribute(k, attrs[k]);
+    });
+    (children || []).forEach(function (c) { if (c) n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
+  function say(kind, text) { var m = $('msg'); m.textContent = ''; if (text) m.appendChild(el('div', { class: 'banner ' + kind, text: text })); }
+  function when(s) { return s ? new Date(s).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Never'; }
+
+  function api(path, options) {
+    options = options || {};
+    options.headers = Object.assign({ Authorization: 'Bearer ' + token }, options.headers || {});
+    var chosen = read('sessionStorage', 'eyetable.tenant');
+    if (chosen) options.headers['X-Eyetable-Tenant'] = chosen;
+    return fetch(base + path, options).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (body) {
+        if (!res.ok) { var e = new Error((body && body.detail) || res.status + ' ' + res.statusText); e.status = res.status; throw e; }
+        return body;
+      });
+    });
+  }
+  var JSON_HEADERS = { 'Content-Type': 'application/json' };
+  var KINDS = { source: 'Sources', view: 'Views and procedures', model: 'Models', group: 'Groups and schedules' };
+  var TENANT_COLOURS = ['#0f766e', '#7c3aed', '#b45309', '#1d4ed8', '#be185d', '#15803d', '#a21caf', '#4d7c0f'];  // as on the other pages
+  var plan = null, places = null, picked = {};
+
+  function link(text, title, fn) {
+    var b = el('button', { class: 'link', type: 'button', text: text, title: title });
+    b.addEventListener('click', fn);
+    return b;
+  }
+  function issues(list) {
+    return list.map(function (i) {
+      return el('div', { class: 'issue' + (i.level === 'stop' ? ' stop' : '') }, [i.text, i.todo ? el('span', { class: 'todo', text: ' ' + i.todo }) : null]);
+    });
+  }
+
+  function load() {
+    if (!token) { say('err', 'Sign in on the source management page first, then open Promote from there.'); return Promise.resolve(); }
+    return Promise.all([api('/api/session'), api('/api/promotion'), api('/api/promotion/places')]).then(function (r) {
+      var me = r[0], t = me.tenant, bar = $('tenant-bar');
+      $('who').textContent = me.email || 'API token';
+      bar.textContent = '';
+      bar.hidden = false;
+      bar.style.setProperty('--tenant', t.home ? '#334155' : TENANT_COLOURS[t.id % TENANT_COLOURS.length]);
+      bar.appendChild(el('span', { text: 'Tenant' })); bar.appendChild(el('b', { text: t.label }));
+      plan = r[1]; places = r[2];
+      document.title = 'Promote ' + plan.from.name + ' to ' + plan.to.name + ' · eyetable';
+      var there = {};
+      plan.items.forEach(function (i) { there[i.id] = i; });
+      Object.keys(picked).forEach(function (id) { if (!there[id] || !there[id].ready) delete picked[id]; });
+      renderPlan(); renderGrid(); renderPast();
+    }, function (err) {
+      $('compare').hidden = $('where').hidden = $('past').hidden = true;
+      say('err', err.status === 401 ? 'Your sign-in has ended. Sign in again on the source management page.' : err.message.charAt(0).toUpperCase() + err.message.slice(1) + '.');
+    });
+  }
+
+  // Ticking something also ticks what it reads, if that isn't there yet.
+  function pick(id, on) {
+    var item = plan.items.filter(function (i) { return i.id === id; })[0];
+    if (!item || !item.ready || !!picked[id] === on) return;
+    if (on) { picked[id] = true; item.needs.forEach(function (n) { pick(n, true); }); }
+    else { delete picked[id]; plan.items.forEach(function (i) { if (picked[i.id] && i.needs.indexOf(id) >= 0) pick(i.id, false); }); }
+  }
+  function ticks() {
+    document.querySelectorAll('#items input[data-id]').forEach(function (b) { b.checked = !!picked[b.getAttribute('data-id')]; });
+    document.querySelectorAll('#items input[data-kind]').forEach(function (b) {
+      var ready = plan.items.filter(function (i) { return i.kind === b.getAttribute('data-kind') && i.ready; }), on = ready.filter(function (i) { return picked[i.id]; });
+      b.checked = ready.length > 0 && on.length === ready.length; b.indeterminate = on.length > 0 && on.length < ready.length; b.disabled = !ready.length;
+    });
+    var n = Object.keys(picked).length;
+    $('count').textContent = n ? n + ' selected' : 'Nothing selected';
+    $('promote').textContent = 'Promote' + (n ? ' ' + n : '') + ' to ' + plan.to.name;
+    $('promote').disabled = !n;
+  }
+  function row(i) {
+    var box = el('input', { type: 'checkbox', id: 'pick-' + i.id, 'data-id': i.id });
+    box.disabled = !i.ready;
+    box.addEventListener('change', function () { pick(i.id, box.checked); ticks(); });
+    var stopped = i.issues.some(function (x) { return x.level === 'stop'; }), what = [];
+    var state = stopped ? el('span', { class: 'tag stop', text: 'Can’t go yet' }) : el('span', { class: 'tag ' + i.state, text: i.state === 'new' ? 'New there' : i.state === 'same' ? 'Same' : 'Changed' });
+    if (i.changes.length) what.push(el('ul', null, i.changes.map(function (c) { return el('li', { text: /^[a-z]+ /.test(c) ? c.charAt(0).toUpperCase() + c.slice(1) : c }); })));
+    if (i.reads) {
+      what.push(el('div', { class: 'hint' }, [plan.to.name + ' reads: ' + (i.reads.there || (stopped ? 'not set' : 'same as ' + plan.from.name)) + ' ',
+        link(i.reads.there ? 'Change' : 'Set where it reads', 'Where ' + i.name + ' reads in ' + plan.to.name, function () { openPlace(i.name, i.type, plan.to.id, i.secrets); })]));
+    }
+    var ready = i.needs.filter(function (n) { return plan.items.some(function (x) { return x.id === n && x.ready; }); });
+    var name = function (n) { return n.split(':').slice(1).join(':'); }, stuck = i.needs.filter(function (n) { return ready.indexOf(n) < 0; });
+    if (ready.length) what.push(el('div', { class: 'hint', text: 'Needs ' + ready.map(name).join(', ') + ', which will be ticked with it.' }));
+    if (stuck.length) what.push(el('div', { class: 'issue' }, ['Needs ' + stuck.map(name).join(', ') + ', which can’t go yet. ', el('span', { class: 'todo', text: 'Put that right first.' })]));
+    return el('div', { class: 'item' }, [box, el('label', { for: 'pick-' + i.id }, [i.name + ' ', state]), el('div', { class: 'what' }, what.concat(issues(i.issues)))]);
+  }
+  function renderPlan() {
+    $('compare').hidden = false;
+    $('title').textContent = 'Promote from ' + plan.from.label + ' to ' + plan.to.name;
+    var stages = $('stages'), box = $('items');
+    stages.textContent = box.textContent = '';
+    plan.path.forEach(function (t, n) {
+      if (n) stages.appendChild(el('span', { class: 'muted', text: '→', 'aria-hidden': 'true' }));
+      stages.appendChild(el('span', { class: 'stage' + (t.id === plan.from.id || t.id === plan.to.id ? ' on' : ''), text: t.name }));
+    });
+    $('about').textContent = 'Pick what works in ' + plan.from.name + ' and promote it. ' + plan.to.name + ' keeps its loaded data and history, its own connections and passwords, and its people.';
+    var same = [];
+    Object.keys(KINDS).forEach(function (k) {
+      var its = plan.items.filter(function (i) { return i.kind === k; }), differ = its.filter(function (i) { return i.state !== 'same'; });
+      same = same.concat(its.filter(function (i) { return i.state === 'same'; }));
+      if (!differ.length) return;
+      var all = el('input', { type: 'checkbox', 'data-kind': k, id: 'all-' + k });
+      all.addEventListener('change', function () { var on = all.checked; differ.forEach(function (i) { pick(i.id, on); }); ticks(); });
+      box.appendChild(el('h3', { class: 'kind' }, [el('label', { class: 'row' }, [all, KINDS[k] + ' (' + differ.length + ')'])]));
+      differ.forEach(function (i) { box.appendChild(row(i)); });
+    });
+    if (!box.childNodes.length) box.appendChild(el('div', { class: 'banner ok', text: plan.items.length ? 'Everything in ' + plan.from.name + ' is already in ' + plan.to.name + '.' : 'There’s nothing in ' + plan.from.name + ' to promote yet.' }));
+    if (same.length) box.appendChild(el('details', null, [el('summary', { text: same.length + ' already the same in ' + plan.to.name })].concat(same.map(row))));
+    var only = ['sources', 'views', 'models', 'groups'].filter(function (k) { return plan.only_there[k].length; });
+    if (only.length) box.appendChild(el('details', null, [el('summary', { text: 'Only in ' + plan.to.name + ', and left alone' })].concat(only.map(function (k) {
+      return el('p', { class: 'hint', text: k.charAt(0).toUpperCase() + k.slice(1) + ': ' + plan.only_there[k].join(', ') });
+    }))));
+    ticks();
+  }
+
+  $('promote').addEventListener('click', function () {
+    var ids = Object.keys(picked), look = plan.items.filter(function (i) { return picked[i.id] && i.issues.length; }).length, b = $('promote');
+    if (!confirm('Promote ' + ids.length + (ids.length === 1 ? ' item' : ' items') + ' from ' + plan.from.name + ' to ' + plan.to.name + '?' +
+        (look ? ' ' + look + (look === 1 ? ' has something' : ' have something') + ' highlighted to look at.' : ''))) return;
+    b.disabled = true; b.textContent = 'Promoting…';
+    api('/api/promotion', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ items: ids, seen: plan.seen, schedules: $('schedules').checked, load: $('load').checked }) })
+      .then(function (r) { picked = {}; return load().then(function () { showReport(r); }); },
+            function (err) { return load().then(function () { say('err', err.message.charAt(0).toUpperCase() + err.message.slice(1) + '.'); $('msg').scrollIntoView({ block: 'center' }); }); });
+  });
+  function tally(r) {
+    var n = { done: 0, failed: 0, look: 0 };
+    r.results.forEach(function (x) { n[x.status] = (n[x.status] || 0) + 1; if (x.status === 'done' && x.issues.length) n.look++; });
+    return n;
+  }
+  function summary(r) {
+    var n = tally(r);
+    return n.done + ' promoted' + (n.look ? ', ' + n.look + ' with something to look at' : '') + (n.failed ? ', ' + n.failed + ' not promoted' : '') + '.';
+  }
+  function details(r) {
+    return r.results.filter(function (x) { return x.issues.length || x.status !== 'done'; }).map(function (x) {
+      return el('div', { class: 'item' }, [el('span'), el('div', null, [el('b', { text: x.name + ' ' }), el('span', { class: 'tag ' + (x.status === 'done' ? 'new' : x.status === 'failed' ? 'stop' : ''),
+        text: x.status === 'done' ? 'Promoted' : x.status === 'failed' ? 'Not promoted' : 'Already the same' })]), el('div', { class: 'what' }, issues(x.issues))]);
+    });
+  }
+  function showReport(r) {
+    var m = $('msg'), n = tally(r);
+    m.textContent = '';
+    m.appendChild(el('section', { class: 'card' }, [el('h2', { text: 'Promoted to ' + r.to }),
+      el('div', { class: 'banner ' + (n.failed ? 'err' : n.look ? 'warn' : 'ok'), text: summary(r) + (n.failed || n.look ? '' : ' Everything went across cleanly.') +
+        (r.loading.length ? ' Now loading there: ' + r.loading.join(', ') + '.' : '') })].concat(details(r))));
+    m.scrollIntoView({ block: 'start' });
+  }
+  function renderPast() {
+    $('past').hidden = !plan.past.length;
+    $('history').textContent = '';
+    plan.past.forEach(function (p) {
+      $('history').appendChild(el('details', null, [el('summary', { text: when(p.at) + ' by ' + p.by + ': ' + summary(p.report) }),
+        el('p', { class: 'hint', text: p.report.results.map(function (x) { return x.kind + ' ' + x.name; }).join(', ') })].concat(details(p.report))));
+    });
+  }
+
+  // -- where each stage reads ---------------------------------------------------------------
+  function renderGrid() {
+    var path = places.path, here = path.map(function (t) { return t.id; }).indexOf(plan.from.id), box = $('grid');
+    $('where').hidden = !places.sources.length;
+    box.textContent = '';
+    box.appendChild(el('table', null, [el('thead', null, [el('tr', null, [el('th', { text: 'Source' })].concat(path.map(function (t) { return el('th', { text: t.name }); })))]),
+      el('tbody', null, places.sources.map(function (s) {
+        var mine = s.stages[plan.from.id], item = plan.items.filter(function (i) { return i.id === 'source:' + s.source; })[0];
+        return el('tr', null, [el('td', { text: s.source })].concat(path.map(function (t, n) {
+          var at = s.stages[t.id], notes = [];
+          if (at && !at.there) notes.push('ready for when it’s promoted');
+          if (at && at.same_as) notes.push('same as ' + at.same_as);
+          if (at && at.own_request) notes.push('a request of its own');
+          return el('td', null, [el('div', { class: at ? '' : 'muted', text: at ? at.reads : 'Not set' }), notes.length ? el('div', { class: 'hint', text: notes.join(', ') }) : null,
+            mine && mine.there && n > here ? link(at ? 'Change' : 'Set', 'Where ' + s.source + ' reads in ' + t.name, function () { openPlace(s.source, s.type, t.id, item ? item.secrets : []); }) : null]);
+        })));
+      }))]));
+  }
+
+  var open = null;
+  function field(key, label, hint, kind, value) {
+    var input = el(kind === 'area' ? 'textarea' : 'input', { 'data-key': key, autocomplete: 'off', spellcheck: 'false' });
+    if (kind === 'area') input.rows = 3; else input.type = kind || 'text';
+    if (kind === 'password') input.setAttribute('autocomplete', 'new-password');
+    if (value) input.value = value;
+    return el('label', { class: 'field' }, [label, input, hint ? el('span', { class: 'hint', text: hint }) : null]);
+  }
+  function choice(key, label, options) {
+    return el('label', { class: 'field' }, [label, el('select', { 'data-key': key }, options.map(function (o) { return el('option', { value: o[0], text: o[1] }); }))]);
+  }
+  function openPlace(source, type, tenantId, secrets) {
+    var t = places.path.filter(function (x) { return x.id === tenantId; })[0], at = (places.sources.filter(function (s) { return s.source === source; })[0] || { stages: {} }).stages,
+      box = $('place-fields'), rows = [];
+    open = { source: source, tenant: t, type: type };
+    $('place-title').textContent = 'Where ' + source + ' reads in ' + t.name;
+    $('place-now').textContent = plan.from.name + ' reads ' + at[plan.from.id].reads + '. ' + (at[tenantId] ? t.name + ' reads ' + at[tenantId].reads + '. What you leave empty stays as it is.' : t.name + ' has none of its own yet.');
+    if (type === 'dbtable') {
+      rows = [field('connection', 'Connection string', 'As in Add source: a connection string or a URL like postgresql://…', 'area'), field('password', 'Password', 'Kept encrypted, and never shown again.', 'password'),
+        field('schema', 'Schema its tables are in, if it isn’t called the same there')];
+      if (t.jumps.length) rows.push(choice('jump', 'Reach it', [['keep', 'As now'], ['', 'Directly']].concat(t.jumps.map(function (j) { return [j, 'Through the jump box ' + j]; }))));
+    } else if (type === 'curl') {
+      rows = [field('address', 'Address of the API', 'Such as https://test-api.example.com. The rest of the request follows ' + plan.from.name + '.')];
+      secrets.forEach(function (s) { var f = field('', 'Value for ' + s, 'Kept encrypted, and never shown again.', 'password'); f.querySelector('input').setAttribute('data-secret', s); rows.push(f); });
+      rows.push(el('details', null, [el('summary', { text: 'Or give a whole request of its own' }), field('command', 'curl command', 'Then changes to ' + plan.from.name + '’s request don’t reach ' + t.name + '; paging and statements still do.', 'area')]));
+    } else if (type === 'file') {
+      rows = [field('folder', 'Folder on the eyetable server', 'A super admin chooses which folders a tenant may read, on the Admin page.'), field('pattern', 'File name or pattern', 'Such as ledger_*.csv')];
+    } else if (type === 'gsheet') {
+      rows = [field('url', 'Link to the sheet or workbook'), field('tab', 'Tab')];
+    }
+    if (type !== 'file' && type !== 'gsheet') {
+      var same = el('input', { type: 'checkbox', 'data-same': '1' });
+      same.addEventListener('change', function () { box.querySelectorAll('[data-key], [data-secret]').forEach(function (i) { i.disabled = same.checked; }); });
+      rows.push(el('label', { class: 'row' }, [same, 'Use exactly what ' + plan.from.name + ' uses, its password or keys included']));
+    }
+    box.textContent = '';
+    rows.forEach(function (r) { box.appendChild(r); });
+    $('place-problem').hidden = true;
+    $('place-test').checked = true;
+    $('place-save').disabled = false;
+    $('place').showModal();
+  }
+  $('place-close').addEventListener('click', function () { $('place').close(); });
+  $('place-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = { tenant_id: open.tenant.id, test: $('place-test').checked, secrets: {} }, box = $('place-fields'), same = box.querySelector('[data-same]'), save = $('place-save'), of = open;
+    if (same && same.checked) body.same = true;
+    else {
+      box.querySelectorAll('[data-key]').forEach(function (i) { var k = i.getAttribute('data-key'); if (k && (k === 'jump' ? i.value !== 'keep' : i.value.trim())) body[k] = i.value.trim(); });
+      box.querySelectorAll('[data-secret]').forEach(function (i) { if (i.value) body.secrets[i.getAttribute('data-secret')] = i.value; });
+    }
+    save.disabled = true; save.textContent = body.test ? 'Checking…' : 'Saving…';
+    api('/api/promotion/places/' + encodeURIComponent(of.source), { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(body) }).then(function (r) {
+      $('place').close();
+      return load().then(function () { say('ok', of.source + ' reads ' + r.reads + ' in ' + of.tenant.name + (r.there ? ' from its next load on.' : ', once it’s promoted.')); $('msg').scrollIntoView({ block: 'nearest' }); });
+    }, function (err) {
+      $('place-problem').textContent = err.message.charAt(0).toUpperCase() + err.message.slice(1);
+      $('place-problem').hidden = false;
+    }).then(function () { save.disabled = false; save.textContent = 'Save'; });
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

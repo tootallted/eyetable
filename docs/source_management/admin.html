@@ -163,6 +163,16 @@
     <div class="actions"><button class="btn" type="button" id="places-close">Cancel</button><button class="btn primary" type="submit" id="places-save">Save</button></div>
   </form>
 </dialog>
+<dialog id="path" aria-labelledby="path-title">
+  <form method="dialog" id="path-form">
+    <h2 id="path-title"></h2>
+    <p class="hint">Work is promoted along the path, one step at a time: sources, keys, schedules, models and views go; data, passwords and people stay.
+      Super admins can promote, and so can someone who is a power user in both tenants of a step.</p>
+    <div class="places" id="path-list"></div>
+    <div class="banner err" id="path-problem" hidden></div>
+    <div class="actions"><button class="btn" type="button" id="path-close">Cancel</button><button class="btn primary" type="submit">Save</button></div>
+  </form>
+</dialog>
 <dialog id="bill" aria-labelledby="bill-title">
   <form method="dialog" id="bill-form">
     <h2 id="bill-title"></h2>
@@ -303,16 +313,51 @@
         if (name && name.trim() !== c.name) act(b, function () { return put(at, { name: name.trim() }); }, 'Renamed to ' + name.trim() + '.');
       }));
       if (c.billing) acts.push(button('Billing', 'What ' + c.name + ' is billed, and its notice period', function () { openBill(c); }));
+      if (its.length > 1) acts.push(button('Path', 'The order work is promoted in, such as Dev, Test, Prod', function () { openPath(c, its); }));
       if (!its.length) acts.push(button('Remove', 'Take this customer off the list', function (b) {
         if (confirm('Take ' + c.name + ' off the list?')) act(b, function () { return api(at, { method: 'DELETE' }); }, 'Removed ' + c.name + '.');
       }, 'danger'));
       var bill = billCell(c);
       bill.setAttribute('colspan', '3');
-      rows.push(el('tr', { class: 'cust' }, [el('td', null, [el('b', { text: c.name })]), bill, el('td', null, [el('div', { class: 'actions' }, acts)])]));
+      rows.push(el('tr', { class: 'cust' }, [el('td', null, [el('b', { text: c.name }), pathOf(its).length ? el('div', { class: 'hint', text: 'Promotes ' + pathOf(its).map(function (t) { return t.name; }).join(' \u2192 ') }) : null]), bill, el('td', null, [el('div', { class: 'actions' }, acts)])]));
       its.forEach(function (t) { rows.push(tenantRow(t)); });
     });
-    fill($('tenants'), ['Customer and tenants', 'Status', 'Users', 'Private addresses it may reach', ''], rows, 'No tenants yet.');
+    fill($('tenants'), ['Customer and tenants', 'Status', 'Users', 'Private addresses and folders it may use', ''], rows, 'No tenants yet.');
   }
+  // The promotion path of a customer's tenants, first to last (none: []).
+  function pathOf(its) {
+    var into = its.map(function (t) { return t.next_id; }), at = its.filter(function (t) { return t.next_id && into.indexOf(t.id) < 0; })[0], out = [];
+    while (at) { out.push(at); at = its.filter(function (t) { return t.id === out[out.length - 1].next_id; })[0]; }
+    return out;
+  }
+  var pathFor = null;
+  function openPath(c, its) {
+    pathFor = c;
+    var now = pathOf(its), list = $('path-list');
+    if (!now.length) {  // the usual order, to start from
+      var rank = function (t) { var i = ['dev', 'test', 'qa', 'uat', 'stag', 'prod'].findIndex(function (w) { return t.name.toLowerCase().indexOf(w) >= 0; }); return i < 0 ? 9 : i; };
+      now = its.slice().sort(function (x, y) { return rank(x) - rank(y); });
+    }
+    $('path-title').textContent = 'Promotion path of ' + c.name;
+    $('path-problem').hidden = true;
+    list.textContent = '';
+    its.forEach(function (_, i) {
+      var pick = el('select', { 'aria-label': 'Step ' + (i + 1) }, [el('option', { value: '', text: '(none)' })].concat(its.map(function (t) { return el('option', { value: String(t.id), text: t.name }); })));
+      pick.value = now[i] ? String(now[i].id) : '';
+      list.appendChild(el('div', null, [el('span', { text: i ? 'then' : 'Starts in' }), pick]));
+    });
+    $('path').showModal();
+  }
+  $('path-close').addEventListener('click', function () { $('path').close(); });
+  $('path-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var ids = Array.prototype.map.call($('path-list').querySelectorAll('select'), function (s) { return Number(s.value); }).filter(Boolean);
+    put('/api/admin/customers/' + pathFor.id + '/path', { tenants: ids }).then(function () {
+      $('path').close();
+      say('ok', ids.length ? 'Saved the promotion path of ' + pathFor.name + '. Open Source management in one of them, then Promote.' : pathFor.name + ' has no promotion path now.');
+      return loadTenants();
+    }, function (err) { $('path-problem').textContent = err.message; $('path-problem').hidden = false; });
+  });
   function tenantRow(t) {
     var here = t.id === data.tenant.id, path = '/api/admin/tenants/' + t.id, acts = [];
     if (t.status === 'active' && !here) acts.push(button('Show', 'Show its people here, and its eyetable in Source management', function () { choose(t); }, 'primary'));
@@ -334,6 +379,11 @@
           'Empty: public addresses only.', t.allow.join(', '));
         if (a !== null) act(b, function () { return put(path, { allow: a.split(',') }); }, 'Saved what ' + t.label + ' may reach.');
       }));
+      acts.push(button('Folders', 'Which folders on this server its file sources may read', function (b) {
+        var f = prompt('Folders on the eyetable server ' + t.label + '\u2019s file sources may read, as full paths, separated by semicolons. ' +
+          'Its people can read any data file in them. Empty: none.', t.folders.join('; '));
+        if (f !== null) act(b, function () { return put(path, { folders: f.split(';') }); }, 'Saved which folders ' + t.label + ' may read.');
+      }));
       acts.push(t.status === 'paused'
         ? button('Resume', 'Let its people in again, and its schedules run', function (b) { act(b, function () { return put(path, { paused: false }); }, t.label + ' is running again.'); })
         : button('Pause', 'Stop its sign-ins and loads; its data stays', function (b) {
@@ -350,7 +400,7 @@
     var status = t.status === 'paused' ? 'Paused' : t.status === 'pending' ? 'Not set up' : t.running ? 'Running' : 'Couldn\u2019t start: see the server\u2019s log';
     return el('tr', { class: 'of' }, [el('td', null, [el('span', { text: t.name }), here ? el('span', { class: 'on-tag', text: 'Shown' }) : null]),
       el('td', { text: status + (t.home ? ' (home)' : '') }), el('td', { text: String(t.users) }),
-      el('td', { class: 'mono', text: t.home ? 'Any' : t.allow.join(', ') || 'None' }), el('td', null, [el('div', { class: 'actions' }, acts)])]);
+      el('td', { class: 'mono', text: t.home ? 'Any' : t.allow.concat(t.folders).join(', ') || 'None' }), el('td', null, [el('div', { class: 'actions' }, acts)])]);
   }
   // What a customer is billed, for all its tenants (billing.py): its own figures, which only this page changes.
   function dollars(n) { return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: n % 1 ? 2 : 0 }); }

@@ -67,6 +67,8 @@
   .tenant-bar[hidden] { display: none; }
   .tenant-bar b { font-size: 16px; overflow-wrap: anywhere; min-width: 0; }
   .tenant-bar .home { padding: 0 8px; border: 1px solid rgb(255 255 255 / .6); border-radius: 999px; font-size: 12px; }
+  .tenant-bar .promote { padding: 2px 12px; border: 1px solid rgb(255 255 255 / .6); border-radius: 999px; color: #fff; text-decoration: none; white-space: nowrap; }
+  .tenant-bar .promote:hover { background: rgb(255 255 255 / .16); }
   .tenant-bar label { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; min-width: 0; white-space: nowrap; }
   .tenant-bar select { width: auto; max-width: 260px; min-width: 0; padding: 3px 8px; border: 1px solid rgb(255 255 255 / .6); border-radius: 6px; background: #fff; color: #1d2330; }
   .tenant-bar :focus-visible { outline-color: #fff; }
@@ -5667,6 +5669,8 @@
         bar.appendChild(el('span', { text: 'Tenant' }));
         bar.appendChild(el('b', { text: t.label }));
         if (t.home) bar.appendChild(el('span', { class: 'home', text: 'Home', title: 'Your own organization\u2019s eyetable' }));
+        if (me.promotes_to) bar.appendChild(el('a', { class: 'promote', href: 'promote.html', text: 'Promote to ' + me.promotes_to.name,
+          title: 'Compare with ' + me.promotes_to.label + ', and put what works here there' }));
         if (me.tenants && me.tenants.length > 1) {  // a super admin, or someone given several
           var pick = el('select', { title: 'Show another tenant\u2019s eyetable in this tab' });
           me.tenants.forEach(function (x) {

@@ -39,7 +39,8 @@ def allowed_folders() -> list[Path]:
     return [Path(p.strip()).resolve() for p in raw.split(";") if p.strip()]
 
 
-def check_folder(folder: str, server_files: bool = True) -> Path:
+def check_folder(folder: str, server_files: "bool | list[str]" = True) -> Path:
+    """`server_files`: whether folders on the server may be read, or a list of the only ones that may."""
     if not server_files:  # a tenant's eyetable (tenants.py): the server's folders aren't theirs
         raise FileSetProblem("files on the eyetable server can't be used here; drop the file on the page instead")
     if not folder or not folder.strip():
@@ -48,6 +49,9 @@ def check_folder(folder: str, server_files: bool = True) -> Path:
     if not path.is_absolute():
         raise FileSetProblem(f"{folder} isn't a full path; give it from the drive, like C:\\data\\ledgers")
     path = path.resolve()
+    if isinstance(server_files, list):  # a tenant's: what others may read isn't theirs to know
+        if not any(path == r or r in path.parents for r in (Path(f).resolve() for f in server_files)):
+            raise FileSetProblem(f"{path} isn't a folder this eyetable may read; ask your eyetable administrator")
     roots = allowed_folders()
     if roots and not any(path == r or r in path.parents for r in roots):
         raise FileSetProblem(f"{path} isn't in a folder eyetable may read (EYETABLE_FILE_FOLDERS: "
@@ -69,11 +73,12 @@ def check_pattern(pattern: str) -> str:
     return pattern
 
 
-def matching_files(folder: str, pattern: str, server_files: bool = True) -> list[Path]:
+def matching_files(folder: str, pattern: str, server_files: "bool | list[str]" = True) -> list[Path]:
     """The files in `folder` (not its subfolders) whose names match `pattern`, by name."""
     path, pattern = check_folder(folder, server_files), check_pattern(pattern)
     found = [f for f in path.iterdir()
-             if f.is_file() and fnmatch.fnmatch(f.name.lower(), pattern.lower()) and f.suffix.lower() in FILE_SUFFIXES]
+             if f.is_file() and (not isinstance(server_files, list) or path in f.resolve().parents)  # no links out of it
+             and fnmatch.fnmatch(f.name.lower(), pattern.lower()) and f.suffix.lower() in FILE_SUFFIXES]
     return sorted(found, key=lambda f: f.name.lower())
 
 

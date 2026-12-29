@@ -23,6 +23,9 @@ user manual; read the section for the feature you are touching before changing i
   - `dynamics.py` — Business Central and Dynamics 365 as a "dbtable" source, through their web APIs
   - `loadqueue.py`, `schedule.py`, `groups.py`, `incremental.py`, `resume.py` — queued, scheduled, incremental and resumable loads
   - `credentials.py`, `keys.py`, `signin.py`, `entra.py`, `google_auth.py` — secrets and sign-in
+  - `promote.py` — promoting sources, views, models and groups from one of a customer's tenants to the next on its path. The only code that
+    looks at two tenants at once: it gets both through `TenantLink.path`/`side`, which check who may. A stage's data, connections, secrets
+    and people stay its own; never drop or replace a table there. Anything not seamless is an `issue` on its item (`tests/test_promote.py`)
   - `tenants.py`, `control.py`, `provision.py`, `serving.py`, `people.py`, `network.py` — several tenants in one server. A customer
     has one tenant or several, and people are given tenants one by one (`control.members`). Each tenant has its own `create_app` over its own database. Never share state between them; a new API route must pass `tests/test_tenants.py`
 - `docs/` — GitHub Pages site. `docs/source_management/index.html` is the whole

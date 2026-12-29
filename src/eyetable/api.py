@@ -41,7 +41,7 @@ from eyetable.engine import SINGLE_TABLE_TYPES, Engine
 from eyetable.gsheets import SheetError, fetch_workbook, fetch_workbook_signed_in
 from eyetable.identifiers import SOURCE_NAME, normalize_tag, table_name
 from eyetable.query import MAX_LIMIT, QueryError, QueryRunner
-from eyetable import audit, billing, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, saved, targets
+from eyetable import audit, billing, cubes, dbconnect, entra, exports, filesets, hooks, jumpbox, keys, lineage, mcp, modeling, odata, promote, saved, targets
 from eyetable.loadqueue import LoadQueue
 from eyetable.curl import auth_scheme, build_collection, clean_statements, components, parse_curl, preview_statements, secret_places, stored_request
 from eyetable.curl import plan as curl_plan
@@ -332,6 +332,38 @@ class TenantChangeIn(BaseModel):
     customer: str | None = Field(default=None, max_length=80)
     paused: bool | None = None
     allow: list[str] | None = Field(default=None, max_length=50)
+    folders: list[str] | None = Field(default=None, max_length=50)
+
+
+class PathIn(BaseModel):
+    tenants: list[int] = Field(max_length=20)
+
+
+class PromoteIn(BaseModel):
+    items: list[str] = Field(min_length=1, max_length=5000)
+    seen: str = Field(max_length=64)  # the comparison they were picked from
+    schedules: bool = True  # new groups' schedules start there, if they're on here
+    load: bool = False  # load the promoted sources there straight away
+
+
+class PlaceIn(BaseModel):
+    """Where a source reads in another stage; only what its type has."""
+    model_config = {"populate_by_name": True}
+    tenant_id: int
+    same: bool = False  # exactly as here, its password or keys included
+    connection: str | None = Field(default=None, max_length=8000)
+    password: str | None = Field(default=None, max_length=1000)
+    schema_: str | None = Field(default=None, alias="schema", max_length=256)
+    jump: str | None = Field(default=None, max_length=64)
+    address: str | None = Field(default=None, max_length=1000)
+    secrets: dict[str, str] | None = None  # {where it goes in the request: its value}
+    command: str | None = Field(default=None, max_length=100_000)
+    folder: str | None = Field(default=None, max_length=1000)
+    pattern: str | None = Field(default=None, max_length=260)
+    uploads: bool = False
+    url: str | None = Field(default=None, max_length=2000)
+    tab: str | None = Field(default=None, max_length=200)
+    test: bool = True
 
 
 class BillingIn(BaseModel):
@@ -822,6 +854,7 @@ def create_app(
                 if (me or not person) else [],
                 "tenant": tenant.describe() if tenant else None,
                 "tenants": tenant.choices(person.email if person else None, request.state.role == "admin") if tenant else [],
+                "promotes_to": (lambda t: t and {k: t[k] for k in ("id", "name", "label")})(next_for(request)),
                 "bill": sees_bill(request)}
 
     async def noted(request: Request) -> None:
@@ -929,12 +962,17 @@ def create_app(
     def admin_change_tenant(tenant_id: int, body: TenantChangeIn) -> dict[str, Any]:
         """Rename a tenant, pause it (nobody signs in, nothing loads, its data stays) or resume it, say which
         private addresses its sources may reach, or which customer it is."""
-        return tenants_call(lambda: tenant.server.change(tenant_id, body.name, body.paused, body.allow, body.customer))
+        return tenants_call(lambda: tenant.server.change(tenant_id, body.name, body.paused, body.allow, body.customer, body.folders))
 
     @app.delete("/api/admin/tenants/{tenant_id}", dependencies=auth)
     def admin_remove_tenant(tenant_id: int) -> dict[str, Any]:
         """Take a tenant that has no eyetable and no people off the list. Never deletes data."""
         return tenants_call(lambda: {"removed": tenant.server.control.remove_tenant(tenant_id)})
+
+    @app.put("/api/admin/customers/{customer_id}/path", dependencies=auth)
+    def admin_set_path(customer_id: int, body: PathIn) -> dict[str, Any]:
+        """Link a customer's tenants into a promotion path, first to last (dev, test, prod); none takes it away."""
+        return tenants_call(lambda: {"path": [t["id"] for t in tenant.server.control.set_path(customer_id, body.tenants)]})
 
     @app.put("/api/admin/customers/{customer_id}/billing", dependencies=auth)
     def admin_change_billing(customer_id: int, body: BillingIn) -> dict[str, Any]:
@@ -943,6 +981,72 @@ def create_app(
         values = {"base_cents": body.base, "included": body.included, "extra_cents": body.extra, "notice_days": body.notice_days}
         return tenants_call(lambda: tenant.server.change_billing(
             customer_id, **{k: int(v * 100) if k.endswith("cents") else v for k, v in values.items() if v is not None}))
+
+    # -- promoting to the next tenant (promote.py): from this one, along the path, for who may change both ----
+
+    def path_for(request: Request) -> list[dict[str, Any]]:
+        if tenant is None:
+            return []
+        who = user_of(request) or ""
+        return tenant.path(who if "@" in who else None, request.state.role)
+
+    def next_for(request: Request) -> dict[str, Any] | None:
+        who = user_of(request) or ""
+        return tenant.next(who if "@" in who else None, request.state.role) if tenant else None
+
+    def promoting(request: Request, fn: Callable[[Any], Any]) -> Any:
+        power_only(request, "promoting to another tenant")
+        to = next_for(request)
+        if to is None:
+            raise HTTPException(409, "there's no next tenant you can promote to from here: a super admin links a customer's tenants, and "
+                                     "you need to be a power user in both")
+        try:
+            return jsonable_encoder(fn(to))
+        except promote.PromoteError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except users_mod.UsersError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+
+    def this_side() -> Any:
+        return tenant.side(tenant.server.control.tenant(tenant.id))
+
+    @app.get("/api/promotion", dependencies=auth)
+    def compare_with_next(request: Request) -> dict[str, Any]:
+        """Everything here against the next tenant on the path: what promoting each thing would change there, and
+        what wouldn't be seamless about it. Changes nothing."""
+        def go(to: dict[str, Any]) -> dict[str, Any]:
+            b = tenant.side(to)
+            return {"from": tenant.describe(), "to": {k: to[k] for k in ("id", "name", "label")}, "path": [{k: t[k] for k in ("id", "name", "label")} for t in path_for(request)],
+                    **promote.plan(this_side(), b), "past": b.store.list_promotions(tenant.id)}
+        return promoting(request, go)
+
+    @app.post("/api/promotion", dependencies=auth)
+    def promote_to_next(body: PromoteIn, request: Request) -> dict[str, Any]:
+        """Put the picked items into the next tenant. Its data, connections, passwords and people stay its own."""
+        return promoting(request, lambda to: promote.promote(this_side(), tenant.side(to), body.items, body.seen, user_of(request) or "API token",
+                                                             schedules=body.schedules, load=body.load))
+
+    @app.get("/api/promotion/places", dependencies=auth)
+    def promotion_places(request: Request) -> dict[str, Any]:
+        """Where each source reads at every stage of the path, without passwords."""
+        def go(_: Any) -> dict[str, Any]:
+            path = [t for t in path_for(request) if t["status"] == "active"]
+            sides = [tenant.side(t) for t in path]
+            return {"path": [{"id": s.id, "name": s.name, "label": s.label, "jumps": [j.name for j in s.store.list_jump_hosts()]} for s in sides],
+                    "sources": promote.places(sides)}
+        return promoting(request, go)
+
+    @app.put("/api/promotion/places/{name}", dependencies=auth)
+    def set_promotion_place(name: str, body: PlaceIn, request: Request) -> dict[str, Any]:
+        """Say where a source reads in a later stage: before it's promoted there, or after."""
+        def go(_: Any) -> dict[str, Any]:
+            path = path_for(request)
+            later = path[[t["id"] for t in path].index(tenant.id) + 1:]
+            to = next((t for t in later if t["id"] == body.tenant_id), None)
+            if to is None:
+                raise HTTPException(404, "that isn't a later stage of this path that you can change")
+            return promote.set_place(name, body.model_dump(by_alias=True, exclude={"tenant_id"}), this_side(), tenant.side(to), user_of(request) or "API token")
+        return promoting(request, go)
 
     # -- a customer's own bill, for its power users ----------------------------------------------------
 
@@ -2762,7 +2866,7 @@ def create_app(
         if not uploads:
             return {"folder": None, "pattern": None, "found": False, "searched": []}
         up = uploads[0]
-        if not engine.server_files:  # a tenant's: the server's own folders aren't looked through
+        if engine.server_files is not True:  # a tenant's: the server's own folders aren't looked through
             return {"folder": None, "pattern": up.filename, "found": False, "searched": []}
         path = filesets.find_upload(up.filename, up.size_bytes, up.sha256)
         return {"folder": str(path.parent) if path else None, "pattern": path.name if path else up.filename,
@@ -3108,11 +3212,23 @@ def create_app(
             """Users and customers (admins only: the page asks the API, which checks)."""
             return FileResponse(page.parent / "admin.html")
 
+        @app.get("/source_management/promote.html", include_in_schema=False)
+        def promote_page() -> FileResponse:
+            """Promoting to the next tenant (the page asks the API, which checks who may)."""
+            return FileResponse(page.parent / "promote.html")
+
         @app.get("/source_management/msal-redirect.html", include_in_schema=False)
         def msal_redirect() -> FileResponse:
             """Where Microsoft's sign-in popup returns (the page that opened it reads the result)."""
             return FileResponse(page.parent / "msal-redirect.html")
 
     app.state.group_runner = groups
-    app.state.store = store
+    app.state.store, app.state.engine, app.state.author = store, engine, author
+
+    def check_model(sql: str, destination: str) -> None:
+        """Raise if a model can't run here."""
+        model_call(lambda: run_model_sql(modeling.rows_sql(*(lambda m: (m, m["dialect"]))(compile_model(sql, destination))), destination, 1) and None)
+
+    app.state.check_model = check_model
+
     return app

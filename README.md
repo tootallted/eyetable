@@ -2150,6 +2150,42 @@ one. **Disable** stops them signing in to any. From the command line:
 that's already running finishes. Its data stays, and **Resume** brings it back.
 eyetable never deletes a tenant's data.
 
+**Promoting from one tenant to the next.** Build and try things in Dev, then put them in
+Test and later Prod without doing them again.
+
+1. On the admin page, **Path** beside a customer links its tenants in order, such as
+   Dev → Test → Prod. Work goes along the path one step at a time, never backwards.
+2. Open Source management in Dev and press **Promote to Test** in the coloured bar. The
+   page compares the two and lists what's new or changed: sources, views and
+   procedures, models, and groups with their schedules.
+3. Say where Test should read. **Where each stage reads** shows every source at every
+   stage, and **Set** gives a stage its own database, API address and keys, folder and
+   file pattern, or sheet. You can do this before the source gets there. It's checked
+   before it's saved, and promoting never changes it afterwards.
+4. Tick what works and press **Promote**. Ticking something also ticks what it reads, if
+   that isn't in Test yet.
+
+* **What goes:** which tables a source loads and how, new and wider columns, natural keys,
+  incremental columns, hidden tables, tags, SQL, and groups with their members and times.
+  New tables are made empty, so views and models work before the first load. New
+  groups start with the schedule on if it's on in Dev, unless you untick **Start new
+  schedules there**; a group that's already in Test keeps its on or off.
+* **What stays as it is in Test:** its data and history (nothing is replaced, emptied or
+  deleted, and nothing loads unless you tick **Load the promoted sources there now**),
+  its connections and passwords, its people, who sees which rows, and anything only
+  Test has. Dev's passwords and keys are copied only if you tick **Use exactly what
+  Dev uses** for a source. A saved secret with the same name in both is used as it is
+  in each.
+* **What isn't seamless is highlighted**, before you promote and in the report after. Red
+  can't go yet, such as a source with no password in Test or a table name already taken there.
+  Yellow goes, but is worth a look: a column only Test has, a key that doesn't
+  hold for Test's rows, a column Test's own database doesn't have yet, a source that
+  reads the same place as Dev. Each says what to do. **Promoted before** keeps the reports,
+  and both tenants' audit logs say who promoted what.
+* **Who can:** super admins, and people who are power users in both tenants of a step.
+* A folder on the eyetable server can be read by a customer's tenant only once a super admin
+  has listed it under **Folders** on the admin page.
+
 **API tokens.** A tenant's scripts and webhooks use a token from the admin page,
 which opens only that tenant with the role you give it. It's shown once and kept
 only as a hash. `EYETABLE_API_TOKEN` and `EYETABLE_HOOK_KEY` still work, for the
@@ -2183,7 +2219,7 @@ day. To end one sooner, pause it; to bring one back, resume it.
 
 **What a tenant's eyetable can't do**, that the home one can:
 
-* load from folders on the server
+* load from folders on the server, except ones a super admin lists under **Folders**
 * use `${NAME}` settings from `.env`; its passwords are entered on the page
 * reach private addresses, such as the server itself or its network. A super
   admin can allow one, as `host:port`, under **Addresses**. A tenant's own jump

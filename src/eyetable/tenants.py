@@ -88,6 +88,39 @@ class TenantLink:
         found = self.server.control.check_token(given)
         return found if found and found["tenant_id"] == self.id else None
 
+    # -- promotion (promote.py): the only way from one tenant to another, and only along the customer's path
+
+    def path(self, email: str | None, role: str) -> list[dict[str, Any]]:
+        """The part of its customer's promotion path someone may promote along: every stage for a super admin (or the
+        server's own token), and for anyone else those they're a power user in, as long as they join up with this one."""
+        control = self.server.control
+        path = control.path_of(self.id)
+        if role != "admin":
+            power = {t for t, r in control.roles_of(email).items() if r == "power"} if email and control.may_sign_in(email) else set()
+            here = next((i for i, t in enumerate(path) if t["id"] == self.id), 0)
+            first = last = here
+            while first > 0 and path[first - 1]["id"] in power:
+                first -= 1
+            while last + 1 < len(path) and path[last + 1]["id"] in power:
+                last += 1
+            path = path[first:last + 1] if self.id in power else []
+        return path if len(path) > 1 else []
+
+    def next(self, email: str | None, role: str) -> dict[str, Any] | None:
+        path = self.path(email, role)
+        ids = [t["id"] for t in path]
+        at = ids.index(self.id) + 1 if self.id in ids else len(ids)
+        return path[at] if at < len(path) else None
+
+    def side(self, tenant: dict[str, Any]) -> Any:
+        """A stage of the path, to promote from or to."""
+        from eyetable.promote import Side
+
+        app = self.server.app(tenant["id"]) if tenant["status"] == ACTIVE else None
+        if app is None:
+            raise UsersError(f"{tenant['label']}'s eyetable isn't running, so nothing can be promoted to or from it", 409)
+        return Side(tenant, app)
+
 
 # (the tenant's row, its link, its database logins, its encryption key) -> its eyetable; for home, the last two are None
 Build = Callable[[dict[str, Any], TenantLink, "dict[str, str] | None", "str | None"], Any]
@@ -151,6 +184,7 @@ class Tenants:
                         continue
                     self._apps[t["id"]] = app
                 app.state.store.network.guard.allow = set(t["allow"])
+                app.state.engine.server_files = t["folders"]
             for customer_id in {t["customer_id"] for t in self.control.list_tenants() if t["id"] in self._apps and not t["home"]}:
                 if time.monotonic() - self._counted.get(customer_id, -1e9) >= COUNT_EVERY_S:
                     try:
@@ -260,7 +294,8 @@ class Tenants:
             self.sync()
         return self._one(tenant_id)
 
-    def change(self, tenant_id: int, name: str | None, paused: bool | None, allow: list[str] | None, customer: str | None = None) -> dict[str, Any]:
+    def change(self, tenant_id: int, name: str | None, paused: bool | None, allow: list[str] | None, customer: str | None = None,
+               folders: list[str] | None = None) -> dict[str, Any]:
         t = self.control.tenant(tenant_id)
         if customer is not None:
             t = self.control.give_to_customer(tenant_id, customer)
@@ -268,6 +303,8 @@ class Tenants:
             self.control.rename_tenant(tenant_id, name)
         if allow is not None:
             self.control.allow_addresses(tenant_id, allow)
+        if folders is not None:
+            self.control.allow_folders(tenant_id, folders)
         if paused is not None:
             self.control.pause_tenant(tenant_id, paused)
             if not paused and self._ended(t["customer_id"]):  # they came back
