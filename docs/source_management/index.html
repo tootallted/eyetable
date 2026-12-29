@@ -61,6 +61,15 @@
   :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   code, .mono { font-family: var(--mono); font-size: .92em; }
 
+  /* which tenant's eyetable this is: across the top, in the tenant's own colour, and still there while scrolling */
+  .tenant-bar { position: sticky; top: 0; z-index: 15; display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap;
+                padding: 7px 24px; background: var(--tenant, #334155); color: #fff; font-size: 13.5px; }
+  .tenant-bar[hidden] { display: none; }
+  .tenant-bar b { font-size: 16px; overflow-wrap: anywhere; min-width: 0; }
+  .tenant-bar .home { padding: 0 8px; border: 1px solid rgb(255 255 255 / .6); border-radius: 999px; font-size: 12px; }
+  .tenant-bar label { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; min-width: 0; white-space: nowrap; }
+  .tenant-bar select { width: auto; max-width: 260px; min-width: 0; padding: 3px 8px; border: 1px solid rgb(255 255 255 / .6); border-radius: 6px; background: #fff; color: #1d2330; }
+  .tenant-bar :focus-visible { outline-color: #fff; }
   header.top {
     display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
     padding: 14px 24px; background: var(--surface); border-bottom: 1px solid var(--border);
@@ -111,7 +120,7 @@
   #top-msg:empty { display: none; }
 
   main { padding: 24px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
-  @media (max-width: 900px) { main { padding: 16px; } header.top { padding: 12px 16px; } }
+  @media (max-width: 900px) { main { padding: 16px; } header.top { padding: 12px 16px; } .tenant-bar { padding: 7px 16px; } }
 
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); min-width: 0; }
   .card > h2, .card-head { margin: 0; padding: 16px 20px 0; }
@@ -736,6 +745,7 @@
 </style>
 </head>
 <body class="locked">
+<div class="tenant-bar" id="tenant-bar" role="region" aria-label="Tenant" hidden></div>
 <header class="top">
   <div class="brand"><b>eyetable</b><span>Source management</span></div>
   <span class="pill" id="status"><span class="dot"></span><span id="status-text">Not connected</span></span>
@@ -3929,10 +3939,10 @@
     // -- query window ------------------------------------------------------
     var KEY_SQL = 'eyetable.querySql', KEY_DOCK = 'eyetable.dock';
     var QUERY_ONLY = new URLSearchParams(location.search).get('view') === 'query';
+    var PAGE_TITLE = QUERY_ONLY ? 'eyetable \u00b7 Query' : document.title;
     if (QUERY_ONLY) {
+      document.title = PAGE_TITLE;
       document.body.classList.add('query-only');
-      document.title = 'eyetable \u00b7 Query';
-      document.documentElement.style.setProperty('--top-h', document.querySelector('header.top').offsetHeight + 'px');
     }
     var query = { schema: null, result: null, running: false, height: 0, collapsed: false };
     var dock = $('dock');
@@ -5631,6 +5641,48 @@
       reader: 'Look and query, but not change anything'
     };
 
+    // Room for what stays at the top: the tenant's bar, and in the query window's own tab the header too.
+    function fitTop() {
+      var bar = $('tenant-bar').offsetHeight, root = document.documentElement.style;
+      root.setProperty('--top-h', bar + document.querySelector('header.top').offsetHeight + 'px');
+      root.scrollPaddingTop = bar ? bar + 8 + 'px' : '';
+    }
+
+    var topSize = new ResizeObserver(fitTop);  // the header wraps on a narrow screen, and fills in after signing in
+    topSize.observe($('tenant-bar'));
+    topSize.observe(document.querySelector('header.top'));
+
+    // Which tenant's eyetable this tab shows: a bar across the top in that tenant's colour, and the tab's
+    // title. Nothing when the server has no tenants. admin.html has the same colours.
+    var TENANT_COLOURS = ['#0f766e', '#7c3aed', '#b45309', '#1d4ed8', '#be185d', '#15803d', '#a21caf', '#4d7c0f'];
+    function renderTenant(me) {
+      var bar = clear($('tenant-bar')), t = me && me.tenant;
+      bar.hidden = !t;
+      document.title = (t ? t.name + ' \u00b7 ' : '') + PAGE_TITLE;
+      if (t) {
+        bar.style.setProperty('--tenant', t.home ? '#334155' : TENANT_COLOURS[t.id % TENANT_COLOURS.length]);
+        bar.appendChild(el('span', { text: 'Tenant' }));
+        bar.appendChild(el('b', { text: t.name }));
+        if (t.home) bar.appendChild(el('span', { class: 'home', text: 'Home', title: 'Your own organization\u2019s eyetable' }));
+        if (me.tenants && me.tenants.length > 1) {  // a super admin
+          var pick = el('select', { title: 'Show another tenant\u2019s eyetable in this tab' });
+          me.tenants.forEach(function (x) {
+            var o = el('option', { value: String(x.id), text: x.name + (x.status === 'active' ? '' : x.status === 'paused' ? ' (paused)' : ' (not set up)') });
+            o.disabled = x.status !== 'active';
+            o.selected = x.id === t.id;
+            pick.appendChild(o);
+          });
+          pick.addEventListener('change', function () {
+            write('sessionStorage', KEY_TENANT, pick.value);
+            location.reload();  // nothing of the tenant shown before stays on the page
+          });
+          var label = el('label', { text: 'Switch tenant' });
+          label.appendChild(pick);
+          bar.appendChild(label);
+        }
+      }
+    }
+
     // Who is signed in, in the header.
     function renderSession() {
       var top = clear($('session-top'));
@@ -5642,6 +5694,7 @@
       document.body.classList.toggle('role-reader', signedIn && role === 'reader');
       document.body.classList.toggle('role-operator', signedIn && role === 'operator');
       document.body.classList.toggle('limited', !!(signedIn && me && me.limited));
+      renderTenant(signedIn ? me : null);
       if (!signedIn || !me || !me.email) top.appendChild(signInLink());  // not signed in as a person: offer it
       if (!signedIn || !me) return;
       if (me.email) {
@@ -5654,22 +5707,6 @@
       }
       $('bill-box').hidden = !(me.tenant && !me.tenant.home);  // the home one isn't billed
       if ($('bill-box').hidden) $('bill-panel').hidden = true;
-      if (me.tenants && me.tenants.length > 1) {  // a super admin: which tenant's eyetable this tab shows
-        var pick = el('select', { 'aria-label': 'Tenant', title: 'Which tenant\u2019s eyetable this tab shows' });
-        me.tenants.forEach(function (t) {
-          var o = el('option', { value: String(t.id), text: t.name + (t.status === 'active' ? '' : t.status === 'paused' ? ' (paused)' : ' (not set up)') });
-          o.disabled = t.status !== 'active';
-          o.selected = !!(me.tenant && me.tenant.id === t.id);
-          pick.appendChild(o);
-        });
-        pick.addEventListener('change', function () {
-          write('sessionStorage', KEY_TENANT, pick.value);
-          location.reload();  // nothing of the tenant shown before stays on the page
-        });
-        top.appendChild(pick);
-      } else if (me.tenant) {
-        top.appendChild(el('span', { class: 'role', text: me.tenant.name, title: 'The organization you belong to' }));
-      }
       if (role) top.appendChild(el('span', { class: 'role', text: ROLE_NAMES[role] || role,
         title: (ROLE_WHAT[role] || '') + (me.limited ? '. You see ' + me.sees : '') }));
       if (role === 'admin') top.appendChild(el('a', { class: 'link', href: 'admin.html', text: 'Admin',
