@@ -323,7 +323,9 @@ def next_normal(was: dict[str, Any] | None, now: dict[str, Any], full: bool, odd
             if odd:
                 columns[c] = old
             elif not full:
-                columns[c] = {**old, "kind": columns[c]["kind"] or old["kind"]}
+                # a column with nothing in it comes as text, which says nothing about what it holds
+                kind = columns[c]["kind"] if columns[c]["filled"] or not old["filled"] else None
+                columns[c] = {**old, "kind": kind or old["kind"]}
         elif not full or not now["columns"] or _full(old) < 0.05:
             columns[c] = old
     if not full:  # a column that left has been said once, unless this load was too small to tell
