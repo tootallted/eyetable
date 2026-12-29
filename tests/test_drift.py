@@ -140,6 +140,38 @@ def test_an_incremental_column_that_left_loads_in_full_instead(store, engine, er
     assert (r.status, r.mode, r.warnings) == ("succeeded", "incremental", [])
 
 
+def test_a_column_left_empty_by_an_incremental_load_keeps_its_type(tmp_path, store, engine):
+    db = sa.create_engine(f"sqlite:///{tmp_path / 'visits.db'}")
+
+    def add(start, amounts):
+        with db.begin() as conn:
+            for i, amount in enumerate(amounts, start):
+                conn.exec_driver_sql("INSERT INTO visits VALUES (?, ?, ?)", (i, CITIES[i % 5], amount))
+
+    def bring(start, amounts):
+        add(start, amounts)
+        [r] = engine.reload_source("clinic", incremental=True)
+        assert r.status == "succeeded" and r.rows >= len(amounts), r
+        return r.warnings
+
+    with db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE visits (id INTEGER, city TEXT, copay)")
+    add(0, [None if i % 2 else i + 0.5 for i in range(100)])  # a column that's often empty
+    engine.load_db_objects(str(db.url), [{"schema": "main", "name": "visits", "kind": "table", "source": "clinic"}])
+    table = store.search_runs(limit=1)[0].target_table
+    keys.choose_key(store, table, ["id"])
+    engine.reload_source("clinic")
+    keys.choose_increment(store, table, "id")
+    some = [i + 0.5 for i in range(29)]
+    for start in (1000, 2000):  # rows that have none yet, then rows that do (each load brings the last row again)
+        assert bring(start, [None] * 30) == []
+        assert bring(start + 500, [*some, None]) == []
+    assert bring(3000, [None] * 30) == []
+    [changed] = bring(4000, [*some, "n/a"])  # a real change is still said
+    assert "copay was a number column and now comes as text" in changed
+    db.dispose()
+
+
 def test_a_source_that_cant_be_reached_is_still_an_error(store, engine, erp):
     db, table = erp
     with db.begin() as conn:
