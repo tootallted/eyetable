@@ -8,8 +8,19 @@ from collections import defaultdict, deque
 from starlette.requests import Request
 
 
+def _one_caller(address: str) -> str:
+    """What to count `address` under. An IPv6 connection comes with at least a whole /64 to pick addresses
+    from, so that block is one caller; otherwise each new address would bring a new set of guesses."""
+    ip = ipaddress.ip_address(address)
+    if ip.version == 4:
+        return str(ip)
+    if ip.ipv4_mapped:  # ::ffff:198.51.100.7 is an IPv4 caller, not one of a block
+        return str(ip.ipv4_mapped)
+    return str(ipaddress.ip_network((ip.packed[:8] + bytes(8), 64)))
+
+
 def client_ip(request: Request) -> str:
-    """The caller's address, as told by whatever carries requests to this machine.
+    """The caller's address (for IPv6, its /64 block), as told by whatever carries requests to this machine.
 
     A tunnel (cloudflared, Tailscale Funnel) runs here, so its requests come from
     loopback and name the real caller in a header. Headers are only read then;
@@ -28,11 +39,14 @@ def client_ip(request: Request) -> str:
     except ValueError:
         loopback = peer in ("localhost", "testclient")
     if not loopback:
-        return peer
+        try:
+            return _one_caller(peer)
+        except ValueError:
+            return peer
     chain = request.headers.getlist("x-forwarded-for")
     told = chain[-1].rpartition(",")[2] if chain else request.headers.get("cf-connecting-ip", "")
     try:
-        return str(ipaddress.ip_address(told.strip()))
+        return _one_caller(told.strip())
     except ValueError:
         return peer
 

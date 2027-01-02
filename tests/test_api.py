@@ -168,6 +168,32 @@ def test_an_address_split_over_two_headers_uses_the_last():
     assert client_ip(Request({"type": "http", "client": ("127.0.0.1", 1), "headers": headers})) == REAL
 
 
+@pytest.mark.parametrize("header", [None, "X-Forwarded-For", "CF-Connecting-IP"])
+def test_an_ipv6_block_counts_as_one_caller(header):
+    from starlette.requests import Request
+
+    from eyetable.ratelimit import client_ip
+
+    def counted(address):
+        headers = [(header.lower().encode(), address.encode())] if header else []
+        return client_ip(Request({"type": "http", "client": ("127.0.0.1" if header else address, 1), "headers": headers}))
+
+    assert counted("2001:db8:1:2::1") == counted("2001:db8:1:2:ffff:abcd:9:8") == counted("2001:0DB8:1:2::7")
+    assert counted("2001:db8:1:2::1") != counted("2001:db8:1:3::1")  # the next block is someone else
+    assert counted("198.51.100.7") == counted("::ffff:198.51.100.7") == "198.51.100.7"  # IPv4: each on its own
+    assert counted("198.51.100.8") != counted("198.51.100.7")
+
+
+def test_hopping_between_ipv6_addresses_does_not_dodge_the_lockout(store):
+    client = TestClient(create_app(Engine(store), TOKEN, auth_failures_per_15_minutes=2))
+
+    def call(address, token="nope"):
+        return client.get("/api/sources", headers={"Authorization": f"Bearer {token}", "X-Forwarded-For": address}).status_code
+
+    assert [call(f"2001:db8:1:2::{n}") for n in range(1, 5)] == [401, 401, 429, 429]
+    assert call("2001:db8:1:3::1", TOKEN) == 200
+
+
 @pytest.mark.parametrize("server_reads_headers", [True, False])
 @pytest.mark.parametrize("tunnel", TUNNELS)
 def test_changing_the_made_up_address_does_not_dodge_the_lockout(store, tunnel, server_reads_headers):

@@ -2214,7 +2214,8 @@ hour, and an IP that sends 10 wrong tokens in 15 minutes is locked out until
 the window passes. Behind a tunnel (Cloudflare's, or Tailscale Funnel) the
 client IP is the one the tunnel reports, which is trusted only on connections
 from this machine; an address the caller makes up is ignored, so it can't be
-used to get around the lockout. The page works only while this PC and the script are running.
+used to get around the lockout. An IPv6 connection comes with a whole block of
+addresses (a /64), so the block counts as one client. The page works only while this PC and the script are running.
 
 To have it start every time you log in to Windows (hidden, restarted if it
 fails), register the scheduled task once:
