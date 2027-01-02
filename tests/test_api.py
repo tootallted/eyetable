@@ -137,3 +137,64 @@ def test_client_ip_trusts_cloudflare_header_only_from_loopback():
     assert client_ip(req("::1", "198.51.100.7")) == "198.51.100.7"
     assert client_ip(req("192.0.2.1", "198.51.100.7")) == "192.0.2.1"
     assert client_ip(req("127.0.0.1")) == "127.0.0.1"
+    assert client_ip(req("127.0.0.1", "not an address")) == "127.0.0.1"
+
+
+REAL, FORGED = "198.51.100.7", "203.0.113.50"
+TUNNELS = {  # what reaches eyetable when the caller, at REAL, makes up every header they can
+    "tailscale": {"X-Forwarded-For": REAL, "CF-Connecting-IP": FORGED},
+    "cloudflare": {"X-Forwarded-For": f"{FORGED}, {REAL}", "CF-Connecting-IP": REAL},
+}
+
+
+@pytest.mark.parametrize("tunnel", TUNNELS)
+def test_a_made_up_address_does_not_replace_the_tunnels(tunnel):
+    from starlette.requests import Request
+
+    from eyetable.ratelimit import client_ip
+
+    headers = [(k.lower().encode(), v.encode()) for k, v in TUNNELS[tunnel].items()]
+    assert client_ip(Request({"type": "http", "client": ("127.0.0.1", 1), "headers": headers})) == REAL
+    # from anywhere but this machine, no header is believed
+    assert client_ip(Request({"type": "http", "client": ("192.0.2.1", 1), "headers": headers})) == "192.0.2.1"
+
+
+def test_an_address_split_over_two_headers_uses_the_last():
+    from starlette.requests import Request
+
+    from eyetable.ratelimit import client_ip
+
+    headers = [(b"x-forwarded-for", FORGED.encode()), (b"x-forwarded-for", REAL.encode())]
+    assert client_ip(Request({"type": "http", "client": ("127.0.0.1", 1), "headers": headers})) == REAL
+
+
+@pytest.mark.parametrize("server_reads_headers", [True, False])
+@pytest.mark.parametrize("tunnel", TUNNELS)
+def test_changing_the_made_up_address_does_not_dodge_the_lockout(store, tunnel, server_reads_headers):
+    """Through a real server, whether or not it works out the caller's address itself."""
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+
+    app = create_app(Engine(store), TOKEN, auth_failures_per_15_minutes=2)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", proxy_headers=server_reads_headers))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline, "the server didn't start"
+            time.sleep(0.02)
+        url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/api/sources"
+
+        def call(made_up, token="nope", real=REAL):
+            headers = {k: v.replace(FORGED, made_up).replace(REAL, real) for k, v in TUNNELS[tunnel].items()}
+            return httpx.get(url, headers={**headers, "Authorization": f"Bearer {token}"}, trust_env=False).status_code
+
+        assert [call(f"203.0.113.{n}") for n in range(1, 5)] == [401, 401, 429, 429]
+        assert call("203.0.113.9", TOKEN, real="198.51.100.8") == 200  # someone else isn't locked out with them
+    finally:
+        server.should_exit = True
+        thread.join(10)

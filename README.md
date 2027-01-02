@@ -2211,9 +2211,10 @@ exits. Logs go to `logs/` (gitignored).
 The tunnel URL is public, so the API protects itself: every call needs the
 token, each client IP is limited to 240 requests a minute and 120 uploads an
 hour, and an IP that sends 10 wrong tokens in 15 minutes is locked out until
-the window passes. Behind the tunnel the client IP comes from Cloudflare's
-`CF-Connecting-IP` header, which is trusted only on connections from this
-machine. The page works only while this PC and the script are running.
+the window passes. Behind a tunnel (Cloudflare's, or Tailscale Funnel) the
+client IP is the one the tunnel reports, which is trusted only on connections
+from this machine; an address the caller makes up is ignored, so it can't be
+used to get around the lockout. The page works only while this PC and the script are running.
 
 To have it start every time you log in to Windows (hidden, restarted if it
 fails), register the scheduled task once:

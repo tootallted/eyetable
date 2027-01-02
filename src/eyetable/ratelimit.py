@@ -9,19 +9,32 @@ from starlette.requests import Request
 
 
 def client_ip(request: Request) -> str:
-    """The caller's address.
+    """The caller's address, as told by whatever carries requests to this machine.
 
-    Behind a Cloudflare tunnel every request arrives from cloudflared on this
-    machine, so the real client is in CF-Connecting-IP. That header is only
-    trusted when the direct peer is loopback; anyone else could forge it.
+    A tunnel (cloudflared, Tailscale Funnel) runs here, so its requests come from
+    loopback and name the real caller in a header. Headers are only read then;
+    anyone else could forge them. X-Forwarded-For comes first, and only its last
+    entry counts: Cloudflare adds the caller to the end and Tailscale replaces the
+    whole header, so what a caller puts there never wins. CF-Connecting-IP is
+    only for a tunnel that sends nothing else: Tailscale passes a caller's own
+    one straight through, so believing it would let them dodge the lockout.
+
+    uvicorn normally does the X-Forwarded-For part first, and the peer is then
+    already the caller; this doesn't depend on it.
     """
     peer = request.client.host if request.client else ""
     try:
         loopback = ipaddress.ip_address(peer).is_loopback
     except ValueError:
         loopback = peer in ("localhost", "testclient")
-    forwarded = request.headers.get("cf-connecting-ip", "").strip()
-    return forwarded if loopback and forwarded else peer
+    if not loopback:
+        return peer
+    chain = request.headers.getlist("x-forwarded-for")
+    told = chain[-1].rpartition(",")[2] if chain else request.headers.get("cf-connecting-ip", "")
+    try:
+        return str(ipaddress.ip_address(told.strip()))
+    except ValueError:
+        return peer
 
 
 class SlidingWindow:
