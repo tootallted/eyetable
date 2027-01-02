@@ -50,7 +50,7 @@ from eyetable.google_auth import GoogleAuthError, GoogleConnection
 from eyetable import notify
 from eyetable.groups import KEEP, GroupRunner
 from eyetable import msfiles
-from eyetable.signin import SignIn, SignInError
+from eyetable.signin import SignIn, SignInError, TooManyPasswords
 from eyetable import access as access_mod
 from eyetable import users as users_mod
 from eyetable import passwords
@@ -725,11 +725,15 @@ def create_app(
                                               + (", choosing a new one" if body.new_password else "")}
             return out
         except SignInError as exc:
-            if body.provider == "password" and exc.status in (401, 403) and front.directory.people.get_user_role((body.email or "").strip().lower()):
-                logged(body.email.strip().lower(), {"action": "Sign-in with a password was refused"})
+            email = (body.email or "").strip().lower()
+            if body.provider == "password" and exc.status in (401, 403) and front.directory.people.get_user_role(email):
+                paused = front.password_failures.blocked(email)
+                logged(email, {"action": "Sign-in with a password was refused" +
+                                         (", and is paused after too many wrong ones" if paused else "")})
             if exc.status in (401, 403):
                 auth_failures.hit(client_ip(request))
-            raise HTTPException(exc.status, str(exc)) from None
+            headers = {"Retry-After": str(int(exc.wait) + 1)} if isinstance(exc, TooManyPasswords) else None
+            raise HTTPException(exc.status, str(exc), headers=headers) from None
 
     # -- passwords (passwords.py): forgot, reset, and the emails --------------------------
 
@@ -784,6 +788,7 @@ def create_app(
         if people.get_user_role(email) is None:
             raise HTTPException(403, f"{email} can't sign in at the moment; ask an admin")
         people.set_password(email, passwords.hash_password(body.new_password), False)
+        front.lift_password_pause(email)
         request.state.user, request.state.change = email, {"action": "Chose a new password with an emailed link"}
         return front.sign_in_password(email, body.new_password)
 
@@ -792,6 +797,7 @@ def create_app(
         is given it to pass on."""
         temp = passwords.temporary_password()
         directory.people.set_password(email, passwords.hash_password(temp), True)
+        front.lift_password_pause(email)
         try:
             send_mail(email, passwords.welcome_email(email, temp, page_url_of(request, page_url), reset=reset))
             return {"emailed": True}

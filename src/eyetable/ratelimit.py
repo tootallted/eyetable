@@ -85,6 +85,11 @@ class SlidingWindow:
                 return max(events[0] + self.window - now, 0.0)
             events.append(now)
             if len(self._events) > 10_000:  # forget idle callers so memory stays bounded
-                for k in [k for k, v in self._events.items() if not v]:
+                for k in [k for k, v in self._events.items() if not v or v[-1] <= now - self.window]:
                     del self._events[k]
             return 0.0
+
+    def clear(self, key: str) -> None:
+        """Start `key` afresh."""
+        with self._lock:
+            self._events.pop(key, None)

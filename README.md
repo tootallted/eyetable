@@ -2006,8 +2006,15 @@ group emails).
 * **The Password column** on the admin page says **None** (Google or Microsoft
   only), **Temporary** or **Set**. The hash never leaves the server.
 * **Refused:** a disabled user, a wrong password and an unknown address all get
-  the same "wrong email address or password". Repeated failures from one address
+  the same "wrong email address or password". Repeated failures from one caller
   are blocked for a while, as for the API token.
+* **Too many wrong passwords:** after 10 for one email address in 15 minutes,
+  wherever they came from, its password sign-in is paused until the oldest is 15
+  minutes old; even the right password waits. Google and Microsoft sign-in still
+  work, and **Forgot password?** or an admin's **Reset password** ends the pause
+  at once, so nobody can shut someone out by guessing. It's the same for an
+  address that isn't a user. The change log says when a user's was paused. A
+  restart of eyetable also ends it.
 
 API: `POST /api/session` with `{"provider": "password", "email", "password"}`
 (plus `"new_password"` after a 409 for a temporary one),

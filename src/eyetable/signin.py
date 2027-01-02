@@ -35,6 +35,8 @@ from typing import Any
 
 import httpx
 
+from eyetable.ratelimit import SlidingWindow
+
 PREFIX = "ets1."
 GOOGLE_TOKENINFO = "https://oauth2.googleapis.com/tokeninfo"
 # The OAuth client of the page's "Sign in with Google" (public, like the page's own copy).
@@ -43,10 +45,21 @@ PERSONAL_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"  # the tenant ID of per
 MICROSOFT_LOGIN = "https://login.microsoftonline.com"
 
 
+WRONG_PASSWORDS = 10  # for one email address in 15 minutes
+
+
 class SignInError(ValueError):
     def __init__(self, message: str, status: int = 401):
         super().__init__(message)
         self.status = status
+
+
+class TooManyPasswords(SignInError):
+    """An address has had too many wrong passwords; `wait` seconds until it may have another try."""
+
+    def __init__(self, message: str, wait: float):
+        super().__init__(message, 429)
+        self.wait = wait
 
 
 @dataclass
@@ -87,6 +100,8 @@ class SignIn:
         self._jwks: Any = None
         self._lock = threading.Lock()
         self.directory: Any = None  # users.Directory: the users table (set by create_app)
+        # Wrong passwords for each email address, wherever they come from (ratelimit.py counts callers)
+        self.password_failures = SlidingWindow(WRONG_PASSWORDS, 900)
 
     # -- what the page may offer -------------------------------------------------
 
@@ -203,6 +218,10 @@ class SignIn:
             self.directory.people.touch_sign_in(person.email, person.provider, person.name)
         return {**self.session_for(person), "role": role}
 
+    def lift_password_pause(self, email: str) -> None:
+        """Forget an address's wrong passwords: the right one was given, or it has a new one."""
+        self.password_failures.clear(email.strip().lower())
+
     def sign_in_password(self, email: str, password: str, new_password: str | None = None) -> dict[str, Any]:
         """Sign in with an email address and password (passwords.py). A temporary password needs
         `new_password` too: the first answer without one is a 409 asking for it."""
@@ -211,12 +230,20 @@ class SignIn:
         if not self.directory:
             raise SignInError("signing in with a password isn't available on this server", 400)
         email = (email or "").strip().lower()
+        # Counted before it's checked, so guesses sent all at once can't slip past, and for any address,
+        # so the answer doesn't tell who is a user.
+        wait = self.password_failures.hit(email)
+        if wait:
+            minutes = int(wait // 60) + 1
+            raise TooManyPasswords(f"too many wrong passwords for this email address; try again in {minutes} "
+                                   f"minute{'' if minutes == 1 else 's'}, or use Forgot password", wait)
         row = self.directory.people.get_password(email) if email else None
         role = self.role_of(email) if row else None
         stored = row["password_hash"] if row else None
         ok = pw.check_password(password or "", stored or _DUMMY_HASH)  # the same work whether or not they're a user
         if not (row and stored and role and ok):
             raise SignInError("wrong email address or password", 401)
+        self.lift_password_pause(email)
         if row["must_change_password"]:
             if pw.expired(row["password_set_at"], True):
                 raise SignInError("that temporary password has expired; use Forgot password, or ask an admin to reset it", 401)
