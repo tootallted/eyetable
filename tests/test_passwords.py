@@ -147,3 +147,113 @@ def test_google_microsoft_and_password_are_one_profile(app):
     assert users["ann@example.com"]["password"] == "temporary"
     s = signin.session_for(Person("ann@example.com", "google", None))["session"]
     assert c.get("/api/session", headers={"Authorization": f"Bearer {s}"}).json()["role"] == "operator"
+
+
+def sign_in(c, email, password, caller, **more):
+    """A password sign-in from an address of its own, so only the limit for the email address counts."""
+    return c.post("/api/session", headers={"X-Forwarded-For": caller},
+                  json={"provider": "password", "email": email, "password": password, **more})
+
+
+def add_ann(c, app):
+    c.put("/api/admin/users/ann@example.com", headers=ADMIN, json={"role": "reader"})
+    app.state.load_queue.engine.store.set_password("ann@example.com", pw.hash_password("good password one"), False)
+
+
+def guess(c, email, start=1, n=10):
+    return [sign_in(c, email, f"guess {i}", f"198.51.100.{i}").status_code for i in range(start, start + n)]
+
+
+def test_wrong_passwords_from_many_addresses_pause_the_account(app):
+    c = TestClient(app)
+    add_ann(c, app)
+    c.put("/api/admin/users/bob@example.com", headers=ADMIN, json={"role": "reader"})
+    bob = temp_from(mail(app)[-1][2])
+    assert guess(c, "ann@example.com", n=12) == [401] * 10 + [429] * 2
+    right = sign_in(c, " ANN@example.com ", "good password one", "203.0.113.1")  # however it's typed, and from anywhere
+    assert right.status_code == 429 and 0 < int(right.headers["retry-after"]) <= 901
+    assert "Forgot password" in right.json()["detail"]
+    assert sign_in(c, "bob@example.com", bob, "203.0.113.1").status_code == 409  # no one else is paused
+    actions = [e["action"] for e in c.get("/api/audit?text=paused", headers=ADMIN).json()["entries"]]
+    assert actions == ["Sign-in with a password was refused, and is paused after too many wrong ones"]
+
+
+def test_the_pause_does_not_tell_who_is_a_user(app):
+    c = TestClient(app)
+    add_ann(c, app)
+    answers = {}
+    for email in ("ann@example.com", "stranger@example.com"):
+        answers[email] = [(r.status_code, r.json()) for r in (sign_in(c, email, "nope", f"198.51.100.{i}") for i in range(12))]
+    assert answers["ann@example.com"] == answers["stranger@example.com"]
+
+
+def test_the_right_password_starts_the_count_again(app):
+    c = TestClient(app)
+    add_ann(c, app)
+    assert guess(c, "ann@example.com", n=9) == [401] * 9
+    assert sign_in(c, "ann@example.com", "good password one", "203.0.113.1").status_code == 200
+    assert guess(c, "ann@example.com", start=20, n=10) == [401] * 10
+
+
+def test_a_new_password_ends_the_pause(app):
+    c = TestClient(app)
+    add_ann(c, app)
+    guess(c, "ann@example.com")
+    c.post("/api/password/forgot", json={"email": "ann@example.com", "page_url": PAGE})
+    token = re.search(r"#reset=([^&\s]+)&email=", mail(app)[-1][2]).group(1)
+    done = c.post("/api/password/reset", json={"token": token, "new_password": "brand new password"})
+    assert done.status_code == 200 and done.json()["session"]
+    guess(c, "ann@example.com", start=20)
+    assert sign_in(c, "ann@example.com", "brand new password", "203.0.113.1").status_code == 429
+    c.post("/api/admin/users/ann@example.com/reset-password", headers=ADMIN, json={"page_url": PAGE})
+    temp = temp_from(mail(app)[-1][2])
+    assert sign_in(c, "ann@example.com", temp, "203.0.113.1", new_password="my own password").status_code == 200
+
+
+def test_google_still_signs_in_while_passwords_are_paused(app, monkeypatch):
+    from eyetable.signin import Person
+
+    c = TestClient(app)
+    add_ann(c, app)
+    guess(c, "ann@example.com")
+    monkeypatch.setattr(SignIn, "verify_google", lambda self, token: Person("ann@example.com", "google", "Ann"))
+    assert c.post("/api/session", json={"provider": "google", "token": "a-google-token"}).status_code == 200
+
+
+def test_the_pause_ends_by_itself_and_guesses_at_once_cannot_slip_past(app, store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from eyetable.ratelimit import SlidingWindow
+    from eyetable.signin import SignInError, TooManyPasswords
+    from eyetable.users import Directory
+
+    now = [0.0]
+    signin = SignIn(TOKEN)
+    signin.directory = Directory(store)
+    signin.password_failures = SlidingWindow(10, 900, clock=lambda: now[0])
+
+    def attempt(_):
+        try:
+            signin.sign_in_password("nobody@example.com", "guess")
+        except SignInError as exc:
+            return exc.status
+
+    with ThreadPoolExecutor(8) as pool:
+        assert sorted(pool.map(attempt, range(24))) == [401] * 10 + [429] * 14
+    now[0] = 899
+    with pytest.raises(TooManyPasswords, match="in 1 minute,"):
+        signin.sign_in_password("nobody@example.com", "guess")
+    now[0] = 900
+    assert attempt(0) == 401
+
+
+def test_addresses_tried_long_ago_are_forgotten():
+    from eyetable.ratelimit import SlidingWindow
+
+    now = [0.0]
+    window = SlidingWindow(10, 900, clock=lambda: now[0])
+    for i in range(10_000):
+        window.hit(f"{i}@example.com")
+    now[0] = 1000
+    window.hit("new@example.com")
+    assert list(window._events) == ["new@example.com"]

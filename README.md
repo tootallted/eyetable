@@ -2006,8 +2006,15 @@ group emails).
 * **The Password column** on the admin page says **None** (Google or Microsoft
   only), **Temporary** or **Set**. The hash never leaves the server.
 * **Refused:** a disabled user, a wrong password and an unknown address all get
-  the same "wrong email address or password". Repeated failures from one address
+  the same "wrong email address or password". Repeated failures from one caller
   are blocked for a while, as for the API token.
+* **Too many wrong passwords:** after 10 for one email address in 15 minutes,
+  wherever they came from, its password sign-in is paused until the oldest is 15
+  minutes old; even the right password waits. Google and Microsoft sign-in still
+  work, and **Forgot password?** or an admin's **Reset password** ends the pause
+  at once, so nobody can shut someone out by guessing. It's the same for an
+  address that isn't a user. The change log says when a user's was paused. A
+  restart of eyetable also ends it.
 
 API: `POST /api/session` with `{"provider": "password", "email", "password"}`
 (plus `"new_password"` after a 409 for a temporary one),
@@ -2211,9 +2218,11 @@ exits. Logs go to `logs/` (gitignored).
 The tunnel URL is public, so the API protects itself: every call needs the
 token, each client IP is limited to 240 requests a minute and 120 uploads an
 hour, and an IP that sends 10 wrong tokens in 15 minutes is locked out until
-the window passes. Behind the tunnel the client IP comes from Cloudflare's
-`CF-Connecting-IP` header, which is trusted only on connections from this
-machine. The page works only while this PC and the script are running.
+the window passes. Behind a tunnel (Cloudflare's, or Tailscale Funnel) the
+client IP is the one the tunnel reports, which is trusted only on connections
+from this machine; an address the caller makes up is ignored, so it can't be
+used to get around the lockout. An IPv6 connection comes with a whole block of
+addresses (a /64), so the block counts as one client. The page works only while this PC and the script are running.
 
 To have it start every time you log in to Windows (hidden, restarted if it
 fails), register the scheduled task once:
